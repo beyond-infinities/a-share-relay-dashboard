@@ -1,0 +1,175 @@
+# Developer & AI Handoff Context
+
+> Purpose: Complete technical context (PRD, architecture, database schema, external API quirks, verified versions, and roadmap) so any developer or future AI session can immediately understand, maintain, and extend this project without re-discovering constraints.
+
+---
+
+## 1. Product Requirements Document (PRD)
+
+### 1.1 Product Positioning
+- **Name**: A股短线连板接力盘后复盘看板 (`a-share-relay-dashboard`)
+- **User & Environment**: Single-user, local Windows desktop web app for **post-close analysis (after 15:30 CST)**. Not for live intraday tick monitoring or automated order execution.
+- **Trading Focus & Priority**:
+  - **P0 (Current Release — Delivered)**: **连板接力 (Consecutive Board Relay)** — tier promotion funnel (`1进2`, `2进3`, `3进4`, `4板+`), consecutive-board ladder with board-shape tagging and seal ratio, yesterday's high-board failure feedback (`断板反馈` / nuclear-button detection), broken-board & limit-down risk pools.
+  - **P1 (Current Release — Baseline Delivered, Expandable)**: **情绪冰点监控 (Emotion Freeze & Cycle)** — 5-factor composite emotion score (0–100), phase classification, multi-day history charts with freeze (`<22`) and overheated (`>=78`) zones.
+  - **P1 (Current Release — Baseline Delivered, Expandable)**: **题材轮动 (Theme / Industry Rotation)** — today's industry limit-up stacking (consecutive vs. first board), 10-day active industry heatmap, industry drill-down.
+  - **P1 (Current Release — Delivered)**: **每日复盘笔记 (Daily Journal)** — auto-generated daily Markdown brief + persistent user notes in SQLite preserved across re-syncs.
+
+### 1.2 Key Non-Functional Requirements
+1. **Pure Python Stack**: Zero Node.js/React build pipeline; single `.venv` + SQLite file (`data/market.db`).
+2. **A-Share Visual Convention**: Red (`#ef4444`) = Up / Limit-Up / Positive; Green (`#22c55e`) = Down / Limit-Down / Negative; Cyan (`#38bdf8`) = Emotion Freeze.
+3. **Offline-First & Idempotent Sync**: UI always reads from SQLite; fetching only runs when the user clicks sync buttons. Re-syncing (`force=True`) must never overwrite `daily_summary.notes`.
+4. **Network Resilience**: Must handle Windows local HTTP proxies (e.g., local proxy ports causing SSL handshake timeouts on Eastmoney `push2ex.eastmoney.com`), transient timeouts, and AKShare date-window exceptions gracefully.
+
+---
+
+## 2. Verified Runtime & Dependency Versions
+
+Verified in `.venv` on Windows on `2026-12-01`:
+
+| Component | Exact Observed Version | Notes |
+| :--- | :--- | :--- |
+| **OS** | Windows | Local desktop environment |
+| **Python** | `3.12.3` | Local `.venv` (Python 3.10+ supported) |
+| **SQLite** | `3.45.1` | Built-in `sqlite3` module |
+| **akshare** | `1.20.70` | Note function renames in `1.20.44+` (see Section 5) |
+| **streamlit** | `1.67.0` | Dark theme configured in `.streamlit/config.toml` |
+| **pandas** | `2.3.3` | Pinned `<3.0.0` in `requirements.txt` to avoid pip dependency backtracking against `3.1.2` |
+| **plotly** | `7.2.0` | Used via `st.plotly_chart` |
+| **pytest** | `9.2.0` | Unit & integration test runner |
+| **requests / urllib3** | `2.34.2` / `2.8.0` | Used internally by AKShare |
+
+---
+
+## 3. Architecture & Module Map
+
+```text
+[ AKShare (Eastmoney / Sina) ]
+            │
+            ▼
+     src/fetcher.py        (Retry + optional NO_PROXY="*" bypass + schema normalization)
+            │
+            ▼
+    src/analytics.py       (Promotion rates, board shapes, emotion score, daily brief)
+            │
+            ▼
+      src/sync.py          (Batch/single-day orchestration, skips unsettled/non-trading dates)
+            │
+            ▼
+       src/db.py           (SQLite persistence in data/market.db; preserves user notes)
+            │
+            ▼
+        app.py             (Streamlit 4-tab UI + Plotly charts)
+```
+
+### File Inventory
+- `app.py`: Streamlit entrypoint. Sidebar sync controls, 6-card KPI header, 4 tabs (`连板梯队与接力台`, `情绪周期与冰点监控`, `题材梯队与轮动`, `每日复盘笔记`).
+- `src/db.py`: SQLite schema initialization (`init_db`), atomic per-day snapshot writes (`save_day_snapshot`), note updates (`update_daily_note`), and query helpers (`list_synced_dates`, `load_daily_summaries`, `load_day_data`, `load_recent_zt_industries`).
+- `src/fetcher.py`: Trading calendar (`get_recent_trade_dates`), index series (`fetch_index_series`), and 4 pool fetchers (`fetch_day_pools`) with normalization (`normalize_zt_pool`, `normalize_prev_zt_pool`, `normalize_zb_pool`, `normalize_dt_pool`).
+- `src/analytics.py`: `classify_board_shape`, `enrich_zt_pool`, `annotate_prev_zt_promotions`, `compute_tier_promotions`, `compute_emotion_score_and_phase`, `build_daily_summary`, `build_broken_high_boards`, `generate_daily_brief`.
+- `src/sync.py`: `sync_trade_dates` and `sync_latest_n_days` returning `SyncResult`.
+- `tests/test_analytics.py` & `tests/test_db_sync.py`: Automated tests covering analytics math, edge cases, and SQLite sync/note preservation.
+- `.streamlit/config.toml`: Dark theme (`#0b0f17` background, `#ef4444` primary) and headless server setting.
+- `run.bat`: Windows one-click launcher.
+
+---
+
+## 4. SQLite Database Schema (`data/market.db`)
+
+All `trade_date` values are stored as 8-digit strings (`YYYYMMDD`).
+
+1. **`daily_summary`** (`PK: trade_date`)
+   - Breadth & height: `zt_count`, `lianban_count`, `dt_count`, `zb_count`, `zb_rate`, `max_height`
+   - Next-day premium: `prev_zt_count`, `prev_zt_avg_pct`, `prev_zt_win_rate`, `prev_lb_count`, `prev_lb_avg_pct`, `prev_lb_win_rate`
+   - Promotion rates: `promo_1_to_2_rate`, `promo_2_to_3_rate`, `promo_lb_rate`
+   - Benchmark & volume: `sh_index_close`, `sh_index_pct`, `total_amount` (`sh000001.amount + sz399001.amount`)
+   - Emotion & journal: `emotion_score`, `emotion_phase`, `notes`, `synced_at`
+2. **`zt_pool`** (`PK: (trade_date, code)`) — Today's limit-up stocks (`lianban_count`, `first_seal_time`, `last_seal_time`, `bomb_count`, `seal_amount`, `limit_stat`, `turnover_rate`, `amount`, `float_mv`, `total_mv`, `industry`).
+3. **`prev_zt_pool`** (`PK: (trade_date, code)`) — Yesterday's limit-up stocks with today's performance (`yesterday_lianban`, `pct_chg`, `today_promoted`, `today_lianban`, `yesterday_seal_time`, `industry`).
+4. **`zb_pool`** (`PK: (trade_date, code)`) — Today's broken-board stocks (`first_seal_time`, `bomb_count`, `pct_chg`, `limit_stat`, `industry`).
+5. **`dt_pool`** (`PK: (trade_date, code)`) — Today's limit-down stocks (`continuous_dt`, `open_count`, `seal_amount`, `last_seal_time`, `board_amount`, `industry`).
+6. **`tier_promotions`** (`PK: (trade_date, from_tier)`) — Pre-computed tiers `1, 2, 3, 4` (`from_count`, `promoted_count`, `promotion_rate`, `avg_pct`, `win_rate`, `promoted_stocks_json`).
+
+---
+
+## 5. External Data Contract & AKShare Quirks
+
+### 5.1 Endpoints Used (`akshare==1.20.70`)
+| Purpose | AKShare Function | Notes / Source Behavior |
+| :--- | :--- | :--- |
+| Trading calendar | `ak.calendar_trade_date_hist_sina()` | Renamed from `tool_trade_date_hist_sina` in `1.20.45`. Returns future dates up to year-end (`2026-12-31`), so `fetcher.py` filters `d <= today`. |
+| Index close & market turnover | `ak.index_zh_daily_em(symbol=...)` | Renamed from `stock_zh_index_daily_em` in `1.20.44`. Called for `sh000001` and `sz399001` (`start_date` padded `-15` days to compute `pct_change`). |
+| Today limit-up pool | `ak.stock_zt_pool_em(date=YYYYMMDD)` | Eastmoney `push2ex.eastmoney.com/getTopicZTPool`. Returns `连板数`, `首次/最后封板时间`, `炸板次数`, `封板资金`, `所属行业`, `涨停统计`. |
+| Yesterday limit-up pool | `ak.stock_zt_pool_previous_em(date=YYYYMMDD)` | Eastmoney `getYesterdayZTPool`. Returns `昨日连板数` (equals `T-1` `lianban_count`) and today's `涨跌幅`. Numeric columns are not pre-cast by AKShare, so `normalize_prev_zt_pool` enforces `pd.to_numeric`. |
+| Broken-board pool | `ak.stock_zt_pool_zbgc_em(date=YYYYMMDD)` | Eastmoney `getTopicZBPool`. **Hard limit**: raises `ValueError` if `date` is older than 30 calendar days. |
+| Limit-down pool | `ak.stock_zt_pool_dtgc_em(date=YYYYMMDD)` | Eastmoney `getTopicDTPool`. **Hard limit**: raises `ValueError` beyond 30 calendar days. **AKShare bug**: does not guard `data_json["data"] is None` before `len(data_json["data"]["pool"])`, raising `TypeError` when 0 limit-downs exist; `_retry_call` catches `TypeError` containing `"NoneType"` and returns empty DataFrame. |
+
+### 5.2 Proxy Handling Note
+On Windows, `requests` honors registry proxy settings (`urllib.request.getproxies()`), which may point to a local proxy port (e.g., `http://127.0.0.1:<port>`) and cause SSL handshake `ReadTimeout` against `push2ex.eastmoney.com`.
+- `fetcher.py` provides `_proxy_context(bypass_proxy=True)` setting `NO_PROXY="*"` during calls.
+- `app.py` defaults the sidebar checkbox `直连模式 (绕过系统代理)` to `True`.
+
+---
+
+## 6. Analytics & Emotion Scoring Specs
+
+### 6.1 Promotion Matching (`annotate_prev_zt_promotions`)
+Instead of relying solely on having `T-1` already in SQLite, promotion status for day `T` is computed by matching `prev_zt_pool(T).code` against `zt_pool(T).code`. This guarantees accurate `1进2`, `2进3`, `3进4`, and `4板+` promotion rates even when syncing only a single day.
+
+### 6.2 Emotion Score Formula (`compute_emotion_score_and_phase`)
+Composite `0–100` score:
+- `25%` **Height**: `clamp(max_height / 8.0 * 100)`
+- `25%` **Yesterday Consecutive-Board Premium**: `clamp((prev_lb_avg_pct + 4.0) / 10.0 * 100)` (falls back to `prev_zt_avg_pct` if `prev_lb_count == 0`)
+- `20%` **Net Limit Breadth**: `clamp(zt_count - 1.5 * dt_count)`
+- `15%` **Relay Promotion Rate**: `clamp(effective_promo / 60.0 * 100)` (`promo_lb_rate`, falling back to `promo_1_to_2_rate` or `15.0`)
+- `15%` **Seal Stability**: `clamp(100 - zb_rate * 1.5)`
+
+Phase cutoffs:
+- `< 22`: `冰点期`
+- `22 – 39.9`: `弱修复 / 试错期`
+- `40 – 59.9`: `震荡分歧期`
+- `60 – 77.9`: `主升发酵期`
+- `>= 78`: `高潮过热期`
+
+---
+
+## 7. Commands for Development & Verification
+
+```powershell
+# Run automated test suite (mocked network, temp SQLite)
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Syntax verification
+.\.venv\Scripts\python.exe -m py_compile app.py src\db.py src\fetcher.py src\analytics.py src\sync.py
+
+# CLI backfill (bypassing system proxy)
+.\.venv\Scripts\python.exe -c "from src.sync import sync_latest_n_days; print(sync_latest_n_days(days=10, bypass_proxy=True))"
+
+# Launch Streamlit UI
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.port 8501 --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false
+```
+
+---
+
+## 8. Roadmap / Suggested Next Extensions (Phase 2)
+
+1. **Deepen `题材轮动` (Theme Rotation)**:
+   - Currently uses Eastmoney's single `所属行业` tag from `zt_pool`. Next step: add a `stock_concepts` or `concept_daily` table using `ak.stock_board_concept_name_em()` / `ak.stock_board_concept_hist_em()` (or Tonghuashun concept tags) so multi-concept leaders (e.g., AI + 华为 + 机器人) map to all active themes rather than one industry.
+2. **Deepen `情绪冰点` (Freeze-Point Signals)**:
+   - Add full-market `涨跌家数比` (up/down count across all ~5,000 A-shares) and `跌停封单额 / 核按钮指数` (`prev_zt` stocks opening or closing `<= -9%`), plus `微盘股 / 中证2000` benchmark overlay in Tab 2.
+3. **龙虎榜 & 游资席位 (`lhb_detail`)**:
+   - Add a post-17:30 optional sync for `ak.stock_lhb_detail_em()` to annotate high-board relay stocks in Tab 1 with notable seat net buy/sell (`席位净买入`).
+4. **Individual Stock K-line Drawer**:
+   - Use `ak.stock_zh_a_hist()` on click/selection in Tab 1 to plot the recent 30-day candlestick + volume chart of any selected relay leader.
+
+---
+
+## 9. Iteration Log
+
+| Version | Date | Summary of Changes | Files Modified |
+| :--- | :--- | :--- | :--- |
+| `v1.0.0` | 2026-12-01 | Initial release: AKShare fetcher with retry & proxy bypass, SQLite persistence (`data/market.db`), 4-tier relay promotion funnel, board-shape tagging, 5-factor emotion scoring, 4-tab Streamlit UI, user & developer docs. | `app.py`, `src/*.py`, `tests/*.py`, `docs/*.md`, `README.md`, `run.bat` |
+| `v1.0.1` | 2026-12-01 | **UI Layout Fix**: Extracted shared `apply_chart_layout()` helper in `app.py` to separate chart titles (`y=0.97`, `yanchor="top"`) from horizontal legends (`y=1.02`, `yanchor="bottom"`) with `t=72` top margin, eliminating title/legend overlap across all Plotly charts without altering other components. | `app.py`, `docs/DEVELOPER_CONTEXT.md` |
+| `v1.0.2` | 2026-12-01 | **Heatmap Axis Fix**: Set `xaxis=dict(type="category")`, `yaxis=dict(type="category")`, and `xgap=2, ygap=2` on Tab 3's industry rotation heatmap (`fig_hm`) so `MM-DD` date strings render as equal-width columns instead of being misparsed by Plotly into a compressed `Jan 2000–Jan 2001` date axis. | `app.py`, `docs/DEVELOPER_CONTEXT.md` |
+| `v1.0.3` | 2026-12-02 | **Sharing & Git Prep**: Added `.gitignore` (excludes `.venv/`, `data/*.db`, caches) and upgraded `run.bat` to auto-create `.venv` and install `requirements.txt` on first launch for friends on Windows with Python 3.10+. | `.gitignore`, `run.bat`, `README.md`, `docs/DEVELOPER_CONTEXT.md` |
+
