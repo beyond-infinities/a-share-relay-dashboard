@@ -1,0 +1,283 @@
+"""Resilient AKShare data fetcher and schema normalizer for post-close analysis."""
+
+from __future__ import annotations
+
+import os
+import time
+from contextlib import contextmanager
+from datetime import date, datetime
+from typing import Callable, Iterator
+
+import akshare as ak
+import pandas as pd
+
+
+@contextmanager
+def _proxy_context(bypass_proxy: bool) -> Iterator[None]:
+    """Temporarily bypass HTTP(S) proxy environment variables if requested."""
+    if not bypass_proxy:
+        yield
+        return
+    proxy_keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+    saved = {k: os.environ.get(k) for k in proxy_keys}
+    saved_no_proxy = os.environ.get("NO_PROXY")
+    try:
+        for k in proxy_keys:
+            os.environ.pop(k, None)
+        os.environ["NO_PROXY"] = "*"
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if saved_no_proxy is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = saved_no_proxy
+
+
+def _retry_call(
+    fn: Callable[[], pd.DataFrame],
+    label: str,
+    max_retries: int = 3,
+    bypass_proxy: bool = False,
+) -> tuple[pd.DataFrame, str | None]:
+    """Execute an AKShare fetch with retries and graceful handling of known empty/date-window errors."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            with _proxy_context(bypass_proxy):
+                df = fn()
+            return (df if isinstance(df, pd.DataFrame) else pd.DataFrame()), None
+        except ValueError as exc:
+            # AKShare raises ValueError when zbgc/dtgc is queried beyond 30 days.
+            return pd.DataFrame(), f"{label}: {exc}"
+        except TypeError as exc:
+            # AKShare's stock_zt_pool_dtgc_em raises TypeError if Eastmoney returns data=None (0 limit-downs).
+            if "NoneType" in str(exc):
+                return pd.DataFrame(), None
+            last_exc = exc
+        except Exception as exc:
+            last_exc = exc
+        if attempt < max_retries - 1:
+            time.sleep(0.8 * (attempt + 1))
+    return pd.DataFrame(), f"{label} 获取失败: {last_exc}"
+
+
+def get_recent_trade_dates(
+    count: int = 30,
+    end_date: str | None = None,
+    bypass_proxy: bool = False,
+) -> list[str]:
+    """Return up to `count` recent A-share trading dates (YYYYMMDD) up to `end_date` (default today)."""
+    target_end = pd.to_datetime(end_date).date() if end_date else datetime.now().date()
+    df, err = _retry_call(ak.calendar_trade_date_hist_sina, "交易日历", bypass_proxy=bypass_proxy)
+    if df.empty:
+        raise RuntimeError(err or "无法获取A股交易日历")
+    dates = pd.to_datetime(df["trade_date"]).dt.date
+    valid = sorted(d for d in dates if d <= target_end)
+    return [d.strftime("%Y%m%d") for d in valid[-count:]]
+
+
+def format_hhmmss(val: object) -> str:
+    """Normalize Eastmoney HHMMSS integer/string into HH:MM:SS display string."""
+    s = str(val or "").strip()
+    if s in ("", "nan", "None", "000000"):
+        return ""
+    digits = "".join(ch for ch in s if ch.isdigit()).zfill(6)[:6]
+    return f"{digits[0:2]}:{digits[2:4]}:{digits[4:6]}"
+
+
+def normalize_zt_pool(raw: pd.DataFrame) -> pd.DataFrame:
+    """Normalize ak.stock_zt_pool_em output to internal schema."""
+    if raw.empty:
+        return pd.DataFrame()
+    df = pd.DataFrame(
+        {
+            "code": raw["代码"].astype(str).str.zfill(6),
+            "name": raw["名称"].astype(str),
+            "pct_chg": pd.to_numeric(raw["涨跌幅"], errors="coerce"),
+            "close_price": pd.to_numeric(raw["最新价"], errors="coerce"),
+            "amount": pd.to_numeric(raw["成交额"], errors="coerce"),
+            "float_mv": pd.to_numeric(raw["流通市值"], errors="coerce"),
+            "total_mv": pd.to_numeric(raw["总市值"], errors="coerce"),
+            "turnover_rate": pd.to_numeric(raw["换手率"], errors="coerce"),
+            "seal_amount": pd.to_numeric(raw["封板资金"], errors="coerce"),
+            "first_seal_time": raw["首次封板时间"].apply(format_hhmmss),
+            "last_seal_time": raw["最后封板时间"].apply(format_hhmmss),
+            "bomb_count": pd.to_numeric(raw["炸板次数"], errors="coerce").fillna(0).astype(int),
+            "limit_stat": raw["涨停统计"].astype(str),
+            "lianban_count": pd.to_numeric(raw["连板数"], errors="coerce").fillna(1).astype(int),
+            "industry": raw["所属行业"].fillna("").astype(str),
+        }
+    )
+    return df
+
+
+def normalize_prev_zt_pool(raw: pd.DataFrame) -> pd.DataFrame:
+    """Normalize ak.stock_zt_pool_previous_em output to internal schema."""
+    if raw.empty:
+        return pd.DataFrame()
+    df = pd.DataFrame(
+        {
+            "code": raw["代码"].astype(str).str.zfill(6),
+            "name": raw["名称"].astype(str),
+            "pct_chg": pd.to_numeric(raw["涨跌幅"], errors="coerce"),
+            "close_price": pd.to_numeric(raw["最新价"], errors="coerce"),
+            "limit_up_price": pd.to_numeric(raw["涨停价"], errors="coerce"),
+            "amount": pd.to_numeric(raw["成交额"], errors="coerce"),
+            "float_mv": pd.to_numeric(raw["流通市值"], errors="coerce"),
+            "total_mv": pd.to_numeric(raw["总市值"], errors="coerce"),
+            "turnover_rate": pd.to_numeric(raw["换手率"], errors="coerce"),
+            "speed": pd.to_numeric(raw["涨速"], errors="coerce"),
+            "amplitude": pd.to_numeric(raw["振幅"], errors="coerce"),
+            "yesterday_seal_time": raw["昨日封板时间"].apply(format_hhmmss),
+            "yesterday_lianban": pd.to_numeric(raw["昨日连板数"], errors="coerce").fillna(1).astype(int),
+            "limit_stat": raw["涨停统计"].astype(str),
+            "industry": raw["所属行业"].fillna("").astype(str),
+        }
+    )
+    return df
+
+
+def normalize_zb_pool(raw: pd.DataFrame) -> pd.DataFrame:
+    """Normalize ak.stock_zt_pool_zbgc_em output to internal schema."""
+    if raw.empty:
+        return pd.DataFrame()
+    df = pd.DataFrame(
+        {
+            "code": raw["代码"].astype(str).str.zfill(6),
+            "name": raw["名称"].astype(str),
+            "pct_chg": pd.to_numeric(raw["涨跌幅"], errors="coerce"),
+            "close_price": pd.to_numeric(raw["最新价"], errors="coerce"),
+            "limit_up_price": pd.to_numeric(raw["涨停价"], errors="coerce"),
+            "amount": pd.to_numeric(raw["成交额"], errors="coerce"),
+            "float_mv": pd.to_numeric(raw["流通市值"], errors="coerce"),
+            "total_mv": pd.to_numeric(raw["总市值"], errors="coerce"),
+            "turnover_rate": pd.to_numeric(raw["换手率"], errors="coerce"),
+            "speed": pd.to_numeric(raw["涨速"], errors="coerce"),
+            "first_seal_time": raw["首次封板时间"].apply(format_hhmmss),
+            "bomb_count": pd.to_numeric(raw["炸板次数"], errors="coerce").fillna(1).astype(int),
+            "limit_stat": raw["涨停统计"].astype(str),
+            "amplitude": pd.to_numeric(raw["振幅"], errors="coerce"),
+            "industry": raw["所属行业"].fillna("").astype(str),
+        }
+    )
+    return df
+
+
+def normalize_dt_pool(raw: pd.DataFrame) -> pd.DataFrame:
+    """Normalize ak.stock_zt_pool_dtgc_em output to internal schema."""
+    if raw.empty:
+        return pd.DataFrame()
+    df = pd.DataFrame(
+        {
+            "code": raw["代码"].astype(str).str.zfill(6),
+            "name": raw["名称"].astype(str),
+            "pct_chg": pd.to_numeric(raw["涨跌幅"], errors="coerce"),
+            "close_price": pd.to_numeric(raw["最新价"], errors="coerce"),
+            "amount": pd.to_numeric(raw["成交额"], errors="coerce"),
+            "float_mv": pd.to_numeric(raw["流通市值"], errors="coerce"),
+            "total_mv": pd.to_numeric(raw["总市值"], errors="coerce"),
+            "pe_dynamic": pd.to_numeric(raw["动态市盈率"], errors="coerce"),
+            "turnover_rate": pd.to_numeric(raw["换手率"], errors="coerce"),
+            "seal_amount": pd.to_numeric(raw["封单资金"], errors="coerce"),
+            "last_seal_time": raw["最后封板时间"].apply(format_hhmmss),
+            "board_amount": pd.to_numeric(raw["板上成交额"], errors="coerce"),
+            "continuous_dt": pd.to_numeric(raw["连续跌停"], errors="coerce").fillna(1).astype(int),
+            "open_count": pd.to_numeric(raw["开板次数"], errors="coerce").fillna(0).astype(int),
+            "industry": raw["所属行业"].fillna("").astype(str),
+        }
+    )
+    return df
+
+
+def fetch_index_series(
+    start_date: str,
+    end_date: str,
+    bypass_proxy: bool = False,
+) -> dict[str, dict[str, float]]:
+    """Fetch Shanghai + Shenzhen daily index close/pct/total_amount keyed by YYYYMMDD."""
+    # Fetch slightly earlier start_date so we can compute day-over-day pct_chg accurately.
+    padded_start = (pd.to_datetime(start_date) - pd.Timedelta(days=15)).strftime("%Y%m%d")
+    sh_raw, _ = _retry_call(
+        lambda: ak.index_zh_daily_em(symbol="sh000001", start_date=padded_start, end_date=end_date),
+        "上证指数",
+        bypass_proxy=bypass_proxy,
+    )
+    sz_raw, _ = _retry_call(
+        lambda: ak.index_zh_daily_em(symbol="sz399001", start_date=padded_start, end_date=end_date),
+        "深证成指",
+        bypass_proxy=bypass_proxy,
+    )
+    if sh_raw.empty:
+        return {}
+
+    sh = sh_raw.copy()
+    sh["trade_date"] = sh["date"].astype(str).str.replace("-", "", regex=False)
+    sh = sh.sort_values("trade_date")
+    sh["pct_chg"] = sh["close"].pct_change() * 100.0
+
+    sz_amount_map: dict[str, float] = {}
+    if not sz_raw.empty:
+        sz = sz_raw.copy()
+        sz["trade_date"] = sz["date"].astype(str).str.replace("-", "", regex=False)
+        sz_amount_map = dict(zip(sz["trade_date"], pd.to_numeric(sz["amount"], errors="coerce").fillna(0.0)))
+
+    result: dict[str, dict[str, float]] = {}
+    for _, row in sh.iterrows():
+        td = row["trade_date"]
+        if td < start_date or td > end_date:
+            continue
+        sh_amt = float(row["amount"]) if pd.notna(row["amount"]) else 0.0
+        sz_amt = float(sz_amount_map.get(td, 0.0))
+        result[td] = {
+            "sh_index_close": float(row["close"]) if pd.notna(row["close"]) else None,
+            "sh_index_pct": round(float(row["pct_chg"]), 2) if pd.notna(row["pct_chg"]) else None,
+            "total_amount": sh_amt + sz_amt,
+        }
+    return result
+
+
+def fetch_day_pools(
+    trade_date: str,
+    bypass_proxy: bool = False,
+) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """Fetch all four limit-board pools for a single trade_date (YYYYMMDD)."""
+    warnings: list[str] = []
+
+    zt_raw, err = _retry_call(
+        lambda: ak.stock_zt_pool_em(date=trade_date), f"{trade_date} 涨停股池", bypass_proxy=bypass_proxy
+    )
+    if err:
+        warnings.append(err)
+
+    prev_raw, err = _retry_call(
+        lambda: ak.stock_zt_pool_previous_em(date=trade_date), f"{trade_date} 昨日涨停", bypass_proxy=bypass_proxy
+    )
+    if err:
+        warnings.append(err)
+
+    zb_raw, err = _retry_call(
+        lambda: ak.stock_zt_pool_zbgc_em(date=trade_date), f"{trade_date} 炸板股池", bypass_proxy=bypass_proxy
+    )
+    if err:
+        warnings.append(err)
+
+    dt_raw, err = _retry_call(
+        lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), f"{trade_date} 跌停股池", bypass_proxy=bypass_proxy
+    )
+    if err:
+        warnings.append(err)
+
+    return (
+        {
+            "zt_pool": normalize_zt_pool(zt_raw),
+            "prev_zt_pool": normalize_prev_zt_pool(prev_raw),
+            "zb_pool": normalize_zb_pool(zb_raw),
+            "dt_pool": normalize_dt_pool(dt_raw),
+        },
+        warnings,
+    )
