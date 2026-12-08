@@ -43,27 +43,30 @@ def _retry_call(
     label: str,
     max_retries: int = 3,
     bypass_proxy: bool = False,
-) -> tuple[pd.DataFrame, str | None]:
-    """Execute an AKShare fetch with retries and graceful handling of known empty/date-window errors."""
+) -> tuple[pd.DataFrame, str | None, bool]:
+    """Execute an AKShare fetch with retries.
+
+    Returns (dataframe, warning_or_error_msg, is_transient_failure).
+    """
     last_exc: Exception | None = None
     for attempt in range(max_retries):
         try:
             with _proxy_context(bypass_proxy):
                 df = fn()
-            return (df if isinstance(df, pd.DataFrame) else pd.DataFrame()), None
+            return (df if isinstance(df, pd.DataFrame) else pd.DataFrame()), None, False
         except ValueError as exc:
             # AKShare raises ValueError when zbgc/dtgc is queried beyond 30 days.
-            return pd.DataFrame(), f"{label}: {exc}"
+            return pd.DataFrame(), f"{label}: {exc}", False
         except TypeError as exc:
             # AKShare's stock_zt_pool_dtgc_em raises TypeError if Eastmoney returns data=None (0 limit-downs).
             if "NoneType" in str(exc):
-                return pd.DataFrame(), None
+                return pd.DataFrame(), None, False
             last_exc = exc
         except Exception as exc:
             last_exc = exc
         if attempt < max_retries - 1:
-            time.sleep(0.8 * (attempt + 1))
-    return pd.DataFrame(), f"{label} 获取失败: {last_exc}"
+            time.sleep(1.0 * (attempt + 1))
+    return pd.DataFrame(), f"{label} 获取失败: {last_exc}", True
 
 
 def get_recent_trade_dates(
@@ -71,9 +74,20 @@ def get_recent_trade_dates(
     end_date: str | None = None,
     bypass_proxy: bool = False,
 ) -> list[str]:
-    """Return up to `count` recent A-share trading dates (YYYYMMDD) up to `end_date` (default today)."""
-    target_end = pd.to_datetime(end_date).date() if end_date else datetime.now().date()
-    df, err = _retry_call(ak.calendar_trade_date_hist_sina, "交易日历", bypass_proxy=bypass_proxy)
+    """Return up to `count` recent A-share trading dates (YYYYMMDD) up to `end_date`.
+
+    If `end_date` is omitted and local time is before 09:30 CST, today is excluded
+    because the market has not opened yet.
+    """
+    now = datetime.now()
+    if end_date:
+        target_end = pd.to_datetime(end_date).date()
+    else:
+        target_end = now.date()
+        if now.hour < 9 or (now.hour == 9 and now.minute < 30):
+            target_end = (pd.Timestamp(target_end) - pd.Timedelta(days=1)).date()
+
+    df, err, _ = _retry_call(ak.calendar_trade_date_hist_sina, "交易日历", bypass_proxy=bypass_proxy)
     if df.empty:
         raise RuntimeError(err or "无法获取A股交易日历")
     dates = pd.to_datetime(df["trade_date"]).dt.date
@@ -194,36 +208,84 @@ def normalize_dt_pool(raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _verify_eastmoney_qdate(trade_date: str, bypass_proxy: bool = False) -> str | None:
+    """Verify Eastmoney push2ex actually serves data for `trade_date` (not stale prior day)."""
+    import requests
+
+    url = "https://push2ex.eastmoney.com/getTopicZTPool"
+    params = {
+        "ut": "7eea3edcaed734bea9cbfc24409ed989",
+        "dpt": "wz.ztzt",
+        "Pageindex": "0",
+        "pagesize": "1",
+        "sort": "fbt:asc",
+        "date": trade_date,
+    }
+    try:
+        with _proxy_context(bypass_proxy):
+            resp = requests.get(url, params=params, timeout=10)
+            data_json = resp.json()
+        data = data_json.get("data")
+        if not data:
+            return f"{trade_date}: 东财涨停池暂无该日数据"
+        qdate = str(data.get("qdate") or "")
+        if qdate and qdate != trade_date:
+            return f"{trade_date}: 东财接口返回的是 {qdate} 的数据（可能尚未开盘/收盘），已跳过"
+    except Exception:
+        # Let downstream _retry_call handle/report actual fetch issues if endpoint is flaky.
+        return None
+    return None
+
+
 def fetch_index_series(
     start_date: str,
     end_date: str,
     bypass_proxy: bool = False,
 ) -> dict[str, dict[str, float]]:
-    """Fetch Shanghai + Shenzhen daily index close/pct/total_amount keyed by YYYYMMDD."""
-    # Fetch slightly earlier start_date so we can compute day-over-day pct_chg accurately.
+    """Fetch Shanghai + Shenzhen daily index close/pct/total_amount keyed by YYYYMMDD.
+
+    Uses Tencent (`index_zh_daily_tx`) as primary source to avoid Eastmoney push2 rate limits,
+    falling back to Sina (`index_zh_daily_sina`) if needed.
+    """
     padded_start = (pd.to_datetime(start_date) - pd.Timedelta(days=15)).strftime("%Y%m%d")
-    sh_raw, _ = _retry_call(
-        lambda: ak.index_zh_daily_em(symbol="sh000001", start_date=padded_start, end_date=end_date),
-        "上证指数",
+
+    sh_raw, _, sh_failed = _retry_call(
+        lambda: ak.index_zh_daily_tx(symbol="sh000001", start_date=padded_start, end_date=end_date),
+        "腾讯上证指数",
         bypass_proxy=bypass_proxy,
     )
-    sz_raw, _ = _retry_call(
-        lambda: ak.index_zh_daily_em(symbol="sz399001", start_date=padded_start, end_date=end_date),
-        "深证成指",
+    sz_raw, _, _ = _retry_call(
+        lambda: ak.index_zh_daily_tx(symbol="sz399001", start_date=padded_start, end_date=end_date),
+        "腾讯深证成指",
         bypass_proxy=bypass_proxy,
     )
+
+    if sh_raw.empty or sh_failed:
+        sh_raw, _, _ = _retry_call(
+            lambda: ak.index_zh_daily_sina(symbol="sh000001"),
+            "新浪上证指数",
+            bypass_proxy=bypass_proxy,
+        )
+        if sz_raw.empty:
+            sz_raw, _, _ = _retry_call(
+                lambda: ak.index_zh_daily_sina(symbol="sz399001"),
+                "新浪深证成指",
+                bypass_proxy=bypass_proxy,
+            )
+
     if sh_raw.empty:
         return {}
 
     sh = sh_raw.copy()
-    sh["trade_date"] = sh["date"].astype(str).str.replace("-", "", regex=False)
-    sh = sh.sort_values("trade_date")
+    sh["trade_date"] = pd.to_datetime(sh["date"]).dt.strftime("%Y%m%d")
+    sh = sh.sort_values("trade_date").drop_duplicates("trade_date")
+    sh["close"] = pd.to_numeric(sh["close"], errors="coerce")
     sh["pct_chg"] = sh["close"].pct_change() * 100.0
 
     sz_amount_map: dict[str, float] = {}
-    if not sz_raw.empty:
+    if not sz_raw.empty and "amount" in sz_raw.columns:
         sz = sz_raw.copy()
-        sz["trade_date"] = sz["date"].astype(str).str.replace("-", "", regex=False)
+        sz["trade_date"] = pd.to_datetime(sz["date"]).dt.strftime("%Y%m%d")
         sz_amount_map = dict(zip(sz["trade_date"], pd.to_numeric(sz["amount"], errors="coerce").fillna(0.0)))
 
     result: dict[str, dict[str, float]] = {}
@@ -231,12 +293,13 @@ def fetch_index_series(
         td = row["trade_date"]
         if td < start_date or td > end_date:
             continue
-        sh_amt = float(row["amount"]) if pd.notna(row["amount"]) else 0.0
+        sh_amt = float(row["amount"]) if ("amount" in sh.columns and pd.notna(row["amount"])) else 0.0
         sz_amt = float(sz_amount_map.get(td, 0.0))
+        total_amt = (sh_amt + sz_amt) if (sh_amt > 0 or sz_amt > 0) else None
         result[td] = {
             "sh_index_close": float(row["close"]) if pd.notna(row["close"]) else None,
             "sh_index_pct": round(float(row["pct_chg"]), 2) if pd.notna(row["pct_chg"]) else None,
-            "total_amount": sh_amt + sz_amt,
+            "total_amount": total_amt,
         }
     return result
 
@@ -244,33 +307,57 @@ def fetch_index_series(
 def fetch_day_pools(
     trade_date: str,
     bypass_proxy: bool = False,
-) -> tuple[dict[str, pd.DataFrame], list[str]]:
-    """Fetch all four limit-board pools for a single trade_date (YYYYMMDD)."""
-    warnings: list[str] = []
+) -> tuple[dict[str, pd.DataFrame], list[str], bool]:
+    """Fetch all four limit-board pools for a single trade_date (YYYYMMDD).
 
-    zt_raw, err = _retry_call(
+    Returns (pools_dict, warnings, has_transient_failure).
+    """
+    warnings: list[str] = []
+    qdate_err = _verify_eastmoney_qdate(trade_date, bypass_proxy=bypass_proxy)
+    if qdate_err:
+        return (
+            {
+                "zt_pool": pd.DataFrame(),
+                "prev_zt_pool": pd.DataFrame(),
+                "zb_pool": pd.DataFrame(),
+                "dt_pool": pd.DataFrame(),
+            },
+            [qdate_err],
+            True,
+        )
+
+    has_failure = False
+
+    zt_raw, err, failed = _retry_call(
         lambda: ak.stock_zt_pool_em(date=trade_date), f"{trade_date} 涨停股池", bypass_proxy=bypass_proxy
     )
     if err:
         warnings.append(err)
+    has_failure = has_failure or failed
+    time.sleep(0.2)
 
-    prev_raw, err = _retry_call(
+    prev_raw, err, failed = _retry_call(
         lambda: ak.stock_zt_pool_previous_em(date=trade_date), f"{trade_date} 昨日涨停", bypass_proxy=bypass_proxy
     )
     if err:
         warnings.append(err)
+    has_failure = has_failure or failed
+    time.sleep(0.2)
 
-    zb_raw, err = _retry_call(
+    zb_raw, err, failed = _retry_call(
         lambda: ak.stock_zt_pool_zbgc_em(date=trade_date), f"{trade_date} 炸板股池", bypass_proxy=bypass_proxy
     )
     if err:
         warnings.append(err)
+    has_failure = has_failure or failed
+    time.sleep(0.2)
 
-    dt_raw, err = _retry_call(
+    dt_raw, err, failed = _retry_call(
         lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), f"{trade_date} 跌停股池", bypass_proxy=bypass_proxy
     )
     if err:
         warnings.append(err)
+    has_failure = has_failure or failed
 
     return (
         {
@@ -280,4 +367,5 @@ def fetch_day_pools(
             "dt_pool": normalize_dt_pool(dt_raw),
         },
         warnings,
+        has_failure,
     )

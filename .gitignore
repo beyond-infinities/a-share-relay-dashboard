@@ -6,9 +6,11 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Local SQLite database (contains personal daily journal notes & cached market snapshots)
+# Local SQLite / DuckDB databases (contain personal journal notes & cached market history)
 data/
 *.db
+*.duckdb
+*.duckdb.wal
 *.sqlite
 *.sqlite3
 

@@ -158,8 +158,113 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             CREATE INDEX IF NOT EXISTS idx_prev_zt_pool_date ON prev_zt_pool(trade_date);
             CREATE INDEX IF NOT EXISTS idx_zb_pool_date ON zb_pool(trade_date);
             CREATE INDEX IF NOT EXISTS idx_dt_pool_date ON dt_pool(trade_date);
+
+            CREATE TABLE IF NOT EXISTS trade_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                exec_hash TEXT NOT NULL UNIQUE,
+                trade_date TEXT NOT NULL,
+                trade_time TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                side TEXT NOT NULL,
+                price REAL NOT NULL,
+                quantity INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                commission REAL NOT NULL DEFAULT 0.0,
+                stamp_duty REAL NOT NULL DEFAULT 0.0,
+                transfer_fee REAL NOT NULL DEFAULT 0.0,
+                net_cash_flow REAL NOT NULL DEFAULT 0.0,
+                source TEXT NOT NULL DEFAULT 'csv',
+                order_id TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                imported_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS trade_round_trips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trip_key TEXT NOT NULL UNIQUE,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                entry_date TEXT NOT NULL,
+                exit_date TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                buy_qty INTEGER NOT NULL,
+                sell_qty INTEGER NOT NULL DEFAULT 0,
+                avg_buy_price REAL NOT NULL,
+                avg_sell_price REAL,
+                buy_amount REAL NOT NULL,
+                sell_amount REAL NOT NULL DEFAULT 0.0,
+                total_fees REAL NOT NULL DEFAULT 0.0,
+                net_pnl REAL NOT NULL DEFAULT 0.0,
+                return_pct REAL NOT NULL DEFAULT 0.0,
+                holding_days INTEGER NOT NULL DEFAULT 0,
+                entry_emotion_score REAL,
+                entry_emotion_phase TEXT NOT NULL DEFAULT '未同步',
+                entry_max_height INTEGER,
+                entry_is_zt INTEGER NOT NULL DEFAULT 0,
+                entry_lianban INTEGER NOT NULL DEFAULT 0,
+                entry_tier_label TEXT NOT NULL DEFAULT '非涨停买入',
+                entry_industry TEXT NOT NULL DEFAULT '',
+                exit_emotion_phase TEXT NOT NULL DEFAULT '',
+                entry_amount_ratio REAL,
+                entry_sector_rank INTEGER,
+                entry_bs_diagnosis TEXT NOT NULL DEFAULT '',
+                exit_bs_diagnosis TEXT NOT NULL DEFAULT '',
+                post_exit_3d_max_pct REAL,
+                strategy_tag TEXT NOT NULL DEFAULT '',
+                mistake_tag TEXT NOT NULL DEFAULT '',
+                review_note TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS strategy_runs (
+                run_id TEXT PRIMARY KEY,
+                strategy_name TEXT NOT NULL,
+                params_json TEXT NOT NULL DEFAULT '{}',
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                total_return_pct REAL NOT NULL DEFAULT 0.0,
+                win_rate REAL NOT NULL DEFAULT 0.0,
+                profit_factor REAL,
+                max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
+                trade_count INTEGER NOT NULL DEFAULT 0,
+                equity_curve_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS strategy_signals (
+                trade_date TEXT NOT NULL,
+                strategy_name TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                signal_type TEXT NOT NULL DEFAULT 'BUY',
+                score REAL,
+                reason TEXT NOT NULL DEFAULT '',
+                notified INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (trade_date, strategy_name, code)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_trade_exec_date ON trade_executions(trade_date);
+            CREATE INDEX IF NOT EXISTS idx_trade_exec_code ON trade_executions(code);
+            CREATE INDEX IF NOT EXISTS idx_round_trips_entry ON trade_round_trips(entry_date);
+            CREATE INDEX IF NOT EXISTS idx_round_trips_code ON trade_round_trips(code);
             """
         )
+        # Safe additive schema migration for existing market.db files (preserves all user trades)
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(trade_round_trips)").fetchall()
+        }
+        migrations = {
+            "entry_amount_ratio": "REAL",
+            "entry_sector_rank": "INTEGER",
+            "entry_bs_diagnosis": "TEXT NOT NULL DEFAULT ''",
+            "exit_bs_diagnosis": "TEXT NOT NULL DEFAULT ''",
+            "post_exit_3d_max_pct": "REAL",
+        }
+        for col_name, col_def in migrations.items():
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE trade_round_trips ADD COLUMN {col_name} {col_def}")
 
 
 def _replace_pool_rows(
@@ -444,3 +549,318 @@ def load_recent_zt_industries(
             params=dates,
         )
     return df
+
+
+def insert_trade_executions(
+    records: list[dict[str, Any]], db_path: Path | str = DEFAULT_DB_PATH
+) -> tuple[int, int]:
+    """Insert normalized trade execution records, skipping duplicates by exec_hash.
+
+    Returns (inserted_count, duplicate_count).
+    """
+    init_db(db_path)
+    if not records:
+        return 0, 0
+
+    cols = [
+        "exec_hash",
+        "trade_date",
+        "trade_time",
+        "code",
+        "name",
+        "side",
+        "price",
+        "quantity",
+        "amount",
+        "commission",
+        "stamp_duty",
+        "transfer_fee",
+        "net_cash_flow",
+        "source",
+        "order_id",
+        "notes",
+        "imported_at",
+    ]
+    placeholders = ", ".join(["?"] * len(cols))
+    sql = f"INSERT OR IGNORE INTO trade_executions ({', '.join(cols)}) VALUES ({placeholders})"
+
+    inserted = 0
+    with get_connection(db_path) as conn:
+        for rec in records:
+            cur = conn.execute(sql, [rec.get(c) for c in cols])
+            inserted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    duplicates = len(records) - inserted
+    return inserted, duplicates
+
+
+def load_trade_executions(db_path: Path | str = DEFAULT_DB_PATH) -> pd.DataFrame:
+    """Load all stored trade executions ordered chronologically."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query(
+            "SELECT * FROM trade_executions ORDER BY trade_date ASC, trade_time ASC, id ASC",
+            conn,
+        )
+
+
+def delete_trade_execution(exec_id: int, db_path: Path | str = DEFAULT_DB_PATH) -> None:
+    """Delete a single execution record by its row ID."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM trade_executions WHERE id = ?", (exec_id,))
+
+
+def clear_all_trades(db_path: Path | str = DEFAULT_DB_PATH) -> None:
+    """Delete all imported trade executions and round trips."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM trade_executions")
+        conn.execute("DELETE FROM trade_round_trips")
+
+
+def load_market_context_for_dates(
+    dates: list[str], db_path: Path | str = DEFAULT_DB_PATH
+) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """Load daily_summary and zt_pool lookup maps for a set of trade dates."""
+    init_db(db_path)
+    clean_dates = sorted({d for d in dates if d})
+    if not clean_dates:
+        return {}, {}
+    placeholders = ", ".join(["?"] * len(clean_dates))
+    with get_connection(db_path) as conn:
+        summary_rows = conn.execute(
+            f"SELECT trade_date, emotion_score, emotion_phase, max_height, zt_count, zb_rate "
+            f"FROM daily_summary WHERE trade_date IN ({placeholders})",
+            clean_dates,
+        ).fetchall()
+        zt_rows = conn.execute(
+            f"SELECT trade_date, code, lianban_count, first_seal_time, bomb_count, industry "
+            f"FROM zt_pool WHERE trade_date IN ({placeholders})",
+            clean_dates,
+        ).fetchall()
+
+    summary_map = {r["trade_date"]: dict(r) for r in summary_rows}
+    zt_map = {(r["trade_date"], r["code"]): dict(r) for r in zt_rows}
+    return summary_map, zt_map
+
+
+def replace_round_trips(
+    trips: list[dict[str, Any]], db_path: Path | str = DEFAULT_DB_PATH
+) -> None:
+    """Replace computed round trips while preserving user tags/notes keyed by trip_key."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        existing_rows = conn.execute(
+            "SELECT trip_key, strategy_tag, mistake_tag, review_note FROM trade_round_trips"
+        ).fetchall()
+        preserved = {
+            r["trip_key"]: (r["strategy_tag"], r["mistake_tag"], r["review_note"])
+            for r in existing_rows
+        }
+        conn.execute("DELETE FROM trade_round_trips")
+        if not trips:
+            return
+
+        cols = [
+            "trip_key",
+            "code",
+            "name",
+            "entry_date",
+            "exit_date",
+            "status",
+            "buy_qty",
+            "sell_qty",
+            "avg_buy_price",
+            "avg_sell_price",
+            "buy_amount",
+            "sell_amount",
+            "total_fees",
+            "net_pnl",
+            "return_pct",
+            "holding_days",
+            "entry_emotion_score",
+            "entry_emotion_phase",
+            "entry_max_height",
+            "entry_is_zt",
+            "entry_lianban",
+            "entry_tier_label",
+            "entry_industry",
+            "exit_emotion_phase",
+            "entry_amount_ratio",
+            "entry_sector_rank",
+            "entry_bs_diagnosis",
+            "exit_bs_diagnosis",
+            "post_exit_3d_max_pct",
+            "strategy_tag",
+            "mistake_tag",
+            "review_note",
+        ]
+        placeholders = ", ".join(["?"] * len(cols))
+        sql = f"INSERT INTO trade_round_trips ({', '.join(cols)}) VALUES ({placeholders})"
+
+        rows_to_insert = []
+        for trip in trips:
+            item = dict(trip)
+            key = item["trip_key"]
+            if key in preserved:
+                s_tag, m_tag, r_note = preserved[key]
+                item["strategy_tag"] = item.get("strategy_tag") or s_tag or ""
+                item["mistake_tag"] = item.get("mistake_tag") or m_tag or ""
+                item["review_note"] = item.get("review_note") or r_note or ""
+            rows_to_insert.append([item.get(c) for c in cols])
+        conn.executemany(sql, rows_to_insert)
+
+
+def load_round_trips(db_path: Path | str = DEFAULT_DB_PATH) -> pd.DataFrame:
+    """Load matched trade round trips ordered newest entry first."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query(
+            "SELECT * FROM trade_round_trips ORDER BY entry_date DESC, id DESC",
+            conn,
+        )
+
+
+def update_round_trip_tags(
+    trip_id: int,
+    strategy_tag: str,
+    mistake_tag: str,
+    review_note: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> None:
+    """Update subjective review tags and notes for a trade round trip."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE trade_round_trips
+            SET strategy_tag = ?, mistake_tag = ?, review_note = ?
+            WHERE id = ?
+            """,
+            (strategy_tag, mistake_tag, review_note, trip_id),
+        )
+
+
+def save_strategy_run(
+    *,
+    run_id: str,
+    strategy_name: str,
+    params: dict[str, Any],
+    start_date: str,
+    end_date: str,
+    metrics: dict[str, Any],
+    equity_curve: pd.DataFrame,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> None:
+    """Persist a backtest run summary and compact equity curve into SQLite."""
+    init_db(db_path)
+    eq_records = (
+        equity_curve[["trade_date", "equity", "cum_return_pct", "drawdown_pct"]].to_dict("records")
+        if not equity_curve.empty
+        else []
+    )
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO strategy_runs (
+                run_id, strategy_name, params_json, start_date, end_date,
+                total_return_pct, win_rate, profit_factor, max_drawdown_pct,
+                trade_count, equity_curve_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                strategy_name,
+                json.dumps(params, ensure_ascii=False),
+                start_date,
+                end_date,
+                float(metrics.get("total_return_pct", 0.0)),
+                float(metrics.get("win_rate", 0.0)),
+                float(metrics.get("profit_factor", 0.0)),
+                float(metrics.get("max_drawdown_pct", 0.0)),
+                int(metrics.get("trade_count", 0)),
+                json.dumps(eq_records, ensure_ascii=False),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+
+
+def load_strategy_runs(limit: int = 30, db_path: Path | str = DEFAULT_DB_PATH) -> pd.DataFrame:
+    """Load saved strategy backtest runs ordered newest first."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query(
+            """
+            SELECT run_id, strategy_name, start_date, end_date, total_return_pct,
+                   win_rate, profit_factor, max_drawdown_pct, trade_count, params_json, created_at
+            FROM strategy_runs
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            conn,
+            params=(limit,),
+        )
+
+
+def save_strategy_signals(
+    trade_date: str,
+    strategy_name: str,
+    signals_df: pd.DataFrame,
+    notified: int = 0,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> int:
+    """Replace EOD probe signals for (trade_date, strategy_name) in SQLite."""
+    init_db(db_path)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "DELETE FROM strategy_signals WHERE trade_date = ? AND strategy_name = ?",
+            (trade_date, strategy_name),
+        )
+        if signals_df.empty:
+            return 0
+        rows = [
+            (
+                trade_date,
+                strategy_name,
+                str(r["code"]),
+                str(r.get("name") or ""),
+                "BUY",
+                float(r.get("score") or 0.0),
+                str(r.get("reason") or ""),
+                int(notified),
+                now_str,
+            )
+            for _, r in signals_df.iterrows()
+        ]
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO strategy_signals (
+                trade_date, strategy_name, code, name, signal_type, score, reason, notified, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def load_strategy_signals(
+    trade_date: str | None = None,
+    limit: int = 50,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> pd.DataFrame:
+    """Load saved EOD probe signals."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        if trade_date:
+            return pd.read_sql_query(
+                "SELECT * FROM strategy_signals WHERE trade_date = ? ORDER BY score DESC LIMIT ?",
+                conn,
+                params=(trade_date, limit),
+            )
+        return pd.read_sql_query(
+            "SELECT * FROM strategy_signals ORDER BY trade_date DESC, score DESC LIMIT ?",
+            conn,
+            params=(limit,),
+        )
+

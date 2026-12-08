@@ -13,6 +13,7 @@ from src.analytics import (
 )
 from src.db import DEFAULT_DB_PATH, list_synced_dates, save_day_snapshot
 from src.fetcher import fetch_day_pools, fetch_index_series, get_recent_trade_dates
+from src.trade_analytics import refresh_trade_round_trips
 
 
 @dataclass
@@ -52,8 +53,13 @@ def sync_trade_dates(
     for idx, td in enumerate(to_fetch, start=1):
         if progress_cb:
             progress_cb(idx, total, td)
-        pools, warnings = fetch_day_pools(td, bypass_proxy=bypass_proxy)
+        pools, warnings, has_failure = fetch_day_pools(td, bypass_proxy=bypass_proxy)
         result.warnings.extend(warnings)
+
+        if has_failure:
+            result.warnings.append(f"{td}: 部分接口拉取异常，为防止写入残缺统计（如跌停数归零），已跳过保存")
+            result.skipped_dates.append(td)
+            continue
 
         zt_df = pools["zt_pool"]
         prev_zt_df = pools["prev_zt_pool"]
@@ -86,6 +92,9 @@ def sync_trade_dates(
             db_path=db_path,
         )
         result.synced_dates.append(td)
+
+    if result.synced_dates:
+        refresh_trade_round_trips(db_path=db_path)
 
     return result
 
