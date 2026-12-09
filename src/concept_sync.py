@@ -156,8 +156,13 @@ def rebuild_concept_daily(
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
     min_members: int = 5,
     max_members: int = 250,
+    incremental_days: int | None = None,
 ) -> int:
-    """Recompute daily concept strength, 20cm+10cm resonance, and ranks across DuckDB history."""
+    """Recompute daily concept strength, 20cm+10cm resonance, and ranks across DuckDB history.
+
+    When `incremental_days` is provided and `concept_daily` already has rows, refreshes only the
+    recent `incremental_days + 30` trading days for sub-second updates.
+    """
     init_history_db(db_path)
     with get_history_connection(db_path) as conn:
         # Mark overly broad/tiny boards as noise automatically (preserve CUSTOM_ curated themes if >= 2 stocks)
@@ -178,9 +183,28 @@ def rebuild_concept_daily(
         if active_cnt == 0:
             return 0
 
-        conn.execute("DELETE FROM concept_daily")
+        cutoff_date: str | None = None
+        if incremental_days is not None and int(incremental_days) > 0:
+            existing_cd = conn.execute("SELECT COUNT(*) FROM concept_daily").fetchone()[0]
+            if existing_cd and int(existing_cd) > 0:
+                d_rows = conn.execute(
+                    "SELECT DISTINCT trade_date FROM daily_bars ORDER BY trade_date DESC LIMIT ?",
+                    [int(incremental_days) + 30],
+                ).fetchall()
+                if d_rows:
+                    cutoff_date = str(d_rows[-1][0])
+
+        if cutoff_date:
+            conn.execute("DELETE FROM concept_daily WHERE trade_date >= ?", [cutoff_date])
+            date_filter_sql = "AND b.trade_date >= ?"
+            sql_params: list = [cutoff_date]
+        else:
+            conn.execute("DELETE FROM concept_daily")
+            date_filter_sql = ""
+            sql_params = []
+
         conn.execute(
-            """
+            f"""
             INSERT INTO concept_daily (
                 trade_date, concept_code, concept_name, member_count,
                 zt_count, zt_20cm_count, zt_10cm_count, has_resonance,
@@ -206,7 +230,7 @@ def rebuild_concept_daily(
                 INNER JOIN stock_concepts sc ON b.code = sc.code
                 INNER JOIN concept_meta cm ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
                 LEFT JOIN stock_meta sm ON b.code = sm.code
-                WHERE b.tradestatus = 1 AND b.is_st = 0
+                WHERE b.tradestatus = 1 AND b.is_st = 0 {date_filter_sql}
                 GROUP BY b.trade_date, sc.concept_code, cm.concept_name, cm.member_count
             ),
             scored AS (
@@ -228,7 +252,8 @@ def rebuild_concept_daily(
                 lianban_count, max_height, zb_count, zb_rate,
                 avg_pct, up_ratio, total_amount, rank_by_zt
             FROM scored
-            """
+            """,
+            sql_params,
         )
         cnt = conn.execute("SELECT COUNT(*) FROM concept_daily").fetchone()[0]
     return int(cnt or 0)

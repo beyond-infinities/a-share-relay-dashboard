@@ -272,3 +272,63 @@ def test_overlapping_multilabel_tags_without_bar_duplication(tmp_path):
     f10_stats = load_f10_stats(db_path=duck_file)
     assert f10_stats == {"f10_stocks": 4, "custom_themes": 1}
 
+
+def test_multi_wave_flat_dragon_query_and_incremental_rebuild(tmp_path):
+    """Multi-wave query keeps overlapping stock under each theme (no dedup) and incremental rebuild preserves older waves."""
+    from src.history_store import load_dragon_candidates_for_waves
+
+    duck_file = tmp_path / "multi_wave.duckdb"
+    meta = pd.DataFrame(
+        [
+            {"code": "600410", "bs_code": "sh.600410", "name": "华胜天成", "industry": "IT", "board": "MAIN", "limit_pct": 10.0},
+            {"code": "000158", "bs_code": "sz.000158", "name": "常山北明", "industry": "IT", "board": "MAIN", "limit_pct": 10.0},
+            {"code": "002261", "bs_code": "sz.002261", "name": "拓维信息", "industry": "IT", "board": "MAIN", "limit_pct": 10.0},
+            {"code": "300339", "bs_code": "sz.300339", "name": "润和软件", "industry": "IT", "board": "CHINEXT", "limit_pct": 20.0},
+        ]
+    )
+    upsert_stock_meta(meta, db_path=duck_file)
+    # Stock 600410 sits in BOTH Theme A (华为昇腾) and Theme B (华为鸿蒙)
+    upsert_concept_members("CUSTOM_A", "华为昇腾", ["600410", "000158", "002261"], is_noise=0, db_path=duck_file)
+    upsert_concept_members("CUSTOM_B", "华为鸿蒙", ["600410", "000158", "300339"], is_noise=0, db_path=duck_file)
+
+    rows = [
+        # Quiet day
+        {"trade_date": "20261102", "code": "600410", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "preclose": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 2.0, "pct_chg": 0.0},
+        {"trade_date": "20261102", "code": "000158", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "preclose": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 2.0, "pct_chg": 0.0},
+        {"trade_date": "20261102", "code": "002261", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "preclose": 10.0, "volume": 1e6, "amount": 1e8, "turnover": 2.0, "pct_chg": 0.0},
+        {"trade_date": "20261102", "code": "300339", "open": 20.0, "high": 20.2, "low": 19.8, "close": 20.0, "preclose": 20.0, "volume": 1e6, "amount": 1e8, "turnover": 2.0, "pct_chg": 0.0},
+        # Launch day
+        {"trade_date": "20261103", "code": "600410", "open": 10.2, "high": 11.0, "low": 10.1, "close": 11.0, "preclose": 10.0, "volume": 2e6, "amount": 3e8, "turnover": 8.0, "pct_chg": 10.0},
+        {"trade_date": "20261103", "code": "000158", "open": 10.2, "high": 11.0, "low": 10.1, "close": 11.0, "preclose": 10.0, "volume": 2e6, "amount": 3e8, "turnover": 8.0, "pct_chg": 10.0},
+        {"trade_date": "20261103", "code": "002261", "open": 10.1, "high": 11.0, "low": 10.0, "close": 11.0, "preclose": 10.0, "volume": 2e6, "amount": 2e8, "turnover": 7.0, "pct_chg": 10.0},
+        {"trade_date": "20261103", "code": "300339", "open": 20.5, "high": 24.0, "low": 20.2, "close": 24.0, "preclose": 20.0, "volume": 2e6, "amount": 4e8, "turnover": 9.0, "pct_chg": 20.0},
+        # Day 2
+        {"trade_date": "20261104", "code": "600410", "open": 11.2, "high": 12.1, "low": 11.1, "close": 12.1, "preclose": 11.0, "volume": 3e6, "amount": 4e8, "turnover": 10.0, "pct_chg": 10.0},
+        {"trade_date": "20261104", "code": "000158", "open": 11.1, "high": 11.6, "low": 11.0, "close": 11.5, "preclose": 11.0, "volume": 2e6, "amount": 3e8, "turnover": 8.0, "pct_chg": 4.55},
+        {"trade_date": "20261104", "code": "002261", "open": 11.0, "high": 11.5, "low": 10.8, "close": 11.3, "preclose": 11.0, "volume": 2e6, "amount": 2e8, "turnover": 7.0, "pct_chg": 2.73},
+        {"trade_date": "20261104", "code": "300339", "open": 24.2, "high": 25.5, "low": 23.8, "close": 25.0, "preclose": 24.0, "volume": 2e6, "amount": 4e8, "turnover": 10.0, "pct_chg": 4.17},
+    ]
+    for r in rows:
+        r["is_st"] = 0
+        r["tradestatus"] = 1
+
+    upsert_daily_bars(annotate_bars_limit_and_lianban(pd.DataFrame(rows)), db_path=duck_file)
+    rebuild_historical_emotion(db_path=duck_file)
+    rebuild_concept_daily(db_path=duck_file, min_members=2, max_members=250)
+    w_cnt, c_cnt = build_theme_waves_and_dragons(db_path=duck_file)
+    assert w_cnt == 2
+    assert c_cnt > 0
+
+    waves = load_theme_waves(sustained_only=False, db_path=duck_file)
+    all_wids = waves["wave_id"].tolist()
+    flat = load_dragon_candidates_for_waves(all_wids, trade_date="20261104", db_path=duck_file)
+    # 600410 appears under BOTH 华为昇腾 and 华为鸿蒙 in flat multi-wave view
+    h_rows = flat[flat["code"] == "600410"]
+    assert set(h_rows["concept_name"]) == {"华为昇腾", "华为鸿蒙"}
+
+    # Incremental 30-day rebuild produces the exact same wave/candidate totals
+    w_inc, c_inc = build_theme_waves_and_dragons(incremental_days=30, db_path=duck_file)
+    assert w_inc == w_cnt
+    assert c_inc == c_cnt
+
+

@@ -94,6 +94,8 @@ def test_run_unified_sync_pipeline_orchestration_and_error_isolation(tmp_path):
 
     with (
         patch("src.pipeline.sync_latest_n_days", return_value=SyncResult(synced_dates=["20261208"])) as m_eod,
+        patch("src.pipeline.sync_benchmark_indices", return_value=(400, [])),
+        patch("src.pipeline.sync_anomaly_candidates_qfq", return_value=(50, 1500)),
         patch(
             "src.pipeline.sync_baostock_history",
             return_value=HistorySyncReport(total_stocks=10, synced_stocks=2, skipped_stocks=8, bars_written=20, rebuilt_days=50),
@@ -135,3 +137,63 @@ def test_run_unified_sync_pipeline_orchestration_and_error_isolation(tmp_path):
     assert rep_err.steps[0].ok is False
     assert rep_err.steps[1].ok is True
     assert "8 笔" in rep_err.steps[1].summary
+
+
+def test_sync_job_manager_async_lifecycle_and_concurrency_guard():
+    import threading
+    import time
+
+    from src.pipeline import PipelineReport, PipelineStepResult
+    from src.sync_jobs import SyncJobManager
+
+    mgr = SyncJobManager(max_history=5)
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _slow_runner(cb):
+        started.set()
+        cb("阶段1", 0.4, "执行中...")
+        gate.wait(timeout=3.0)
+        cb("阶段2", 0.9, "收尾中...")
+        return PipelineReport(steps=[PipelineStepResult("测试任务", True, "完成")])
+
+    ok, snap = mgr.submit_task("异步测试任务", _slow_runner)
+    assert ok is True
+    assert snap.status == "running"
+    assert started.wait(timeout=2.0)
+
+    # Concurrent submission must be rejected cleanly while running
+    ok2, msg2 = mgr.submit_task("重复任务", lambda cb: PipelineReport())
+    assert ok2 is False
+    assert "正在运行" in str(msg2)
+
+    gate.set()
+    for _ in range(50):
+        cur = mgr.get_latest_snapshot()
+        if cur and cur.status != "running":
+            break
+        time.sleep(0.05)
+
+    final = mgr.get_latest_snapshot()
+    assert final is not None
+    assert final.status == "completed"
+    assert final.progress == 1.0
+    assert final.report is not None and final.report.all_ok is True
+    assert len(mgr.get_history()) == 1
+
+    # Verify exception handling marks job as failed cleanly
+    def _boom(_cb):
+        raise RuntimeError("boom")
+
+    ok3, _ = mgr.submit_task("失败测试任务", _boom)
+    assert ok3 is True
+    for _ in range(50):
+        cur = mgr.get_latest_snapshot()
+        if cur and cur.status != "running":
+            break
+        time.sleep(0.05)
+    err_snap = mgr.get_latest_snapshot()
+    assert err_snap is not None
+    assert err_snap.status == "failed"
+    assert "boom" in (err_snap.error or "")
+

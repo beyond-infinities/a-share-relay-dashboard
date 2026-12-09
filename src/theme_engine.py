@@ -146,27 +146,49 @@ def compute_5m_vwap_metrics(
 def build_theme_waves_and_dragons(
     *,
     lookback_days: int = 400,
+    incremental_days: int | None = None,
     min_launch_zt: int = 2,
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
 ) -> tuple[int, int]:
     """Run Theme Wave State Machine over concept_daily and score pruned Top-3 dragon candidates.
 
-    Uses `concept_daily` + `stock_concepts` when concepts are synced.
-    Returns (wave_count, dragon_candidate_row_count).
+    When `incremental_days` is provided (e.g., 30) and `theme_waves` is already populated,
+    only recalculates the recent active window (with a 30-day wave-span buffer) and merges
+    into DuckDB cleanly (~10-20x faster than full 3-year rebuild).
+    Returns total (wave_count, dragon_candidate_row_count) stored in DuckDB.
     """
     init_history_db(db_path)
     with get_history_connection(db_path, read_only=True) as conn:
+        existing_w_cnt = int(conn.execute("SELECT COUNT(*) FROM theme_waves").fetchone()[0] or 0)
+        use_incremental = (
+            incremental_days is not None
+            and int(incremental_days) > 0
+            and existing_w_cnt > 0
+        )
+        fetch_limit = (int(incremental_days) + 30) if use_incremental else int(lookback_days)
+
         dates_rows = conn.execute(
             "SELECT trade_date FROM hist_market_daily ORDER BY trade_date DESC LIMIT ?",
-            [int(lookback_days)],
+            [fetch_limit],
         ).fetchall()
         if not dates_rows:
             return 0, 0
         valid_dates = sorted(str(r[0]) for r in dates_rows)
         min_date = valid_dates[0]
+        merge_cutoff: str | None = (
+            valid_dates[-min(int(incremental_days), len(valid_dates))]
+            if use_incremental
+            else None
+        )
 
         cd_df = conn.execute(
-            "SELECT * FROM concept_daily WHERE trade_date >= ? ORDER BY concept_code ASC, trade_date ASC",
+            """
+            SELECT trade_date, concept_code, concept_name, member_count,
+                   zt_count, avg_pct, up_ratio, has_resonance, zb_rate, max_height
+            FROM concept_daily
+            WHERE trade_date >= ?
+            ORDER BY concept_code ASC, trade_date ASC
+            """,
             [min_date],
         ).df()
         if cd_df.empty:
@@ -184,13 +206,17 @@ def build_theme_waves_and_dragons(
         ).df()
         sc_df = conn.execute("SELECT concept_code, code FROM stock_concepts").df()
 
-        # Load relevant daily bars in window
+        # Load ONLY daily bars of stocks belonging to active (non-noise) concepts
         bars_df = conn.execute(
             """
             SELECT b.trade_date, b.code, COALESCE(m.name, '') AS name, COALESCE(m.limit_pct, 10.0) AS limit_pct,
-                   b.open, b.high, b.low, b.close, b.preclose, b.pct_chg, b.turnover, b.amount,
-                   b.is_st, b.is_zt, b.is_dt, b.touched_zt, b.lianban_count
+                   b.low, b.close, b.preclose, b.pct_chg, b.amount, b.is_zt, b.lianban_count
             FROM daily_bars b
+            INNER JOIN (
+                SELECT DISTINCT sc.code
+                FROM stock_concepts sc
+                INNER JOIN concept_meta cm ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
+            ) ac ON b.code = ac.code
             LEFT JOIN stock_meta m ON b.code = m.code
             WHERE b.trade_date >= ? AND b.tradestatus = 1 AND b.is_st = 0
             """,
@@ -203,51 +229,83 @@ def build_theme_waves_and_dragons(
             [min_date],
         ).df()
 
-    mkt_map = {str(r["trade_date"]): r.to_dict() for _, r in mkt_df.iterrows()}
-    concept_members: dict[str, set[str]] = (
-        sc_df.groupby("concept_code")["code"].apply(lambda s: set(s.astype(str))).to_dict()
-        if not sc_df.empty
-        else {}
-    )
+    mkt_map: dict[str, tuple[float, float, float]] = {}
+    for row in mkt_df.itertuples(index=False):
+        emo = float(row.emotion_score) if pd.notna(row.emotion_score) else 50.0
+        prev_emo = float(row.prev_emotion_score) if pd.notna(row.prev_emotion_score) else emo
+        zb = float(row.zb_rate) if pd.notna(row.zb_rate) else 0.0
+        mkt_map[str(row.trade_date)] = (emo, prev_emo, zb)
 
-    # Index bars by trade_date and preloaded 5m bars by trade_date for fast in-memory slicing
-    bars_by_date: dict[str, pd.DataFrame] = {
-        str(td): grp for td, grp in bars_df.groupby("trade_date", sort=False)
-    }
-    bars_5m_by_date: dict[str, pd.DataFrame] = (
-        {str(td): grp for td, grp in all_5m_df.groupby("trade_date", sort=False)}
-        if not all_5m_df.empty
-        else {}
-    )
+    concept_members: dict[str, list[str]] = {}
+    if not sc_df.empty:
+        for cc, grp in sc_df.groupby("concept_code", sort=False):
+            concept_members[str(cc)] = list(dict.fromkeys(grp["code"].astype(str).tolist()))
 
-    # --- Stage 1: Theme Wave State Machine ---
+    # Index bars as {trade_date: {code: (name, limit_pct, low, close, preclose, pct_chg, amount, is_zt, lianban_count)}}
+    # Using zip over column lists is ~4-5x faster than pandas itertuples()
+    bars_by_date: dict[str, dict[str, tuple]] = {}
+    if not bars_df.empty:
+        col_td = bars_df["trade_date"].astype(str).tolist()
+        col_code = bars_df["code"].astype(str).tolist()
+        col_name = bars_df["name"].fillna("").astype(str).tolist()
+        col_lim = bars_df["limit_pct"].fillna(10.0).astype(float).tolist()
+        col_low = bars_df["low"].fillna(0.0).astype(float).tolist()
+        col_cls = bars_df["close"].fillna(0.0).astype(float).tolist()
+        col_pre = bars_df["preclose"].fillna(0.0).astype(float).tolist()
+        col_pct = bars_df["pct_chg"].fillna(0.0).astype(float).tolist()
+        col_amt = bars_df["amount"].fillna(0.0).astype(float).tolist()
+        col_zt = bars_df["is_zt"].fillna(0).astype(int).tolist()
+        col_lb = bars_df["lianban_count"].fillna(0).astype(int).tolist()
+        for td_s, code_s, nm, lim_v, low_v, cls_v, pre_v, pct_v, amt_v, zt_v, lb_v in zip(
+            col_td, col_code, col_name, col_lim, col_low, col_cls, col_pre, col_pct, col_amt, col_zt, col_lb
+        ):
+            d_map = bars_by_date.get(td_s)
+            if d_map is None:
+                d_map = {}
+                bars_by_date[td_s] = d_map
+            d_map[code_s] = (nm, lim_v, low_v, cls_v, pre_v, pct_v, amt_v, zt_v, lb_v)
+
+    bars_5m_by_date: dict[str, pd.DataFrame] = {}
+    if not all_5m_df.empty:
+        all_5m_df["code"] = all_5m_df["code"].astype(str)
+        bars_5m_by_date = {str(td): grp for td, grp in all_5m_df.groupby("trade_date", sort=False)}
+
+    # --- Stage 1: Theme Wave State Machine (fast Python tuple iteration) ---
     waves: list[dict[str, Any]] = []
     wave_days_map: dict[str, list[dict[str, Any]]] = {}
 
     for c_code, grp in cd_df.groupby("concept_code", sort=False):
-        g = grp.sort_values("trade_date").reset_index(drop=True)
-        c_name = str(g["concept_name"].iloc[0])
-        mem_cnt = int(g["member_count"].iloc[0])
+        c_code_s = str(c_code)
+        td_list = grp["trade_date"].astype(str).tolist()
+        zt_list = grp["zt_count"].fillna(0).astype(int).tolist()
+        avg_pct_list = grp["avg_pct"].fillna(0.0).astype(float).tolist()
+        up_ratio_list = grp["up_ratio"].fillna(0.0).astype(float).tolist()
+        has_res_list = grp["has_resonance"].fillna(0).astype(int).tolist()
+        zb_rate_list = grp["zb_rate"].fillna(0.0).astype(float).tolist()
+        max_h_list = grp["max_height"].fillna(0).astype(int).tolist()
+
+        c_name = str(grp["concept_name"].iloc[0])
+        mem_cnt = int(grp["member_count"].iloc[0])
         req_zt = max(min_launch_zt, 3 if mem_cnt > 80 else 2)
 
         active: dict[str, Any] | None = None
         active_days: list[dict[str, Any]] = []
         quiet_streak = 0
+        n_rows = len(td_list)
 
-        for i in range(len(g)):
-            row = g.iloc[i]
-            td = str(row["trade_date"])
-            zt_c = int(row["zt_count"])
-            avg_pct = float(row["avg_pct"] or 0.0)
-            up_ratio = float(row["up_ratio"] or 0.0)
-            has_res = int(row["has_resonance"] or 0)
-            zb_rate = float(row["zb_rate"] or 0.0)
-            max_h = int(row["max_height"] or 0)
+        for i in range(n_rows):
+            td = td_list[i]
+            zt_c = zt_list[i]
+            avg_pct = avg_pct_list[i]
+            up_ratio = up_ratio_list[i]
+            has_res = has_res_list[i]
+            zb_rate = zb_rate_list[i]
+            max_h = max_h_list[i]
 
             if active is None:
-                # Check prior 3 days quietness
-                prev_slice = g.iloc[max(0, i - 3) : i]
-                prev_avg_zt = float(prev_slice["zt_count"].mean()) if not prev_slice.empty else 0.0
+                p_start = max(0, i - 3)
+                prev_cnt = i - p_start
+                prev_avg_zt = (sum(zt_list[p_start:i]) / prev_cnt) if prev_cnt > 0 else 0.0
                 linkage_ok = (avg_pct >= 2.0) or (up_ratio >= 0.65) or (zt_c >= req_zt + 1)
                 if prev_avg_zt <= 1.5 and zt_c >= req_zt and linkage_ok:
                     launch_score = round(
@@ -256,10 +314,10 @@ def build_theme_waves_and_dragons(
                         + (20.0 if has_res == 1 else 0.0),
                         1,
                     )
-                    wid = f"{c_code}_{td}"
+                    wid = f"{c_code_s}_{td}"
                     active = {
                         "wave_id": wid,
-                        "concept_code": str(c_code),
+                        "concept_code": c_code_s,
                         "concept_name": c_name,
                         "launch_date": td,
                         "end_date": td,
@@ -288,10 +346,7 @@ def build_theme_waves_and_dragons(
             # Inside an active wave
             prev_day = active_days[-1]
             day_num = len(active_days) + 1
-            mkt = mkt_map.get(td, {})
-            mkt_emo = float(mkt.get("emotion_score") or 50.0)
-            mkt_prev = float(mkt.get("prev_emotion_score") or mkt_emo)
-            mkt_zb = float(mkt.get("zb_rate") or 0.0)
+            mkt_emo, mkt_prev, mkt_zb = mkt_map.get(td, (50.0, 50.0, 0.0))
 
             theme_div = (
                 (prev_day["zt_count"] >= 2 and zt_c <= prev_day["zt_count"] * 0.6)
@@ -303,8 +358,10 @@ def build_theme_waves_and_dragons(
 
             active["end_date"] = td
             active["duration_days"] = day_num
-            active["peak_zt_count"] = max(active["peak_zt_count"], zt_c)
-            active["peak_max_height"] = max(active["peak_max_height"], max_h)
+            if zt_c > active["peak_zt_count"]:
+                active["peak_zt_count"] = zt_c
+            if max_h > active["peak_max_height"]:
+                active["peak_max_height"] = max_h
             if is_div:
                 active["divergence_dates"].append(td)
 
@@ -344,7 +401,15 @@ def build_theme_waves_and_dragons(
             waves.append(active)
             wave_days_map[active["wave_id"]] = active_days
 
+    if merge_cutoff is not None:
+        waves = [w for w in waves if w["end_date"] >= merge_cutoff]
+
     if not waves:
+        if use_incremental:
+            with get_history_connection(db_path, read_only=True) as conn:
+                w_tot = int(conn.execute("SELECT COUNT(*) FROM theme_waves").fetchone()[0] or 0)
+                c_tot = int(conn.execute("SELECT COUNT(*) FROM dragon_candidates").fetchone()[0] or 0)
+            return w_tot, c_tot
         return 0, 0
 
     # --- Stage 2: Prune to Core Candidates (Top-3 Gain + Highest Board) & Score ---
@@ -354,70 +419,77 @@ def build_theme_waves_and_dragons(
         if w["sustained_3d"] == 0 and w["status"] == "ENDED":
             continue
         wid = w["wave_id"]
-        members = concept_members.get(w["concept_code"], set())
+        members = concept_members.get(w["concept_code"])
         if not members:
             continue
 
         launch_td = w["launch_date"]
-        launch_bars = bars_by_date.get(launch_td, pd.DataFrame())
-        if launch_bars.empty:
+        launch_day_dict = bars_by_date.get(launch_td)
+        if not launch_day_dict:
             continue
-        launch_sub = launch_bars[launch_bars["code"].isin(members)]
-        base_price_map = dict(zip(launch_sub["code"].astype(str), pd.to_numeric(launch_sub["preclose"], errors="coerce")))
+        base_price_map: dict[str, float] = {}
+        for c in members:
+            rec = launch_day_dict.get(c)
+            if rec is not None and rec[4] > 0:
+                base_price_map[c] = rec[4]
+        if not base_price_map:
+            continue
 
         for d_info in wave_days_map[wid]:
             if d_info["wave_day_num"] < 2:
                 continue
             td = d_info["trade_date"]
-            day_bars = bars_by_date.get(td, pd.DataFrame())
-            if day_bars.empty:
-                continue
-            sub = day_bars[day_bars["code"].isin(members)].copy()
-            if sub.empty:
+            day_dict = bars_by_date.get(td)
+            if not day_dict:
                 continue
 
-            sub["base_px"] = sub["code"].astype(str).map(base_price_map)
-            sub = sub[sub["base_px"].notna() & (sub["base_px"] > 0)].copy()
-            if sub.empty:
-                continue
-            sub["cum_ret"] = ((sub["close"] / sub["base_px"] - 1.0) * 100.0).round(2)
-            sub = sub.sort_values(["cum_ret", "lianban_count", "amount"], ascending=[False, False, False]).reset_index(drop=True)
-            sub["gain_rank"] = np.arange(1, len(sub) + 1)
+            matched: list[tuple[float, int, float, str, tuple]] = []
+            day_max_h = 0
+            for c, base_px in base_price_map.items():
+                rec = day_dict.get(c)
+                if rec is None:
+                    continue
+                cum_ret = round((rec[3] / base_px - 1.0) * 100.0, 2)
+                lb = rec[8]
+                if lb > day_max_h:
+                    day_max_h = lb
+                matched.append((cum_ret, lb, rec[6], c, rec))
 
-            day_max_h = int(sub["lianban_count"].max())
+            if not matched:
+                continue
+
+            matched.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+
             # PRUNING: Keep Top-3 cumulative gainers + highest consecutive board leaders (max 5 stocks)
-            pruned = sub[(sub["gain_rank"] <= 3) | ((day_max_h >= 2) & (sub["lianban_count"] == day_max_h))].head(5)
+            pruned: list[tuple[int, float, str, tuple]] = []
+            for rank_idx, (cum_ret, lb, _, code_s, rec) in enumerate(matched, start=1):
+                if rank_idx <= 3 or (day_max_h >= 2 and lb == day_max_h):
+                    pruned.append((rank_idx, cum_ret, code_s, rec))
+                    if len(pruned) >= 5:
+                        break
 
             # Check if 5-minute bars are already cached for this (wave, day)
-            pruned_codes = set(pruned["code"].astype(str).tolist())
-            day_5m = bars_5m_by_date.get(td)
-            bars_5m_df = (
-                day_5m[day_5m["code"].astype(str).isin(pruned_codes)]
-                if (d_info["is_divergence"] and day_5m is not None)
-                else pd.DataFrame()
-            )
             vwap_results: dict[str, dict[str, Any]] = {}
-            if not bars_5m_df.empty:
-                pre_map = dict(zip(pruned["code"].astype(str), pruned["preclose"].astype(float)))
-                lim_map = {
-                    str(r["code"]): round(float(r["preclose"]) * (1.0 + float(r["limit_pct"]) / 100.0), 2)
-                    for _, r in pruned.iterrows()
-                }
-                vwap_results = compute_5m_vwap_metrics(bars_5m_df, pre_map, lim_map)
+            is_div = int(d_info["is_divergence"])
+            if is_div == 1:
+                day_5m = bars_5m_by_date.get(td)
+                if day_5m is not None:
+                    pruned_codes = {item[2] for item in pruned}
+                    bars_5m_df = day_5m[day_5m["code"].astype(str).isin(pruned_codes)]
+                    if not bars_5m_df.empty:
+                        pre_map = {item[2]: item[3][4] for item in pruned}
+                        lim_map = {
+                            item[2]: round(item[3][4] * (1.0 + item[3][1] / 100.0), 2)
+                            for item in pruned
+                        }
+                        vwap_results = compute_5m_vwap_metrics(bars_5m_df, pre_map, lim_map)
 
-            for _, r in pruned.iterrows():
-                code_s = str(r["code"])
-                g_rank = int(r["gain_rank"])
-                lb = int(r["lianban_count"])
-                is_zt = int(r["is_zt"])
-                pct = float(r["pct_chg"] or 0.0)
-                pre = float(r["preclose"] or 0.0)
-                low_px = float(r["low"] or 0.0)
-                is_div = int(d_info["is_divergence"])
+            for g_rank, cum_ret, code_s, rec in pruned:
+                name_s, _, low_px, _, pre, pct, _, is_zt, lb = rec
 
                 # Daily-bar initiative score (0-60)
                 daily_score = 0.0
-                tags: list[str] = [f"波段涨幅#{g_rank}({r['cum_ret']:+.1f}%)"]
+                tags: list[str] = [f"波段涨幅#{g_rank}({cum_ret:+.1f}%)"]
                 if g_rank == 1:
                     daily_score += 20.0
                 elif g_rank == 2:
@@ -458,7 +530,6 @@ def build_theme_waves_and_dragons(
                     total_score = round(min(100.0, daily_score + m5_score), 1)
                 else:
                     m5_score = None
-                    # Scale daily score (0-60) cleanly when 5m bars not yet fetched
                     total_score = round(daily_score, 1)
 
                 candidate_rows.append(
@@ -468,9 +539,9 @@ def build_theme_waves_and_dragons(
                         "code": code_s,
                         "concept_code": w["concept_code"],
                         "concept_name": w["concept_name"],
-                        "name": str(r["name"] or ""),
+                        "name": name_s,
                         "wave_day_num": int(d_info["wave_day_num"]),
-                        "cum_ret_since_launch": float(r["cum_ret"]),
+                        "cum_ret_since_launch": float(cum_ret),
                         "gain_rank_in_theme": g_rank,
                         "lianban_count": lb,
                         "is_divergence_day": is_div,
@@ -508,18 +579,33 @@ def build_theme_waves_and_dragons(
     cand_df = pd.DataFrame(candidate_rows)
 
     with get_history_connection(db_path) as conn:
-        conn.execute("DELETE FROM theme_waves")
+        if merge_cutoff is not None:
+            conn.execute(
+                """
+                DELETE FROM dragon_candidates
+                WHERE trade_date >= ?
+                   OR wave_id IN (SELECT wave_id FROM theme_waves WHERE end_date >= ?)
+                """,
+                [merge_cutoff, merge_cutoff],
+            )
+            conn.execute("DELETE FROM theme_waves WHERE end_date >= ?", [merge_cutoff])
+        else:
+            conn.execute("DELETE FROM theme_waves")
+            conn.execute("DELETE FROM dragon_candidates")
+
         conn.register("tmp_w", wave_df)
-        conn.execute("INSERT INTO theme_waves SELECT * FROM tmp_w")
+        conn.execute("INSERT OR REPLACE INTO theme_waves SELECT * FROM tmp_w")
         conn.unregister("tmp_w")
 
-        conn.execute("DELETE FROM dragon_candidates")
         if not cand_df.empty:
             conn.register("tmp_dc", cand_df)
-            conn.execute("INSERT INTO dragon_candidates SELECT * FROM tmp_dc")
+            conn.execute("INSERT OR REPLACE INTO dragon_candidates SELECT * FROM tmp_dc")
             conn.unregister("tmp_dc")
 
-    return len(wave_df), len(cand_df)
+        total_waves = int(conn.execute("SELECT COUNT(*) FROM theme_waves").fetchone()[0] or 0)
+        total_cands = int(conn.execute("SELECT COUNT(*) FROM dragon_candidates").fetchone()[0] or 0)
+
+    return total_waves, total_cands
 
 
 def sync_pruned_5m_bars(
@@ -558,8 +644,10 @@ def sync_pruned_5m_bars(
         ).df()
 
     if pairs_df.empty:
-        # Still re-score in case waves were rebuilt on existing cached 5m bars
-        _, report.rescored_rows = build_theme_waves_and_dragons(db_path=db_path)
+        # Still re-score the recent window in case waves were rebuilt on existing cached 5m bars
+        _, report.rescored_rows = build_theme_waves_and_dragons(
+            db_path=db_path, incremental_days=max(30, int(lookback_days))
+        )
         return report
 
     report.target_pairs = len(pairs_df)
@@ -652,7 +740,9 @@ def sync_pruned_5m_bars(
             pass
         socket.setdefaulttimeout(old_timeout)
 
-    _, report.rescored_rows = build_theme_waves_and_dragons(db_path=db_path)
+    _, report.rescored_rows = build_theme_waves_and_dragons(
+        db_path=db_path, incremental_days=max(30, int(lookback_days))
+    )
     return report
 
 

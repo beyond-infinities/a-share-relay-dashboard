@@ -115,3 +115,22 @@ def test_sync_skips_partial_transient_failure(tmp_path, monkeypatch):
     assert res.synced_dates == []
     assert "20261207" in res.skipped_dates
     assert db.list_synced_dates(db_file) == []
+
+
+def test_local_usage_telemetry_roundtrip(tmp_path):
+    db_file = tmp_path / "usage.db"
+    db.record_usage_event("🔥 连板梯队与接力台", "page_view", db_path=db_file)
+    db.record_usage_event("🐉 主线题材与龙头雷达", "page_view", db_path=db_file)
+    db.record_usage_event("🐉 主线题材与龙头雷达", "save_custom_theme", "开盘啦·华为昇腾", db_path=db_file)
+
+    summary = db.load_usage_summary(days=30, db_path=db_file)
+    assert summary["total_events"] == 3
+    assert summary["active_days"] == 1
+    assert len(summary["by_page"]) == 2
+    assert len(summary["by_action"]) == 1
+    assert summary["by_action"].iloc[0]["动作"] == "save_custom_theme"
+
+    db.clear_usage_events(db_path=db_file)
+    cleared = db.load_usage_summary(days=30, db_path=db_file)
+    assert cleared["total_events"] == 0
+

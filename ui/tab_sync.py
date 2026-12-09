@@ -1,0 +1,527 @@
+"""Tab 8: Asynchronous Unified Data Sync Center, Split Stage 4 Jobs & Local Usage Telemetry."""
+
+from __future__ import annotations
+
+import plotly.graph_objects as go
+import streamlit as st
+
+from src.db import clear_usage_events, list_synced_dates, load_usage_summary
+from src.history_store import get_dragon_stats, get_history_stats, load_f10_stats
+from src.history_sync import rebuild_historical_emotion
+from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult
+from src.sync import sync_trade_dates
+from src.trade_analytics import refresh_trade_round_trips
+from ui.common import (
+    CYAN,
+    ORANGE,
+    RED,
+    apply_chart_layout,
+    fmt_date,
+    get_sync_job_manager,
+    render_section_anchor,
+    track_action,
+)
+
+_SYNC_PRESETS: dict[str, dict] = {
+    "daily_eod": {
+        "label": "⚡ 每日盘后快同步 (15:35后 · 秒级 · 不含第四步)",
+        "desc": "仅执行轻快步骤：拉取今日涨跌停池+指数、给近15天新涨停/交割单股增量打 F10 多标签、刷新交割单归因（耗时第四步已拆出独立执行）。",
+        "sync_eod": True,
+        "eod_days": 1,
+        "eod_force": True,
+        "history_mode": "none",
+        "history_years": 3,
+        "sync_concepts": True,
+        "concept_lookback_days": 15,
+        "concept_force": False,
+        "rebuild_waves": False,
+        "wave_mode": "incremental",
+        "wave_incremental_days": 30,
+        "sync_5m": False,
+        "days_5m": 30,
+        "refresh_trades": True,
+    },
+    "evening_full": {
+        "label": "🌙 晚间全量增量同步 (17:30后 · 断点续传)",
+        "desc": "Baostock 收盘日线就绪后，补齐近3天盘后池、全市场日线断点增量+3年情绪、近30天 F10 多标签、近30天波段增量+剪枝5m 与交割单归因。",
+        "sync_eod": True,
+        "eod_days": 3,
+        "eod_force": False,
+        "history_mode": "full_market",
+        "history_years": 3,
+        "sync_concepts": True,
+        "concept_lookback_days": 30,
+        "concept_force": False,
+        "rebuild_waves": True,
+        "wave_mode": "incremental",
+        "wave_incremental_days": 30,
+        "sync_5m": True,
+        "days_5m": 30,
+        "refresh_trades": True,
+    },
+    "backfill_deep": {
+        "label": "📥 深度回溯 / 补全历史 (含交割单K线与90天剪枝5m)",
+        "desc": "回溯近10天盘后池、补齐交割单个股3年K线、近90天活跃股 F10 多标签、近30天波段增量与近90天分歧日剪枝5分钟VWAP。",
+        "sync_eod": True,
+        "eod_days": 10,
+        "eod_force": False,
+        "history_mode": "trades_only",
+        "history_years": 3,
+        "sync_concepts": True,
+        "concept_lookback_days": 90,
+        "concept_force": False,
+        "rebuild_waves": True,
+        "wave_mode": "incremental",
+        "wave_incremental_days": 30,
+        "sync_5m": True,
+        "days_5m": 90,
+        "refresh_trades": True,
+    },
+    "custom": {
+        "label": "🛠️ 自定义勾选步骤",
+        "desc": "自由组合下方 5 个同步阶段与参数，后台异步顺序执行。",
+    },
+}
+
+
+def _apply_sync_preset() -> None:
+    preset_key = st.session_state.get("sc_preset", "daily_eod")
+    cfg = _SYNC_PRESETS.get(preset_key)
+    if not cfg or preset_key == "custom":
+        return
+    for field in (
+        "sync_eod",
+        "eod_days",
+        "eod_force",
+        "history_mode",
+        "history_years",
+        "sync_concepts",
+        "concept_lookback_days",
+        "concept_force",
+        "rebuild_waves",
+        "wave_mode",
+        "wave_incremental_days",
+        "sync_5m",
+        "days_5m",
+        "refresh_trades",
+    ):
+        st.session_state[f"sc_{field}"] = cfg[field]
+
+
+@st.fragment(run_every=3)
+def _render_live_job_history() -> None:
+    """Live-updating background task log and history viewer inside Tab 8."""
+    mgr = get_sync_job_manager()
+    history = mgr.get_history()
+    if not history:
+        st.caption("暂无后台异步任务执行记录。提交任意同步任务后，这里会实时滚动显示阶段日志与执行结果。")
+        return
+
+    latest = history[0]
+    with st.container(border=True):
+        badge = {"running": "⏳ 运行中", "completed": "✅ 已完成", "failed": "⚠️ 有异常"}.get(latest.status, latest.status)
+        st.markdown(
+            f"**最新任务：{latest.title}** · `{badge}` · 启动 `{latest.started_at}` · 耗时 **{latest.elapsed_sec:.1f}s**"
+        )
+        if latest.status == "running":
+            st.progress(latest.progress, text=f"{latest.stage} — {latest.detail}")
+        if latest.report and latest.report.steps:
+            for step in latest.report.steps:
+                icon = "✅" if step.ok else "❌"
+                st.markdown(f"- {icon} **{step.stage}**：{step.summary}")
+            if latest.report.warnings:
+                with st.expander(f"⚠️ 警告明细 ({len(latest.report.warnings)} 条)", expanded=False):
+                    for w in latest.report.warnings[:15]:
+                        st.write(f"- {w}")
+        if latest.logs:
+            with st.expander(f"📜 实时执行日志 ({len(latest.logs)} 行)", expanded=(latest.status == "running")):
+                st.code("\n".join(latest.logs[-25:]), language="text")
+
+    if len(history) > 1:
+        with st.expander(f"🗂️ 更早的后台任务记录 ({len(history) - 1} 条)", expanded=False):
+            for h in history[1:]:
+                b_ico = "✅" if h.status == "completed" else ("⏳" if h.status == "running" else "⚠️")
+                st.markdown(
+                    f"- {b_ico} **{h.title}** | `{h.started_at}` → `{h.finished_at or '运行中'}` | "
+                    f"耗时 {h.elapsed_sec:.1f}s | {h.detail}"
+                )
+
+
+def _submit_async_feedback(ok: bool, info, action_tag: str) -> None:
+    if ok:
+        track_action("⚙️ 数据同步中心", action_tag, info.title)
+        st.toast(f"🚀 已提交后台异步任务「{info.title}」，可自由切换其他页面！", icon="🚀")
+        st.rerun()
+    else:
+        st.warning(str(info))
+
+
+def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> None:
+    """Render Tab 8: Asynchronous Unified Data Sync Center + Split Stage 4 + Usage Telemetry."""
+    st.subheader("⚙️ 异步数据同步中心与使用频次看板")
+    st.caption(
+        "所有同步与重算均在**后台线程异步执行**，不阻塞你切页复盘；完成后页面右上角自动弹出 Toast 通知并在顶部提供一键刷新按钮。"
+    )
+
+    mgr = get_sync_job_manager()
+    is_busy = mgr.is_running()
+
+    # 1. Local database health dashboard
+    render_section_anchor("sync-health")
+    synced_dates = list_synced_dates()
+    hist_stats = get_history_stats()
+    d_stats = get_dragon_stats()
+    f10_stats = load_f10_stats()
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric(
+        "盘后复盘库",
+        f"{len(synced_dates)} 天",
+        delta=f"最新 {fmt_date(synced_dates[0])}" if synced_dates else "待初始化",
+        delta_color="off",
+    )
+    m2.metric(
+        "历史日线底座",
+        f"{hist_stats['stock_count']} 股",
+        delta=f"{hist_stats['bar_count']:,} 条日线" if hist_stats["bar_count"] else "待拉取",
+        delta_color="off",
+    )
+    m3.metric(
+        "3年大盘情绪",
+        f"{hist_stats['rebuilt_days']} 天",
+        delta=f"至 {fmt_date(hist_stats['max_date'])}" if hist_stats["max_date"] else "-",
+        delta_color="off",
+    )
+    m4.metric(
+        "F10 多标签覆盖",
+        f"{f10_stats['f10_stocks']} 股",
+        delta=f"有效概念 {d_stats['active_concepts']} 个",
+        delta_color="off",
+    )
+    m5.metric(
+        "自定义精选题材",
+        f"{f10_stats['custom_themes']} 个",
+        delta=f"3日确认波段 {d_stats['sustained_waves']} 个",
+        delta_color="off",
+    )
+    m6.metric(
+        "剪枝5m分歧日",
+        f"{d_stats['bars_5m_pairs']} 组",
+        delta=f"龙头记录 {d_stats['candidates']:,} 条",
+        delta_color="off",
+    )
+
+    st.divider()
+
+    # Initialize preset state once
+    if "sc_initialized" not in st.session_state:
+        st.session_state["sc_preset"] = "daily_eod"
+        _apply_sync_preset()
+        st.session_state["sc_initialized"] = True
+
+    render_section_anchor("sync-pipeline")
+    st.markdown("### 1️⃣ 统一异步流水线编排")
+    preset_key = st.radio(
+        "快捷场景预设（日常盘后快同步已将耗时的第四步解耦出去，秒级完成）",
+        options=list(_SYNC_PRESETS.keys()),
+        format_func=lambda k: _SYNC_PRESETS[k]["label"],
+        horizontal=True,
+        key="sc_preset",
+        on_change=_apply_sync_preset,
+    )
+    st.caption(
+        f"📋 {_SYNC_PRESETS[preset_key]['desc']} | 当前网络：**{'直连 (绕过代理)' if bypass_proxy else '跟随系统代理'}**"
+    )
+
+    r1_c1, r1_c2, r1_c3 = st.columns(3)
+    with r1_c1:
+        with st.container(border=True):
+            sync_eod = st.checkbox("① 盘后涨跌停池与指数 (market.db)", key="sc_sync_eod")
+            eod_days = st.slider("回溯交易日数", min_value=1, max_value=20, step=1, key="sc_eod_days", disabled=not sync_eod)
+            eod_force = st.checkbox("强制覆盖重抓已有交易日", key="sc_eod_force", disabled=not sync_eod)
+
+    with r1_c2:
+        with st.container(border=True):
+            history_mode = st.selectbox(
+                "② Baostock 历史日线底座 (DuckDB)",
+                options=["none", "trades_only", "full_market"],
+                format_func=lambda m: {
+                    "none": "跳过（不拉取日线）",
+                    "trades_only": "仅补齐交割单个股K线 (快·几秒)",
+                    "full_market": "全市场断点增量 + 3年情绪重建 (17:30后)",
+                }[m],
+                key="sc_history_mode",
+            )
+            history_years = st.number_input(
+                "历史回溯年数",
+                min_value=1,
+                max_value=5,
+                step=1,
+                key="sc_history_years",
+                disabled=(history_mode == "none"),
+            )
+
+    with r1_c3:
+        with st.container(border=True):
+            sync_concepts = st.checkbox("③ F10 现代概念多标签增量 (零限流)", key="sc_sync_concepts")
+            concept_lookback_days = st.slider(
+                "扫描活跃涨停股窗口 (天)",
+                min_value=5,
+                max_value=180,
+                step=5,
+                key="sc_concept_lookback_days",
+                disabled=not sync_concepts,
+            )
+            concept_force = st.checkbox(
+                "忽略缓存强制重打标签",
+                key="sc_concept_force",
+                disabled=not sync_concepts,
+            )
+
+    r2_c1, r2_c2 = st.columns([1.45, 1.0])
+    with r2_c1:
+        with st.container(border=True):
+            w_l, w_r = st.columns(2)
+            rebuild_waves = w_l.checkbox("④-A 重算概念波段与 Top-3 龙头评分", key="sc_rebuild_waves")
+            sync_5m = w_r.checkbox("④-B 剪枝拉取分歧日 5 分钟 VWAP", key="sc_sync_5m")
+            wm_l, wm_r = st.columns(2)
+            wave_mode = wm_l.selectbox(
+                "波段重算模式",
+                options=["incremental", "full"],
+                format_func=lambda m: "近 N 天活跃窗口增量 (快)" if m == "incremental" else "全量 3 年完整重建 (慢)",
+                key="sc_wave_mode",
+                disabled=not (rebuild_waves or sync_5m),
+            )
+            wave_inc_days = wm_r.number_input(
+                "增量窗口天数",
+                min_value=10,
+                max_value=120,
+                step=10,
+                key="sc_wave_incremental_days",
+                disabled=(not (rebuild_waves or sync_5m)) or (wave_mode != "incremental"),
+            )
+            days_5m = st.slider(
+                "剪枝 5 分钟分歧日回溯窗口 (交易日)",
+                min_value=10,
+                max_value=180,
+                step=10,
+                key="sc_days_5m",
+                disabled=not sync_5m,
+            )
+
+    with r2_c2:
+        with st.container(border=True):
+            refresh_trades = st.checkbox("⑤ 刷新交割单大盘情绪/板块/K线归因", key="sc_refresh_trades")
+            st.caption("结合最新盘后池与 DuckDB 历史日线，自动更新交割单买入日情绪分、板块排名、B/S 诊断与卖后 3 日走势。")
+
+    any_selected = bool(
+        sync_eod or (history_mode != "none") or sync_concepts or rebuild_waves or sync_5m or refresh_trades
+    )
+    if st.button(
+        "🚀 后台异步执行勾选的同步流程" if not is_busy else "⏳ 后台已有同步任务运行中...",
+        type="primary",
+        use_container_width=True,
+        disabled=(not any_selected) or is_busy,
+        key="btn_run_unified_pipeline",
+    ):
+        opts = PipelineOptions(
+            sync_eod=bool(sync_eod),
+            eod_days=int(eod_days),
+            eod_force=bool(eod_force),
+            history_mode=str(history_mode),
+            history_years=int(history_years),
+            sync_concepts=bool(sync_concepts),
+            concept_lookback_days=int(concept_lookback_days),
+            concept_force=bool(concept_force),
+            rebuild_waves=bool(rebuild_waves),
+            wave_mode=str(wave_mode),
+            wave_incremental_days=int(wave_inc_days),
+            sync_5m=bool(sync_5m),
+            days_5m=int(days_5m),
+            refresh_trades=bool(refresh_trades),
+        )
+        title = _SYNC_PRESETS[preset_key]["label"].split(" (")[0]
+        ok, info = mgr.submit_pipeline(title, opts, bypass_proxy=bypass_proxy)
+        _submit_async_feedback(ok, info, f"pipeline_{preset_key}")
+
+    st.divider()
+    render_section_anchor("sync-stage4")
+    st.markdown("### 2️⃣ 第四步独立异步专区 & 单步精准维护")
+    st.caption("将耗时的「概念波段重算」与「剪枝 5 分钟 VWAP」彻底拆出，需要看龙头雷达或补分歧日 5m 时单独点跑，全程后台运行不阻塞。")
+
+    d1, d2, d3 = st.columns([1.1, 1.3, 1.0])
+    with d1:
+        if st.button(
+            "⚡ 独立异步：近30天波段增量重算",
+            use_container_width=True,
+            disabled=is_busy or (d_stats["active_concepts"] == 0),
+            help="仅重算最近30天活跃主线波段与龙头评分，历史波段完整保留，不跑全量3年",
+        ):
+            ok, info = mgr.submit_pipeline(
+                "⚡ 近30天波段增量重算",
+                PipelineOptions(
+                    sync_eod=False,
+                    history_mode="none",
+                    sync_concepts=False,
+                    rebuild_waves=True,
+                    wave_mode="incremental",
+                    wave_incremental_days=30,
+                    sync_5m=False,
+                    refresh_trades=False,
+                ),
+            )
+            _submit_async_feedback(ok, info, "stage4_wave_inc30")
+
+    with d2:
+        p5_a, p5_b = st.columns([1.4, 0.8])
+        standalone_5m_days = p5_b.number_input("天数", min_value=10, max_value=180, value=30, step=10, key="sa_5m_days", label_visibility="collapsed")
+        if p5_a.button(
+            f"⏱️ 独立异步：剪枝5m同步(近{int(standalone_5m_days)}天)",
+            use_container_width=True,
+            disabled=is_busy or (d_stats["active_concepts"] == 0),
+            help="仅拉取近 N 天主线分歧日缺失的 5 分钟 K 线并增量重算龙头分",
+        ):
+            ok, info = mgr.submit_pipeline(
+                f"⏱️ 剪枝5m同步(近{int(standalone_5m_days)}天)",
+                PipelineOptions(
+                    sync_eod=False,
+                    history_mode="none",
+                    sync_concepts=False,
+                    rebuild_waves=True,
+                    wave_mode="incremental",
+                    wave_incremental_days=max(30, int(standalone_5m_days)),
+                    sync_5m=True,
+                    days_5m=int(standalone_5m_days),
+                    refresh_trades=False,
+                ),
+            )
+            _submit_async_feedback(ok, info, "stage4_sync_5m")
+
+    with d3:
+        if st.button(
+            "🧱 独立异步：全量3年波段重建",
+            use_container_width=True,
+            disabled=is_busy or (d_stats["active_concepts"] == 0),
+            help="完整重算 3 年全历史概念波段（仅大批量新增概念或首次初始化时需要）",
+        ):
+            ok, info = mgr.submit_pipeline(
+                "🧱 全量3年波段重建",
+                PipelineOptions(
+                    sync_eod=False,
+                    history_mode="none",
+                    sync_concepts=False,
+                    rebuild_waves=True,
+                    wave_mode="full",
+                    sync_5m=False,
+                    refresh_trades=False,
+                ),
+            )
+            _submit_async_feedback(ok, info, "stage4_wave_full")
+
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        if st.button(
+            f"♻️ 异步刷新当前日 ({fmt_date(selected_date) if selected_date else '无'})",
+            use_container_width=True,
+            disabled=is_busy or (not selected_date),
+        ):
+            td_target = str(selected_date)
+
+            def _run_refresh_day(cb):
+                cb("刷新单日收盘", 0.3, f"重新拉取 {fmt_date(td_target)} ...")
+                res = sync_trade_dates([td_target], force=True, bypass_proxy=bypass_proxy)
+                summary = f"已刷新 {fmt_date(td_target)}" if res.synced_dates else "未能更新该日期"
+                return PipelineReport(
+                    steps=[PipelineStepResult("刷新当前复盘日", True, summary, list(res.warnings))],
+                    warnings=list(res.warnings),
+                )
+
+            ok, info = mgr.submit_task(f"♻️ 刷新 {fmt_date(td_target)}", _run_refresh_day)
+            _submit_async_feedback(ok, info, "maint_refresh_day")
+
+    with b2:
+        if st.button(
+            "📐 异步重算3年大盘情绪",
+            use_container_width=True,
+            disabled=is_busy or (hist_stats["bar_count"] == 0),
+        ):
+            def _run_emo(cb):
+                cb("重算3年情绪", 0.3, "正在基于 DuckDB 日线重建全市场情绪与行业热度...")
+                days_cnt = rebuild_historical_emotion()
+                return PipelineReport(
+                    steps=[PipelineStepResult("重算3年大盘情绪", True, f"已重算 {days_cnt} 个交易日")]
+                )
+
+            ok, info = mgr.submit_task("📐 重算3年大盘情绪", _run_emo)
+            _submit_async_feedback(ok, info, "maint_rebuild_emotion")
+
+    with b3:
+        if st.button(
+            "💼 异步刷新交割单归因",
+            use_container_width=True,
+            disabled=is_busy,
+        ):
+            def _run_tr(cb):
+                cb("刷新交割单归因", 0.3, "重新撮合 FIFO 回合并关联情绪/板块/K线诊断...")
+                cnt = refresh_trade_round_trips()
+                return PipelineReport(
+                    steps=[PipelineStepResult("刷新交割单归因", True, f"已刷新 {cnt} 笔交易回合")]
+                )
+
+            ok, info = mgr.submit_task("💼 刷新交割单归因", _run_tr)
+            _submit_async_feedback(ok, info, "maint_refresh_trades")
+
+    st.divider()
+    render_section_anchor("sync-logs")
+    st.markdown("### 3️⃣ 后台任务实时日志与历史")
+    _render_live_job_history()
+
+    st.divider()
+    render_section_anchor("sync-usage")
+    st.markdown("### 4️⃣ 📊 本地使用频次统计（数据驱动后续功能裁剪与优化）")
+    st.caption("纯本地记录在 `data/market.db`（`ui_usage_events` 表），零联网上传；跑 2–4 周后可依据真实高频页面决定下一阶段架构与布局演进。")
+
+    u_col1, u_col2 = st.columns([1.2, 2.5])
+    usage_days = u_col1.selectbox("统计窗口", options=[7, 14, 30, 90], index=2, format_func=lambda d: f"最近 {d} 天", key="usage_days_sel")
+    u_sum = load_usage_summary(days=int(usage_days))
+
+    uk1, uk2, uk3 = st.columns(3)
+    uk1.metric("累计记录交互", f"{u_sum['total_events']} 次")
+    uk2.metric("实际复盘活跃天数", f"{u_sum['active_days']} 天")
+    top_page_name = str(u_sum["by_page"]["页面"].iloc[0]) if not u_sum["by_page"].empty else "暂无数据"
+    uk3.metric("最高频页面", top_page_name)
+
+    if not u_sum["by_page"].empty:
+        uc_l, uc_r = st.columns([1.15, 1.0])
+        with uc_l:
+            bp = u_sum["by_page"].iloc[::-1]
+            fig_u = go.Figure()
+            fig_u.add_trace(go.Bar(y=bp["页面"], x=bp["切页次数"], name="切页浏览", orientation="h", marker_color=CYAN))
+            fig_u.add_trace(go.Bar(y=bp["页面"], x=bp["功能操作次数"], name="功能操作", orientation="h", marker_color=ORANGE))
+            apply_chart_layout(fig_u, title=f"近 {usage_days} 天各页面真实使用频次", height=320, barmode="stack")
+            st.plotly_chart(fig_u, use_container_width=True)
+        with uc_r:
+            st.markdown("**各页面访问与操作明细**")
+            st.dataframe(u_sum["by_page"], use_container_width=True, hide_index=True)
+
+        if not u_sum["by_action"].empty:
+            with st.expander(f"🔎 高频功能动作明细 (Top {len(u_sum['by_action'])})", expanded=False):
+                st.dataframe(u_sum["by_action"], use_container_width=True, hide_index=True)
+
+        if st.button("🗑️ 清空本地使用频次统计", key="btn_clear_usage"):
+            clear_usage_events()
+            st.info("已清空本地使用频次统计记录。")
+            st.rerun()
+    else:
+        st.info("刚刚开启统计，随着你日常切页与操作，这里会自动沉淀真实频次分布。")
+
+    with st.expander("🤖 自动化脚本说明（可选：配合 Windows 任务计划程序定时运行）", expanded=False):
+        st.markdown(
+            """
+            日常交互复盘已全部整合到本页面的 **异步数据同步中心**。
+            如需每天收盘后无人值守静默运行，项目根目录仍保留以下 CLI 入口：
+            - `sync_history.bat`（`python -m src.history_sync`）：断点续传全市场日线并重建 3 年情绪
+            - `sync_concepts.bat`（`python -m src.concept_sync`）：F10 现代概念多标签增量打标
+            - `sync_5m_pruned.bat`（`python -m src.theme_engine`）：核心主线分歧日剪枝 5 分钟线同步
+            """
+        )

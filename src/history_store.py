@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+import threading
 from typing import Any, Iterator
 
 import duckdb
@@ -12,24 +13,48 @@ import pandas as pd
 
 DEFAULT_HISTORY_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "history.duckdb"
 
+_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.RLock] = {}
+_INITIALIZED_DB_KEYS: set[tuple[str, int]] = set()
+
+
+def _get_db_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _LOCKS_GUARD:
+        lock = _DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_LOCKS[key] = lock
+        return lock
+
 
 @contextmanager
 def get_history_connection(
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
     read_only: bool = False,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Yield a DuckDB connection, creating parent directories if needed."""
+    """Yield a thread-safe DuckDB connection serialized per DB file to prevent mixed read/write lock conflicts."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = duckdb.connect(str(path), read_only=read_only)
-    try:
-        yield conn
-    finally:
-        conn.close()
+    lock = _get_db_lock(path)
+    with lock:
+        conn = duckdb.connect(str(path), read_only=read_only)
+        try:
+            yield conn
+        finally:
+            conn.close()
 
 
 def init_history_db(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> None:
-    """Create all DuckDB tables for historical bars, checkpoints, and reconstructed emotion."""
+    """Create all DuckDB tables for historical bars, checkpoints, and reconstructed emotion (cached per file)."""
+    path = Path(db_path)
+    if path.exists():
+        try:
+            cache_key = (str(path.resolve()), path.stat().st_ctime_ns)
+            if cache_key in _INITIALIZED_DB_KEYS:
+                return
+        except OSError:
+            pass
     with get_history_connection(db_path) as conn:
         conn.execute(
             """
@@ -199,8 +224,29 @@ def init_history_db(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> None:
                 tag_count INTEGER NOT NULL DEFAULT 0,
                 updated_at VARCHAR NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS index_daily_bars (
+                trade_date VARCHAR NOT NULL,
+                index_code VARCHAR NOT NULL,
+                close DOUBLE NOT NULL,
+                pct_chg DOUBLE,
+                PRIMARY KEY (trade_date, index_code)
+            );
+
+            CREATE TABLE IF NOT EXISTS recent_qfq_bars (
+                trade_date VARCHAR NOT NULL,
+                code VARCHAR NOT NULL,
+                close DOUBLE NOT NULL,
+                PRIMARY KEY (trade_date, code)
+            );
             """
         )
+    try:
+        cache_key = (str(path.resolve()), path.stat().st_ctime_ns)
+        with _LOCKS_GUARD:
+            _INITIALIZED_DB_KEYS.add(cache_key)
+    except OSError:
+        pass
 
 
 def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> int:
@@ -554,33 +600,44 @@ def load_theme_waves(
         ).df()
 
 
+def load_dragon_candidates_for_waves(
+    wave_ids: list[str],
+    trade_date: str | None = None,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> pd.DataFrame:
+    """Load flat (theme x dragon) candidate scores across 1 or more selected waves (no deduplication across themes)."""
+    clean_ids = [str(w) for w in wave_ids if w]
+    if not clean_ids or not Path(db_path).exists():
+        return pd.DataFrame()
+    init_history_db(db_path)
+    ph = ", ".join(["?"] * len(clean_ids))
+    with get_history_connection(db_path, read_only=True) as conn:
+        if trade_date:
+            return conn.execute(
+                f"""
+                SELECT * FROM dragon_candidates
+                WHERE wave_id IN ({ph}) AND trade_date = ?
+                ORDER BY total_dragon_score DESC, concept_name ASC, gain_rank_in_theme ASC
+                """,
+                [*clean_ids, str(trade_date)],
+            ).df()
+        return conn.execute(
+            f"""
+            SELECT * FROM dragon_candidates
+            WHERE wave_id IN ({ph})
+            ORDER BY trade_date DESC, total_dragon_score DESC, concept_name ASC, gain_rank_in_theme ASC
+            """,
+            clean_ids,
+        ).df()
+
+
 def load_dragon_candidates_for_wave(
     wave_id: str,
     trade_date: str | None = None,
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
 ) -> pd.DataFrame:
     """Load dragon candidate scores for a specific wave (optionally filtered to one date)."""
-    if not Path(db_path).exists():
-        return pd.DataFrame()
-    init_history_db(db_path)
-    with get_history_connection(db_path, read_only=True) as conn:
-        if trade_date:
-            return conn.execute(
-                """
-                SELECT * FROM dragon_candidates
-                WHERE wave_id = ? AND trade_date = ?
-                ORDER BY total_dragon_score DESC, gain_rank_in_theme ASC
-                """,
-                [wave_id, trade_date],
-            ).df()
-        return conn.execute(
-            """
-            SELECT * FROM dragon_candidates
-            WHERE wave_id = ?
-            ORDER BY trade_date DESC, total_dragon_score DESC, gain_rank_in_theme ASC
-            """,
-            [wave_id],
-        ).df()
+    return load_dragon_candidates_for_waves([wave_id], trade_date=trade_date, db_path=db_path)
 
 
 def load_f10_tagged_codes(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> set[str]:
@@ -850,3 +907,118 @@ def load_f10_stats(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> dict[str, i
         f10_cnt = conn.execute("SELECT COUNT(*) FROM stock_f10_checkpoint").fetchone()[0]
         cust_cnt = conn.execute("SELECT COUNT(*) FROM concept_meta WHERE concept_code LIKE 'CUSTOM_%'").fetchone()[0]
     return {"f10_stocks": int(f10_cnt or 0), "custom_themes": int(cust_cnt or 0)}
+
+
+def upsert_index_daily_bars(
+    df: pd.DataFrame,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> int:
+    """Upsert benchmark index daily close bars (e.g., sh000002, sz399107, sz399102, sh000688) into DuckDB."""
+    init_history_db(db_path)
+    if df.empty:
+        return 0
+    payload = df[["trade_date", "index_code", "close", "pct_chg"]].copy()
+    payload["trade_date"] = payload["trade_date"].astype(str)
+    payload["index_code"] = payload["index_code"].astype(str)
+    payload["close"] = pd.to_numeric(payload["close"], errors="coerce")
+    payload["pct_chg"] = pd.to_numeric(payload["pct_chg"], errors="coerce")
+    payload = payload.dropna(subset=["close"]).drop_duplicates(subset=["trade_date", "index_code"], keep="last")
+    if payload.empty:
+        return 0
+    with get_history_connection(db_path) as conn:
+        conn.register("tmp_idx", payload)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO index_daily_bars (trade_date, index_code, close, pct_chg)
+            SELECT trade_date, index_code, close, pct_chg FROM tmp_idx
+            """
+        )
+        conn.unregister("tmp_idx")
+    return len(payload)
+
+
+def load_index_daily_bars(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> pd.DataFrame:
+    """Load cached benchmark index daily closes from DuckDB."""
+    if not Path(db_path).exists():
+        return pd.DataFrame()
+    init_history_db(db_path)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if start_date:
+        clauses.append("trade_date >= ?")
+        params.append(str(start_date))
+    if end_date:
+        clauses.append("trade_date <= ?")
+        params.append(str(end_date))
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with get_history_connection(db_path, read_only=True) as conn:
+        return conn.execute(
+            f"""
+            SELECT trade_date, index_code, close, pct_chg
+            FROM index_daily_bars
+            {where}
+            ORDER BY index_code ASC, trade_date ASC
+            """,
+            params,
+        ).df()
+
+
+def upsert_recent_qfq_bars(
+    df: pd.DataFrame,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> int:
+    """Upsert recent forward-adjusted (前复权) daily closes for active anomaly candidate stocks."""
+    init_history_db(db_path)
+    if df.empty:
+        return 0
+    payload = df[["trade_date", "code", "close"]].copy()
+    payload["trade_date"] = payload["trade_date"].astype(str)
+    payload["code"] = payload["code"].astype(str).str.zfill(6)
+    payload["close"] = pd.to_numeric(payload["close"], errors="coerce")
+    payload = payload.dropna(subset=["close"]).drop_duplicates(subset=["trade_date", "code"], keep="last")
+    if payload.empty:
+        return 0
+    with get_history_connection(db_path) as conn:
+        conn.register("tmp_rqfq", payload)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO recent_qfq_bars (trade_date, code, close)
+            SELECT trade_date, code, close FROM tmp_rqfq
+            """
+        )
+        conn.unregister("tmp_rqfq")
+    return len(payload)
+
+
+def load_recent_qfq_bars(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> pd.DataFrame:
+    """Load cached forward-adjusted (前复权) recent daily closes."""
+    if not Path(db_path).exists():
+        return pd.DataFrame()
+    init_history_db(db_path)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if start_date:
+        clauses.append("trade_date >= ?")
+        params.append(str(start_date))
+    if end_date:
+        clauses.append("trade_date <= ?")
+        params.append(str(end_date))
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with get_history_connection(db_path, read_only=True) as conn:
+        return conn.execute(
+            f"""
+            SELECT trade_date, code, close
+            FROM recent_qfq_bars
+            {where}
+            ORDER BY code ASC, trade_date ASC
+            """,
+            params,
+        ).df()

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
+from src.anomaly_monitor import sync_anomaly_candidates_qfq, sync_benchmark_indices
 from src.concept_sync import rebuild_concept_daily, sync_f10_incremental_concepts
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, load_trade_executions
 from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection, init_history_db
@@ -36,8 +37,10 @@ class PipelineOptions:
     concept_force: bool = False
     concept_workers: int = 6
 
-    # Stage 4: Theme waves, Top-3 dragon scoring, and optional pruned 5-minute VWAP bars
-    rebuild_waves: bool = True
+    # Stage 4: Theme wave rebuild (default fast 30-day incremental) & optional pruned 5-minute VWAP bars
+    rebuild_waves: bool = False
+    wave_mode: str = "incremental"  # "incremental" | "full"
+    wave_incremental_days: int = 30
     sync_5m: bool = False
     days_5m: int = 30
 
@@ -168,13 +171,37 @@ def run_unified_sync_pipeline(
                 bypass_proxy=bypass_proxy,
                 progress_cb=_eod_cb,
             )
+            idx_warns: list[str] = []
+            idx_rows = 0
+            qfq_stocks = 0
+            try:
+                _emit(stage_name, _stage_pct(0.85), "顺手更新 4 条严重异动监管基准指数...")
+                idx_rows, idx_warns = sync_benchmark_indices(
+                    days=max(90, int(options.eod_days) + 45),
+                    bypass_proxy=bypass_proxy,
+                    db_path=history_db_path,
+                )
+                _emit(stage_name, _stage_pct(0.92), "快速补齐异动候选股前复权收盘价...")
+                qfq_stocks, _ = sync_anomaly_candidates_qfq(
+                    bypass_proxy=bypass_proxy,
+                    db_path=db_path,
+                    history_db_path=history_db_path,
+                )
+            except Exception as idx_exc:
+                idx_warns = [f"异动基准/候选同步提示: {idx_exc}"]
+
+            all_w = [*res.warnings, *idx_warns]
             summary = (
                 f"更新 {len(res.synced_dates)} 天（{', '.join(res.synced_dates)}）"
                 if res.synced_dates
                 else f"跳过已存在 {len(res.skipped_dates)} 天（暂无新日更新）"
             )
-            report.steps.append(PipelineStepResult(stage_name, True, summary, list(res.warnings)))
-            report.warnings.extend(res.warnings)
+            if idx_rows > 0:
+                summary += f" | 基准指数 {idx_rows} 条"
+            if qfq_stocks > 0:
+                summary += f" | 异动前复权候选 {qfq_stocks} 股"
+            report.steps.append(PipelineStepResult(stage_name, True, summary, all_w))
+            report.warnings.extend(all_w)
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"
             report.steps.append(PipelineStepResult(stage_name, False, err))
@@ -267,8 +294,15 @@ def run_unified_sync_pipeline(
 
     # --- Stage 4: Theme wave rebuild & optional pruned 5m VWAP sync ---
     if options.rebuild_waves or options.sync_5m:
-        stage_name = "4. 题材波段、龙头评分与剪枝5分钟VWAP" if options.sync_5m else "4. 重算主线概念波段与龙头评分"
-        _emit(stage_name, _stage_pct(0.05), "正在重算概念日度热度与主线波段...")
+        is_full_wave = options.wave_mode == "full"
+        inc_days = None if is_full_wave else max(5, int(options.wave_incremental_days))
+        mode_lbl = "全量3年" if is_full_wave else f"近{inc_days}天增量"
+        stage_name = (
+            f"4. 题材波段({mode_lbl})与剪枝5分钟VWAP"
+            if options.sync_5m
+            else f"4. 重算主线概念波段与龙头评分({mode_lbl})"
+        )
+        _emit(stage_name, _stage_pct(0.05), f"正在执行{mode_lbl}概念热度与主线波段重算...")
         try:
             if not Path(history_db_path).exists():
                 report.steps.append(
@@ -276,8 +310,11 @@ def run_unified_sync_pipeline(
                 )
             else:
                 if not concept_daily_rebuilt:
-                    rebuild_concept_daily(db_path=history_db_path)
-                w_cnt, c_cnt = build_theme_waves_and_dragons(db_path=history_db_path)
+                    rebuild_concept_daily(db_path=history_db_path, incremental_days=inc_days)
+                w_cnt, c_cnt = build_theme_waves_and_dragons(
+                    db_path=history_db_path,
+                    incremental_days=inc_days,
+                )
                 if options.sync_5m:
                     def _5m_cb(i: int, tot: int, msg: str) -> None:
                         _emit(stage_name, _stage_pct(0.2 + 0.75 * (i / max(tot, 1))), msg)
@@ -288,14 +325,14 @@ def run_unified_sync_pipeline(
                         progress_cb=_5m_cb,
                     )
                     summary = (
-                        f"波段 {w_cnt} 个 | 剪枝5m命中 {rep_5m.target_pairs} 个分歧日组合（{rep_5m.unique_stocks} 只股） | "
-                        f"写入 {rep_5m.bars_written:,} 条5m线 | 重算龙头评分 {rep_5m.rescored_rows:,} 条"
+                        f"库内波段 {w_cnt} 个 | 剪枝5m命中 {rep_5m.target_pairs} 组分歧日（{rep_5m.unique_stocks} 只股） | "
+                        f"写入 {rep_5m.bars_written:,} 条5m线 | 龙头记录总计 {rep_5m.rescored_rows:,} 条"
                     )
                     warns = rep_5m.errors[:5]
                     report.steps.append(PipelineStepResult(stage_name, True, summary, warns))
                     report.warnings.extend(warns)
                 else:
-                    summary = f"重建完成：{w_cnt} 个概念波段 / {c_cnt:,} 条剪枝龙头评分记录"
+                    summary = f"{mode_lbl}完成：库内共 {w_cnt} 个概念波段 / {c_cnt:,} 条剪枝龙头评分记录"
                     report.steps.append(PipelineStepResult(stage_name, True, summary))
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"

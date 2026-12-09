@@ -1,0 +1,241 @@
+"""Shared UI styling, formatting, concept-tag enrichment, usage tracking, and async sync banner."""
+
+from __future__ import annotations
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from src.db import record_usage_event
+from src.history_store import load_stock_concept_tags_map
+from src.sync_jobs import SyncJobManager
+
+# A-share color convention: Red = Up/Strong, Green = Down/Weak
+RED = "#ef4444"
+ORANGE = "#f59e0b"
+GREEN = "#22c55e"
+CYAN = "#38bdf8"
+SLATE = "#94a3b8"
+
+PINNED_STOCK_COLS = {
+    "代码": st.column_config.TextColumn("代码", pinned=True),
+    "名称": st.column_config.TextColumn("名称", pinned=True),
+}
+
+PAGE_TOC_MAP: dict[str, list[tuple[str, str]]] = {
+    "🔥 连板梯队与接力台": [
+        ("relay-funnel", "1️⃣ 梯队晋级漏斗"),
+        ("relay-ladder", "2️⃣ 今日连板梯队墙"),
+        ("relay-risk", "3️⃣ 高标断板与炸板跌停"),
+        ("relay-anomaly", "4️⃣ 严重异动监管预警"),
+    ],
+    "🌡️ 情绪周期与冰点监控": [
+        ("emo-score", "📈 情绪评分 vs 上证指数"),
+        ("emo-breadth", "📊 涨跌停广度与溢价"),
+        ("emo-table", "📋 历史日度对比表"),
+    ],
+    "🧭 题材梯队与轮动": [
+        ("theme-charts", "📊 今日Top15与10日热力图"),
+        ("theme-drill", "🔎 按标签查看涨停明细"),
+    ],
+    "📝 每日复盘笔记": [
+        ("journal-main", "📋 盘后简报与复盘笔记"),
+    ],
+    "💼 交割单与交易归因": [
+        ("tr-import", "📥 导入交割单与录入"),
+        ("tr-kpi", "📊 核心绩效与盈亏归因"),
+        ("tr-review", "🎯 逐笔回合与B/S K线"),
+    ],
+    "🧪 策略回测与信号探测": [
+        ("st-config", "⚙️ 策略选型与回测参数"),
+        ("st-bt-report", "📊 历史回测报告"),
+        ("st-probe", "📡 盘后信号探测与推送"),
+    ],
+    "🐉 主线题材与龙头雷达": [
+        ("dr-custom", "📌 自定义精选题材库"),
+        ("dr-waves", "1️⃣ 主线概念波段榜"),
+        ("dr-scorecard", "2️⃣ 多题材龙头评分卡"),
+        ("dr-5m", "⏱️ 5分钟分时与VWAP"),
+    ],
+    "⚙️ 数据同步中心": [
+        ("sync-health", "🩺 本地数据健康总览"),
+        ("sync-pipeline", "1️⃣ 统一异步流水线"),
+        ("sync-stage4", "2️⃣ 第四步独立异步专区"),
+        ("sync-logs", "3️⃣ 后台任务实时日志"),
+        ("sync-usage", "4️⃣ 本地使用频次统计"),
+    ],
+}
+
+
+def render_section_anchor(anchor_id: str) -> None:
+    """Place a top-offset HTML anchor so sidebar TOC links scroll smoothly below Streamlit header."""
+    st.markdown(f"<div id='{anchor_id}' class='toc-anchor'></div>", unsafe_allow_html=True)
+
+
+def render_sidebar_toc(active_page: str) -> None:
+    """Render clickable same-page section index links inside the left sidebar."""
+    sections = PAGE_TOC_MAP.get(active_page, [])
+    st.markdown("**📌 当前页目录索引**")
+    links_html = ["<a class='toc-link' href='#page-top' target='_self'>⬆️ 回到页面顶部</a>"]
+    for anchor_id, label in sections:
+        links_html.append(f"<a class='toc-link' href='#{anchor_id}' target='_self'>{label}</a>")
+    st.markdown("".join(links_html), unsafe_allow_html=True)
+
+
+def fmt_date(td: str) -> str:
+    if len(td) == 8:
+        return f"{td[:4]}-{td[4:6]}-{td[6:]}"
+    return td
+
+
+def phase_color(phase: str) -> str:
+    if "冰点" in phase:
+        return CYAN
+    if "弱修复" in phase:
+        return SLATE
+    if "分歧" in phase:
+        return ORANGE
+    if "主升" in phase or "高潮" in phase:
+        return RED
+    return SLATE
+
+
+def apply_chart_layout(
+    fig: go.Figure,
+    *,
+    title: str | None = None,
+    height: int = 300,
+    has_legend: bool = True,
+    **extra_kwargs,
+) -> go.Figure:
+    """Apply consistent dark-theme Plotly layout with non-overlapping title and horizontal legend."""
+    top_margin = 72 if (title and has_legend) else (52 if title else 42)
+    layout_kwargs = dict(
+        height=height,
+        margin=dict(l=10, r=10, t=top_margin, b=10),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    if title:
+        layout_kwargs["title"] = dict(text=title, x=0, y=0.97, yanchor="top")
+    if has_legend:
+        layout_kwargs["legend"] = dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0,
+        )
+    layout_kwargs.update(extra_kwargs)
+    fig.update_layout(**layout_kwargs)
+    return fig
+
+
+def attach_concept_tags(
+    df: pd.DataFrame,
+    code_col: str = "code",
+    max_tags: int | None = 5,
+) -> pd.DataFrame:
+    """Attach overlapping multi-label concept tags (_concept_list & concept_tags) without duplicating rows.
+
+    Set `max_tags=None` to render every overlapping concept tag without truncation.
+    """
+    out = df.copy()
+    if out.empty or code_col not in out.columns:
+        out["_concept_list"] = [[] for _ in range(len(out))]
+        out["concept_tags"] = ""
+        return out
+
+    codes = sorted({str(c).zfill(6) for c in out[code_col].dropna().tolist() if str(c).strip()})
+    tag_map = load_stock_concept_tags_map(codes)
+
+    def _lookup(c: object) -> list[str]:
+        s = str(c or "").strip()
+        if not s:
+            return []
+        return tag_map.get(s.zfill(6), [])
+
+    def _fmt(tags: list[str]) -> str:
+        if not tags:
+            return ""
+        if max_tags is None or len(tags) <= max_tags:
+            return "、".join(tags)
+        return "、".join(tags[:max_tags]) + f" (+{len(tags) - max_tags})"
+
+    out["_concept_list"] = out[code_col].apply(_lookup)
+    out["concept_tags"] = out["_concept_list"].apply(_fmt)
+    return out
+
+
+def collect_tag_counts(df: pd.DataFrame) -> list[tuple[str, int]]:
+    """Count unique rows per overlapping concept tag, sorted by frequency descending."""
+    if df.empty or "_concept_list" not in df.columns:
+        return []
+    counts: dict[str, int] = {}
+    for tags in df["_concept_list"]:
+        if not isinstance(tags, list):
+            continue
+        for t in set(tags):
+            counts[t] = counts.get(t, 0) + 1
+    return sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+
+
+def track_action(page_name: str, action_name: str, detail: str = "") -> None:
+    """Record a local UI action into SQLite without impacting responsiveness."""
+    record_usage_event(page_name=page_name, action_name=action_name, detail=detail)
+
+
+@st.cache_resource
+def get_sync_job_manager() -> SyncJobManager:
+    """Return process-wide singleton background SyncJobManager."""
+    return SyncJobManager(max_history=15)
+
+
+@st.fragment(run_every=3)
+def render_async_sync_banner() -> None:
+    """Poll background sync job status every 3s without rerunning the main page; fire Toast on completion."""
+    mgr = get_sync_job_manager()
+    snap = mgr.get_latest_snapshot()
+    if snap is None:
+        return
+
+    if snap.status == "running":
+        with st.container(border=True):
+            st.progress(
+                snap.progress,
+                text=(
+                    f"⏳ 后台异步同步中【{snap.title}】· {snap.stage} — {snap.detail} "
+                    f"（已耗时 {snap.elapsed_sec:.0f}s，当前可自由浏览其他页面）"
+                ),
+            )
+        return
+
+    # Job finished: fire one-time toast notification per job_id
+    toasted_id = st.session_state.get("_toasted_sync_job_id")
+    if toasted_id != snap.job_id:
+        if snap.status == "completed":
+            st.toast(f"✅ 后台同步「{snap.title}」已完成（耗时 {snap.elapsed_sec:.1f}s）！", icon="✅")
+        else:
+            st.toast(f"⚠️ 后台任务「{snap.title}」结束（存在异常，请到同步中心查看详情）", icon="⚠️")
+        st.session_state["_toasted_sync_job_id"] = snap.job_id
+
+    # Show non-disruptive manual refresh banner until user clicks refresh or dismisses
+    ack_id = st.session_state.get("_ack_sync_job_id")
+    if ack_id != snap.job_id:
+        with st.container(border=True):
+            c_msg, c_ref, c_cls = st.columns([3.2, 1.0, 0.7])
+            if snap.status == "completed":
+                c_msg.success(
+                    f"✅ 后台任务 **「{snap.title}」** 已于 `{snap.finished_at}` 完成（耗时 {snap.elapsed_sec:.1f}s），"
+                    "点击右侧按钮刷新加载最新数据。"
+                )
+            else:
+                c_msg.warning(
+                    f"⚠️ 后台任务 **「{snap.title}」** 结束但存在异常（{snap.error or '详见同步中心日志'}）。"
+                )
+            if c_ref.button("🔄 刷新最新数据", type="primary", use_container_width=True, key=f"banner_ref_{snap.job_id}"):
+                st.session_state["_ack_sync_job_id"] = snap.job_id
+                st.rerun(scope="app")
+            if c_cls.button("✖️ 稍后", use_container_width=True, key=f"banner_cls_{snap.job_id}"):
+                st.session_state["_ack_sync_job_id"] = snap.job_id
+                st.rerun()
