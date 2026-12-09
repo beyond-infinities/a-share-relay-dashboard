@@ -41,6 +41,8 @@ class LocalConfig:
     git_remote_name: str
     git_default_branch: str
     webhook_url: str
+    config_file: Path | None = None
+    config_loaded: bool = False
 
 
 def _resolve_path(raw: str | None, base_dir: Path, default_path: Path) -> Path:
@@ -64,15 +66,17 @@ def _parse_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def _read_toml_file(path: Path) -> dict[str, Any]:
+def _read_toml_file(path: Path) -> tuple[dict[str, Any], bool]:
     if tomllib is None or not path.is_file():
-        return {}
+        return {}, False
     try:
         raw_text = path.read_text(encoding="utf-8-sig")
         data = tomllib.loads(raw_text)
-        return data if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            return data, True
+        return {}, False
     except Exception:
-        return {}
+        return {}, False
 
 
 def load_local_config(
@@ -89,7 +93,7 @@ def load_local_config(
         env_cfg = os.environ.get("ASHARE_CONFIG_PATH", "").strip()
         cfg_file = Path(env_cfg).expanduser() if env_cfg else (root / DEFAULT_CONFIG_FILENAME)
 
-    raw = _read_toml_file(cfg_file)
+    raw, loaded = _read_toml_file(cfg_file)
     paths_sec = raw.get("paths") if isinstance(raw.get("paths"), dict) else {}
     net_sec = raw.get("network") if isinstance(raw.get("network"), dict) else {}
     git_sec = raw.get("git") if isinstance(raw.get("git"), dict) else {}
@@ -133,7 +137,32 @@ def load_local_config(
         git_remote_name=git_remote_name,
         git_default_branch=git_default_branch,
         webhook_url=webhook_url,
+        config_file=cfg_file.resolve() if loaded else None,
+        config_loaded=loaded,
     )
+
+
+def format_config_summary(cfg: LocalConfig | None = None) -> str:
+    """Return a human/agent-readable diagnostic summary with sensitive URLs masked."""
+    c = cfg or load_local_config()
+    webhook_state = "<configured (masked)>" if c.webhook_url else "<not set>"
+    push_proxy_state = "<configured>" if c.git_push_proxy else "<not set>"
+    lines = [
+        f"config_loaded: {c.config_loaded}",
+        f"config_file: {c.config_file if c.config_file else '<default relative mode>'}",
+        f"repo_root: {c.repo_root}",
+        f"venv_python: {c.venv_python}",
+        f"data_dir: {c.data_dir}",
+        f"market_db_path: {c.market_db_path} (exists={c.market_db_path.exists()})",
+        f"history_db_path: {c.history_db_path} (exists={c.history_db_path.exists()})",
+        f"forbidden_legacy_paths: {list(c.forbidden_legacy_paths)}",
+        f"bypass_proxy: {c.bypass_proxy}",
+        f"git_push_proxy: {push_proxy_state}",
+        f"git_safe_directory: {c.git_safe_directory or '<not set>'}",
+        f"git_target: {c.git_remote_name}/{c.git_default_branch}",
+        f"webhook_url: {webhook_state}",
+    ]
+    return "\n".join(lines)
 
 
 def get_default_market_db_path() -> Path:
@@ -154,3 +183,12 @@ def get_default_bypass_proxy() -> bool:
 def get_default_webhook_url() -> str:
     """Return optional default Webhook URL for EOD strategy notifications."""
     return load_local_config().webhook_url
+
+
+def main() -> None:
+    """CLI diagnostics entry point: `python -m src.config`."""
+    print(format_config_summary())
+
+
+if __name__ == "__main__":
+    main()

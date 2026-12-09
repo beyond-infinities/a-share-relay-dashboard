@@ -1,5 +1,6 @@
 ---
-description: Data source selection, zero-cost API constraints, DuckDB/SQLite concurrency locks, and data integrity guards.
+trigger: always_on
+description: Data source selection, zero-cost API constraints, config-driven DB paths, DuckDB/SQLite concurrency locks, and data integrity guards.
 ---
 
 # Data & External API Rules
@@ -19,5 +20,6 @@ description: Data source selection, zero-cost API constraints, DuckDB/SQLite con
 - **Never bulk-scrape Eastmoney `push2` concept endpoints** (rate-limited after page 4) or Tonghuashun constituent pages (HTTP 403).
 - **Never hit `web.ifzq.gtimg.cn` with concurrent thread pools** (triggers Tencent WAF HTTP 501).
 - **Never mutate global `os.environ` inside worker threads**: for thread-safe direct-connect proxy bypass in `requests`, always use a per-request `sess = requests.Session(); sess.trust_env = not bypass_proxy`.
+- **Never hardcode database paths or machine-local proxy preferences**: always resolve default SQLite/DuckDB paths via `DEFAULT_DB_PATH` (`src/db.py`) / `DEFAULT_HISTORY_DB_PATH` (`src/history_store.py`) and default proxy behavior via `get_default_bypass_proxy()` (`src/config.py`), so `config.local.toml` overrides work uniformly across UI, pipelines, and CLI scripts.
 - **Never run multi-process concurrent DuckDB writers**: all DuckDB connections in `src/history_store.py` MUST go through `get_history_connection()` (which acquires the per-file `threading.RLock`), and SQLite connections in `src/db.py` MUST keep WAL mode + `timeout=30.0` + `busy_timeout=15000`.
 - **Never block the UI with long syncs**: all sync/rebuild actions belong in `src/pipeline.py` and execute asynchronously via `SyncJobManager` (`src/sync_jobs.py`), with Stage 4 (wave rebuild / pruned 5m) kept decoupled from daily 15:35 fast sync and defaulting to the 30-day incremental window.

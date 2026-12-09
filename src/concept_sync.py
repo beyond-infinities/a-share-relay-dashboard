@@ -15,6 +15,7 @@ import pandas as pd
 import requests
 
 from src.fetcher import _proxy_context
+from src.config import get_default_bypass_proxy
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
     disable_legacy_sina_concepts,
@@ -553,9 +554,18 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=6, help="f10 模式并发线程数（默认 6）")
     parser.add_argument("--force", action="store_true", help="忽略缓存强制重新拉取")
     parser.add_argument("--rebuild-only", action="store_true", help="仅基于本地概念映射重算每日概念热度与龙头波段")
-    parser.add_argument("--use-proxy", action="store_true", help="走系统代理（默认直连绕过代理）")
+    proxy_group = parser.add_mutually_exclusive_group()
+    proxy_group.add_argument("--use-proxy", action="store_true", help="走系统代理（覆盖 config.local.toml 默认值）")
+    proxy_group.add_argument("--bypass-proxy", action="store_true", help="强制直连绕过系统代理（覆盖 config.local.toml 默认值）")
     parser.add_argument("--sleep", type=float, default=0.15, help="sina/em 模式请求间隔秒数")
     args = parser.parse_args()
+
+    if args.use_proxy:
+        effective_bypass_proxy = False
+    elif args.bypass_proxy:
+        effective_bypass_proxy = True
+    else:
+        effective_bypass_proxy = get_default_bypass_proxy()
 
     if args.rebuild_only:
         rows = rebuild_concept_daily()
@@ -568,21 +578,21 @@ def main() -> None:
             rep = sync_f10_incremental_concepts(
                 lookback_days=args.days,
                 force=args.force,
-                bypass_proxy=not args.use_proxy,
+                bypass_proxy=effective_bypass_proxy,
                 max_workers=args.workers,
                 progress_cb=_cb,
             )
         elif args.source == "em":
             rep = sync_eastmoney_concepts(
                 force=args.force,
-                bypass_proxy=not args.use_proxy,
+                bypass_proxy=effective_bypass_proxy,
                 sleep_sec=max(args.sleep, 0.35),
                 progress_cb=_cb,
             )
         else:
             rep = sync_sina_concepts(
                 force=args.force,
-                bypass_proxy=not args.use_proxy,
+                bypass_proxy=effective_bypass_proxy,
                 sleep_sec=args.sleep,
                 progress_cb=_cb,
             )

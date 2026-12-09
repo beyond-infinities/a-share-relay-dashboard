@@ -1,5 +1,6 @@
 ---
-description: A-share UI visual conventions, Streamlit 1.68 layout safeguards, Plotly rules, and modular UI architecture.
+trigger: always_on
+description: A-share UI visual conventions, Streamlit 1.68 layout safeguards, config-driven UI defaults, Plotly rules, and modular UI architecture.
 ---
 
 # UI & Code Conventions
@@ -21,3 +22,4 @@ description: A-share UI visual conventions, Streamlit 1.68 layout safeguards, Pl
 - **Non-disruptive async feedback**: background sync progress and completion notifications MUST stay inside `@st.fragment(run_every=3)` (`render_async_sync_banner`) using `st.toast` + manual refresh button—never force an unexpected full-page `st.rerun()` while the user may be editing notes or inspecting charts.
 - **Plotly charts**: always pass figures through `apply_chart_layout()` (`t=72` when title + legend both exist), and explicitly set `xaxis=dict(type="category")` on heatmaps, K-lines, and `MM-DD` date bars so Plotly never misparses strings into year-2000 dates.
 - **Usage telemetry**: only record `page_view` on genuine page switches (`_last_tracked_page != active_page`) and explicit key user actions via `track_action()`. Keep telemetry 100% local in SQLite and fail-safe (`try/except`).
+- **Config-driven UI defaults**: sidebar proxy default (`get_default_bypass_proxy()`), Tab 6 Webhook URL default (`get_default_webhook_url()`), and Tab 8 active storage path indicators MUST read from `src/config.py` (`load_local_config()`) rather than hardcoding personal machine preferences.

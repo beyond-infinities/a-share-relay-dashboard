@@ -1,5 +1,7 @@
 # A股短线连板接力盘后复盘看板
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 专为个人电脑本地盘后复盘（15:30 后）设计的纯 Python 短线量化复盘平台，覆盖 **连板接力**、**情绪冰点监控**、**多标签现代题材轮动**、**交割单自动归因**、**3年全市场策略回测/探测**、**主线龙头雷达（剪枝 5m VWAP）** 与 **统一前端数据同步中心**。
 
 ## 核心功能（8 大标签页）
@@ -42,6 +44,7 @@
 
 1. 复制 [config.local.example.toml](config.local.example.toml) 为根目录下的 `config.local.toml`（已在 `.gitignore` 中排除，不会被提交到 Git）。
 2. 按需修改 `[paths].data_dir`、`[network].bypass_proxy`、`[notifications].webhook_url` 等配置项，重启应用即可生效（亦可配合环境变量 `ASHARE_CONFIG_PATH` / `ASHARE_DATA_DIR` 覆盖）。
+3. 可在终端运行 `.\.venv\Scripts\python.exe -m src.config`（或在前端 **Tab 8「⚙️ 数据同步中心」** 顶部状态栏）确认当前生效的配置来源与数据库路径。
 
 ## 文档索引
 
@@ -54,4 +57,11 @@
 - **中长期演进路线图（数据驱动优化与架构规划）**：[docs/ROADMAP.md](docs/ROADMAP.md)
 - **Phase 2 统一平台蓝图（交割单分析 + 历史行情底座 + 策略回测/探测）**：[docs/PHASE2_BLUEPRINT.md](docs/PHASE2_BLUEPRINT.md)
 - **Phase 3 主线龙头引擎设计（概念波段 + 涨幅前3剪枝 + 5m VWAP）**：[docs/PHASE3_DRAGON_ENGINE.md](docs/PHASE3_DRAGON_ENGINE.md)
+
+## 开源协议与免责声明
+
+- **开源协议**：本项目基于 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 开源，完整协议正文见 [LICENSE](LICENSE)。
+  - `Copyright (C) 2026 beyond-infinities`
+  - 你可以自由使用、学习、修改与再分发本项目代码，但任何衍生作品在分发时必须以相同 GPLv3（或更高版本）协议开源并保留版权与协议声明。
+- **免责声明**：本软件仅用于个人本地行情复盘、历史数据统计与策略研究，不构成任何证券投资建议。市场有风险，交易需谨慎。
 

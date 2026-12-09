@@ -1,9 +1,10 @@
 # 项目状态看板 (STATUS)
 
-- **当前版本**：`v1.7.1`（2026-12-10）
+- **当前版本**：`v1.7.2`（2026-12-10）
+- **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE)）
 - **默认分支**：`origin/main`
-- **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)）
-- **自动化测试基线**：`pytest -v` **26/26 通过，0 警告**
+- **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)，终端运行 `.\.venv\Scripts\python.exe -m src.config` 可一键核查生效态）
+- **自动化测试基线**：`pytest -v` **31/31 通过，0 警告**（含配置模板、`.agents/` 规则/技能元数据与 `LICENSE` 防回归自检）
 
 ---
 
@@ -20,7 +21,7 @@
 | **🐉 主线题材与龙头雷达** | `ui/tab_dragon.py` | 东财 F10 增量现代概念 + 自定义精选题材库、主线波段状态机（20+10 共振 & 3 日确认）、**「全部题材龙头」全选与多题材叠加平铺（`所属主线` 列）**、分歧日剪枝 5 分钟 VWAP 均价线对比图。 |
 | **⚙️ 数据同步中心** | `ui/tab_sync.py` | `SyncJobManager` 后台异步队列引擎（`@st.fragment` 3 秒进度 + 非打断 `st.toast` & 刷新横幅）、第四步拆出独立异步专区（30 天增量重算 ~11s / 剪枝 5m / 全量 3 年）、**纯本地使用频次统计看板**。 |
 
-- **全局交互与配置**：顶层按需懒加载导航（修复标题顶部遮挡与导航栏换行）+ 左侧边栏动态 **`📌 当前页目录索引`**（平滑零重跑锚点跳转）+ 可选本机配置层 `src/config.py`（`config.local.toml`，零新增依赖）。
+- **全局交互、配置与治理**：顶层按需懒加载导航（修复标题顶部遮挡与导航栏换行）+ 左侧边栏动态 **`📌 当前页目录索引`**（平滑零重跑锚点跳转）+ 可选本机配置层 `src/config.py`（`config.local.toml`，零新增依赖，Tab 8 顶部实时展示生效态 & 支持 `python -m src.config` 脱敏自检）+ `AGENTS.md` / `GEMINI.md` / `.agents/rules/`（`trigger: always_on` 全链路自动激活）。
 
 ---
 

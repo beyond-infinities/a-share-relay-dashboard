@@ -5,6 +5,7 @@ from __future__ import annotations
 import plotly.graph_objects as go
 import streamlit as st
 
+from src.config import load_local_config
 from src.db import clear_usage_events, list_synced_dates, load_usage_summary
 from src.history_store import get_dragon_stats, get_history_stats, load_f10_stats
 from src.history_sync import rebuild_historical_emotion
@@ -209,6 +210,18 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         f"{d_stats['bars_5m_pairs']} 组",
         delta=f"龙头记录 {d_stats['candidates']:,} 条",
         delta_color="off",
+    )
+
+    cfg = load_local_config()
+    cfg_badge = (
+        f"已加载 `{cfg.config_file.name}`"
+        if cfg.config_loaded and cfg.config_file is not None
+        else "默认相对路径模式（未创建 `config.local.toml`）"
+    )
+    st.caption(
+        f"⚙️ 当前本机配置：{cfg_badge} | "
+        f"SQLite: `{cfg.market_db_path}` | DuckDB: `{cfg.history_db_path}` | "
+        f"默认代理：**{'直连' if cfg.bypass_proxy else '系统代理'}**"
     )
 
     st.divider()
