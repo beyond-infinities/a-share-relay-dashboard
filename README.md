@@ -36,8 +36,19 @@
 
 > 提示：由于东方财富接口对 `炸板股池` 与 `跌停股池` 仅开放最近 30 个自然日历史查询，建议每天收盘后点一次同步，本地 `data/market.db` 与 `data/history.duckdb` 会长期保留完整历史快照。如本机代理导致接口超时，请保持侧边栏 **「直连模式 (绕过系统代理)」** 勾选。
 
+## 本地个性化配置（可选，绝不入库）
+
+仓库默认采用相对路径开箱即用，无需任何额外配置。如需自定义数据库存储目录、默认代理开关、Webhook 推送地址或本机开发/Git 参数：
+
+1. 复制 [config.local.example.toml](config.local.example.toml) 为根目录下的 `config.local.toml`（已在 `.gitignore` 中排除，不会被提交到 Git）。
+2. 按需修改 `[paths].data_dir`、`[network].bypass_proxy`、`[notifications].webhook_url` 等配置项，重启应用即可生效（亦可配合环境变量 `ASHARE_CONFIG_PATH` / `ASHARE_DATA_DIR` 覆盖）。
+
 ## 文档索引
 
+- **项目宪法与工程导航**：[AGENTS.md](AGENTS.md)
+- **当前版本状态与待办**：[STATUS.md](STATUS.md)（本机实库快照可保存在忽略文件 `STATUS.local.md`）
+- **关键架构决策 (ADR)**：[DECISIONS.md](DECISIONS.md)
+- **历史踩坑与排雷记录**：[docs/PITFALLS.md](docs/PITFALLS.md)
 - **用户使用手册（各按钮与页面详解）**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **开发与迭代上下文（PRD、技术架构、版本与接口细节）**：[docs/DEVELOPER_CONTEXT.md](docs/DEVELOPER_CONTEXT.md)
 - **中长期演进路线图（数据驱动优化与架构规划）**：[docs/ROADMAP.md](docs/ROADMAP.md)

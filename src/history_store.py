@@ -11,7 +11,9 @@ from typing import Any, Iterator
 import duckdb
 import pandas as pd
 
-DEFAULT_HISTORY_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "history.duckdb"
+from src.config import get_default_history_db_path
+
+DEFAULT_HISTORY_DB_PATH = get_default_history_db_path()
 
 _LOCKS_GUARD = threading.Lock()
 _DB_LOCKS: dict[str, threading.RLock] = {}

@@ -1,0 +1,48 @@
+# ============================================================================
+# Local Environment Configuration Template (Safe to Commit)
+# ----------------------------------------------------------------------------
+# Copy this file to `config.local.toml` (already listed in `.gitignore`) if you
+# want to customize local paths, default proxy behavior, Git helper flags, or a
+# private Webhook URL without touching version-controlled files.
+#
+# When `config.local.toml` is absent, the app runs out-of-the-box with relative
+# defaults (`./data/market.db`, `./data/history.duckdb`, `bypass_proxy = true`).
+# ============================================================================
+
+[paths]
+# Optional: explicit repository root path for local scripts / AI agents
+# repo_root = "<PATH_TO_REPO_ROOT>"
+
+# Optional: virtual environment Python executable (relative or absolute)
+venv_python = ".venv/Scripts/python.exe"
+
+# Optional: base Python interpreter used when recreating `.venv`
+# system_python = "<PATH_TO_PYTHON_EXE>"
+
+# Data directory storing `market.db` and `history.duckdb` (relative to repo root or absolute)
+data_dir = "data"
+
+# Optional: override individual DB file locations directly
+# market_db = "data/market.db"
+# history_db = "data/history.duckdb"
+
+# Optional: legacy directories that local agents/scripts must never write back to
+forbidden_legacy_paths = []
+
+[network]
+# Default value for the sidebar "直连模式 (绕过系统代理)" checkbox
+bypass_proxy = true
+
+# Optional: local HTTP proxy passed only to `git push` when direct HTTPS to GitHub resets
+# Example: "http://127.0.0.1:7890"
+git_push_proxy = ""
+
+[git]
+# Optional: passed via `git -c safe.directory=...` on Windows cross-drive setups
+safe_directory = ""
+remote_name = "origin"
+default_branch = "main"
+
+[notifications]
+# Optional: default Feishu / WeCom / DingTalk bot Webhook URL for Tab 6 EOD probe
+webhook_url = ""

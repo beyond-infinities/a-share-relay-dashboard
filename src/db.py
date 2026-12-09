@@ -11,7 +11,9 @@ from typing import Any, Iterator
 
 import pandas as pd
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "market.db"
+from src.config import get_default_market_db_path
+
+DEFAULT_DB_PATH = get_default_market_db_path()
 
 
 @contextmanager

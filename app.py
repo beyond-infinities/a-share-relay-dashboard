@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from src.config import get_default_bypass_proxy
 from src.db import DEFAULT_DB_PATH, list_synced_dates, load_daily_summaries, load_day_data, record_usage_event
 from src.history_store import get_history_stats, load_f10_stats
 from src.pipeline import PipelineOptions
@@ -134,8 +135,8 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool]:
 
         bypass_proxy = st.checkbox(
             "直连模式 (绕过系统代理)",
-            value=True,
-            help="默认绕过本地代理直连东财/新浪国内接口；如你的网络必须走代理请取消勾选。",
+            value=get_default_bypass_proxy(),
+            help="默认绕过本地代理直连东财/新浪国内接口；如你的网络必须走代理请取消勾选（可在 config.local.toml 修改默认值）。",
         )
 
         st.subheader("每日快同步 (15:35后 · 异步)")

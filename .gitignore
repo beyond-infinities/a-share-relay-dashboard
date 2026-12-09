@@ -14,6 +14,16 @@ data/
 *.sqlite
 *.sqlite3
 
+# Local machine-specific configuration & personal status snapshots (never commit)
+config.local.toml
+*.local.toml
+STATUS.local.md
+*.local.md
+.agents/local*.md
+.env
+.env.*
+!.env.example
+
 # OS / IDE files
 .DS_Store
 Thumbs.db

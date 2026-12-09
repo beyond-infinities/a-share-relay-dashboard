@@ -7,6 +7,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from src.config import get_default_webhook_url
 from src.db import load_strategy_runs, save_strategy_run, save_strategy_signals
 from src.history_store import get_history_stats
 from src.notifier import format_probe_markdown, send_webhook_notification
@@ -264,7 +265,12 @@ def render_strategy_tab() -> None:
         with st.expander("📤 可选：Webhook 机器人推送（飞书 / 企业微信 / 钉钉）", expanded=False):
             st.code(md_msg, language="markdown")
             w1, w2 = st.columns([2.5, 1.0])
-            webhook_url = w1.text_input("机器人 Webhook URL", value="", placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...", key="probe_webhook_url")
+            webhook_url = w1.text_input(
+                "机器人 Webhook URL",
+                value=get_default_webhook_url(),
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...",
+                key="probe_webhook_url",
+            )
             if w2.button("📨 发送测试推送", use_container_width=True):
                 ok, info = send_webhook_notification(
                     webhook_url,
