@@ -26,11 +26,18 @@ from src.job_logger import JobLogRecord, persist_job_log
 from src.sync_jobs import SyncJobManager
 from tests.test_golden_regression import _seed_golden_market
 import ui.common as ui_common
+import ui.components.sync_actions as ui_comp_sync
+import ui.components.tables as ui_comp_tables
 import ui.stock_viewer as ui_stock_viewer
+import ui.tab_anomaly as ui_tab_anomaly
 import ui.tab_dragon as ui_tab_dragon
+import ui.tab_emotion as ui_tab_emotion
+import ui.tab_journal as ui_tab_journal
 import ui.tab_market as ui_tab_market
+import ui.tab_relay as ui_tab_relay
 import ui.tab_strategy as ui_tab_strategy
 import ui.tab_sync as ui_tab_sync
+import ui.tab_theme as ui_tab_theme
 import ui.tab_trades as ui_tab_trades
 
 
@@ -236,15 +243,23 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     """Redirect ALL UI modules, Streamlit calls, caches, and DB calls strictly to tmp_path."""
     ui_modules = (
         ui_common,
+        ui_comp_tables,
+        ui_comp_sync,
         ui_stock_viewer,
         ui_tab_market,
+        ui_tab_relay,
+        ui_tab_anomaly,
+        ui_tab_emotion,
+        ui_tab_theme,
+        ui_tab_journal,
         ui_tab_dragon,
         ui_tab_trades,
         ui_tab_strategy,
         ui_tab_sync,
     )
     for mod in ui_modules:
-        monkeypatch.setattr(mod, "st", dummy_st)
+        if hasattr(mod, "st"):
+            monkeypatch.setattr(mod, "st", dummy_st)
 
     # Unwrap @st.fragment on _render_live_job_history so it runs directly under dummy_st
     raw_live_fn = getattr(ui_tab_sync._render_live_job_history, "__wrapped__", ui_tab_sync._render_live_job_history)
@@ -318,7 +333,8 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     )
 
     # Redirect re-imported cached_* references inside tab modules
-    monkeypatch.setattr(ui_tab_market, "cached_scan_severe_anomalies", ui_common.cached_scan_severe_anomalies)
+    monkeypatch.setattr(ui_tab_relay, "cached_scan_severe_anomalies", ui_common.cached_scan_severe_anomalies)
+    monkeypatch.setattr(ui_tab_anomaly, "cached_scan_severe_anomalies", ui_common.cached_scan_severe_anomalies)
     monkeypatch.setattr(ui_tab_dragon, "cached_dragon_stats", ui_common.cached_dragon_stats)
     monkeypatch.setattr(ui_tab_trades, "cached_history_stats", ui_common.cached_history_stats)
     monkeypatch.setattr(ui_tab_strategy, "cached_history_stats", ui_common.cached_history_stats)

@@ -10,13 +10,11 @@ import streamlit as st
 
 from src.config import get_default_webhook_url
 from src.db import load_strategy_runs, save_strategy_run, save_strategy_signals
-from src.history_store import get_history_stats
 from src.notifier import format_probe_markdown, send_webhook_notification
 from src.strategies import STRATEGY_REGISTRY
 from src.strategy_engine import BacktestConfig, run_backtest, run_eod_probe
 from ui.common import (
     GREEN,
-    PINNED_STOCK_COLS,
     RED,
     apply_chart_layout,
     attach_concept_tags,
@@ -26,7 +24,7 @@ from ui.common import (
     render_section_anchor,
     track_action,
 )
-from ui.stock_viewer import handle_dataframe_stock_select
+from ui.components.tables import render_selectable_stock_table
 
 
 def render_strategy_tab() -> None:
@@ -197,38 +195,26 @@ def render_strategy_tab() -> None:
         trades_df = bt_res.trades
         if not trades_df.empty:
             with st.expander(f"📋 回测逐笔成交明细 ({len(trades_df)} 笔) — 点击任意行看前复权 K 线", expanded=False):
-                t_show = attach_concept_tags(trades_df, max_tags=4).reset_index(drop=True)
+                t_show = attach_concept_tags(trades_df, max_tags=4)
                 t_show["信号日"] = t_show["signal_date"].apply(fmt_date)
                 t_show["买入日"] = t_show["entry_date"].apply(fmt_date)
                 t_show["卖出日"] = t_show["exit_date"].apply(fmt_date)
-                ev_bt = st.dataframe(
-                    t_show[
-                        ["code", "name", "concept_tags", "信号日", "买入日", "卖出日", "entry_price", "exit_price", "holding_days", "net_pnl", "return_pct", "entry_emotion_phase", "entry_sector_rank", "reason"]
-                    ].rename(
-                        columns={
-                            "code": "代码",
-                            "name": "名称",
-                            "concept_tags": "概念标签",
-                            "entry_price": "买价",
-                            "exit_price": "卖价",
-                            "holding_days": "持有天",
-                            "net_pnl": "净盈亏(元)",
-                            "return_pct": "收益率(%)",
-                            "entry_emotion_phase": "信号日情绪",
-                            "entry_sector_rank": "板块排名",
-                            "reason": "触发理由",
-                        }
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config=PINNED_STOCK_COLS,
-                    key="tbl_strat_bt_trades",
-                    on_select="rerun",
-                    selection_mode="single-row",
-                )
-                handle_dataframe_stock_select(
-                    ev_bt,
+                render_selectable_stock_table(
                     t_show,
+                    ["code", "name", "concept_tags", "信号日", "买入日", "卖出日", "entry_price", "exit_price", "holding_days", "net_pnl", "return_pct", "entry_emotion_phase", "entry_sector_rank", "reason"],
+                    {
+                        "code": "代码",
+                        "name": "名称",
+                        "concept_tags": "概念标签",
+                        "entry_price": "买价",
+                        "exit_price": "卖价",
+                        "holding_days": "持有天",
+                        "net_pnl": "净盈亏(元)",
+                        "return_pct": "收益率(%)",
+                        "entry_emotion_phase": "信号日情绪",
+                        "entry_sector_rank": "板块排名",
+                        "reason": "触发理由",
+                    },
                     table_key="tbl_strat_bt_trades",
                     source="🧪 策略实验室",
                 )
@@ -250,36 +236,24 @@ def render_strategy_tab() -> None:
             st.info("该交易日未触发符合策略参数的候选标的。")
         else:
             st.caption("💡 点击任意候选股行即可弹出 1280px 前复权日 K 线查看器（含 MA3/5/7/20/30/250 与压线位）。")
-            p_view = attach_concept_tags(p_df, max_tags=5).reset_index(drop=True)
+            p_view = attach_concept_tags(p_df, max_tags=5)
             p_view["成交(亿)"] = (pd.to_numeric(p_view["amount"], errors="coerce") / 1e8).round(2)
-            ev_pr = st.dataframe(
-                p_view[
-                    ["code", "name", "industry", "concept_tags", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "成交(亿)", "score", "reason"]
-                ].rename(
-                    columns={
-                        "code": "代码",
-                        "name": "名称",
-                        "industry": "行业",
-                        "concept_tags": "概念标签",
-                        "rank_by_zt": "板块排名",
-                        "lianban_count": "连板",
-                        "close": "收盘价",
-                        "pct_chg": "涨幅(%)",
-                        "turnover": "换手(%)",
-                        "score": "综合分",
-                        "reason": "命中理由",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
-                column_config=PINNED_STOCK_COLS,
-                key="tbl_strat_probe",
-                on_select="rerun",
-                selection_mode="single-row",
-            )
-            handle_dataframe_stock_select(
-                ev_pr,
+            render_selectable_stock_table(
                 p_view,
+                ["code", "name", "industry", "concept_tags", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "成交(亿)", "score", "reason"],
+                {
+                    "code": "代码",
+                    "name": "名称",
+                    "industry": "行业",
+                    "concept_tags": "概念标签",
+                    "rank_by_zt": "板块排名",
+                    "lianban_count": "连板",
+                    "close": "收盘价",
+                    "pct_chg": "涨幅(%)",
+                    "turnover": "换手(%)",
+                    "score": "综合分",
+                    "reason": "命中理由",
+                },
                 table_key="tbl_strat_probe",
                 source="🧪 策略实验室",
             )

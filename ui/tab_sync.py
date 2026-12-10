@@ -19,13 +19,12 @@ from src.trade_analytics import refresh_trade_round_trips
 from ui.common import (
     CYAN,
     ORANGE,
-    RED,
     apply_chart_layout,
     fmt_date,
     get_sync_job_manager,
     render_section_anchor,
-    track_action,
 )
+from ui.components.sync_actions import submit_async_feedback
 
 _SYNC_PRESETS: dict[str, dict] = {
     "daily_eod": {
@@ -246,12 +245,7 @@ def _render_live_job_history() -> None:
 
 
 def _submit_async_feedback(ok: bool, info, action_tag: str) -> None:
-    if ok:
-        track_action("🔄 数据同步与任务", action_tag, info.title)
-        st.toast(f"🚀 已提交后台异步任务「{info.title}」，可自由切换其他页面！", icon="🚀")
-        st.rerun()
-    else:
-        st.warning(str(info))
+    submit_async_feedback(ok, info, page_name="🔄 数据同步与任务", action_tag=action_tag)
 
 
 def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> None:
@@ -618,10 +612,10 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         st.markdown(
             """
             日常交互复盘已全部整合到本页面的 **异步数据同步与任务管理**。
-            如需每天收盘后无人值守静默运行，项目根目录仍保留以下 CLI 入口：
-            - `sync_history.bat`（`python -m src.history_sync`）：断点续传全市场日线并重建 3 年情绪
-            - `sync_concepts.bat`（`python -m src.concept_sync`）：F10 现代概念多标签增量打标
-            - `sync_5m_pruned.bat`（`python -m src.theme_engine`）：核心主线分歧日剪枝 5 分钟线同步
+            如需每天收盘后无人值守静默运行，项目 `scripts/` 目录保留以下 CLI 入口：
+            - `scripts/sync_history.bat`（`python -m src.history_sync`）：断点续传全市场日线并重建 3 年情绪
+            - `scripts/sync_concepts.bat`（`python -m src.concept_sync`）：F10 现代概念多标签增量打标
+            - `scripts/sync_5m_pruned.bat`（`python -m src.theme_engine`）：核心主线分歧日剪枝 5 分钟线同步
             """
         )
 

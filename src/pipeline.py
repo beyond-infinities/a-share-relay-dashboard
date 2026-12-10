@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable
 
 from src.anomaly_monitor import sync_anomaly_candidates_qfq, sync_benchmark_indices
+from src.common.stock_codes import is_a_share_equity_code as _is_equity_code
 from src.concept_sync import rebuild_concept_daily, sync_f10_incremental_concepts
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, load_trade_executions
 from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection, init_history_db
@@ -68,11 +69,6 @@ class PipelineReport:
     @property
     def all_ok(self) -> bool:
         return len(self.errors) == 0 and all(s.ok for s in self.steps)
-
-
-def _is_equity_code(code: str) -> bool:
-    c = str(code).strip().zfill(6)
-    return len(c) == 6 and c.isdigit() and c.startswith(("00", "30", "60", "68", "8", "4", "92"))
 
 
 def collect_recent_active_codes(

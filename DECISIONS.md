@@ -92,3 +92,10 @@
   1. **统一版本化迁移引擎 (`src/migrations.py`)**：双库新增 `schema_migrations` 版本表（SQLite 同步维护 `PRAGMA user_version`），确立 **Class A（安全增量）/ Class B（衍生重算）/ Class C（破坏性变更禁令）** 三级红线；老 SQLite 库跨版本升级前自动使用 `sqlite3.Connection.backup()` 创建 WAL-safe 原子备份至 `<data_dir>/backups/`（滚动保留 3 份）；
   2. **四层防回归安全网**：新增 `tests/test_migrations.py`（3 代老库原地升级与零丢个人资产验证）、`tests/test_ui_smoke.py`（`DummyStreamlit` 驱动 11 个子页 + KPI 头 + K 线面板在空库/满库 26 组真实渲染路径冒烟，绕开 Windows 沙盒 `AppTest` 阻塞）、`tests/test_e2e_pipeline.py`（仅 Mock 外网边界的真实双库 5 阶段串联，并校验绝不触碰生产库）、`tests/test_golden_regression.py`（6 大量化引擎数值黄金快照锁）；
   3. **严格只读本机实库体检 CLI (`src/diagnostics.py`)**：通过 SQLite `?mode=ro` 与 DuckDB `read_only=True` 计算情绪、K 线前复权 MA、异动偏离与龙头波段的确定性指纹，支持 `--save-baseline` / `--compare` 在重构前后做零写入、零误差实盘级核验。
+
+## ADR-016：门面兼容式代码瘦身与公共底座抽象 (`v1.12.0`)
+- **背景**：历经多个快速迭代后，`src/history_store.py`（1,459 行）、`ui/tab_market.py`（1,163 行）、`src/db.py`（1,074 行）均膨胀为千行上帝文件，且股票板块/代码转换、腾讯 `qt.gtimg.cn` 批量行情、Baostock 会话与 socket 超时、线程安全直连 HTTP Session 在 7 个模块中重复实现（其中 `history_sync.py` 漏设 socket 超时、`concept_sync.py` 在多线程池中改写全局 `os.environ`）。
+- **决策**：
+  1. **抽出统一公共底座 (`src/common/`)**：收口 `stock_codes.py`（板块/代码/基准指数，且北交所 `8/4/92` 前缀优先级高于沪市 `6/9`）、`http_client.py`（每请求 `sess.trust_env` 零线程竞争）、`tx_quotes.py`（统一批量快照与停牌/时间戳解析，直接服务 Phase 3）、`baostock_client.py`（统一超时保护与安全登出重连）；
+  2. **门面 100% 向后兼容拆分**：将 `src/db.py` 拆为 `src/storage/sqlite_*.py`（5 个短模块）、`src/history_store.py` 拆为 `src/storage/duckdb_*.py`（5 个短模块）、`ui/tab_market.py` 拆为 5 个按子页独立的 `ui/tab_*.py` 模块，原入口文件均保留为 18–97 行薄 re-export 门面，且子模块统一经由 `sqlite_core` / `duckdb_core` 单点钩子调用，确保全部外部导入、测试与脚本 0 破坏；同时建立 `ui/components/` 统一收口全站表格选股联动（含 `tab_dragon.py` / `tab_strategy.py`）与异步提交反馈（含 `app.py` / `tab_sync.py`），低频 `.bat` 归档至 `scripts/`（根目录仅保留双击入口 `run.bat`）；
+  3. **零漂移验证红线**：拆分完成后以 Phase 1 锁定的 6 引擎黄金快照、11 页空/满双态冒烟及本机实库 `diagnostics --compare` 证明对外计算与展示行为 100.00% 不变（0 差异）。

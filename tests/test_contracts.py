@@ -13,7 +13,7 @@ from src.history_store import get_history_connection, init_history_db
 
 def _list_src_dataclasses() -> set[str]:
     names: set[str] = set()
-    for py_file in sorted((REPO_ROOT / "src").glob("*.py")):
+    for py_file in sorted((REPO_ROOT / "src").rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
@@ -81,7 +81,7 @@ def test_every_src_dataclass_is_documented_in_data_contracts():
 def test_data_contracts_changelog_and_governance_rule_links():
     contracts_text = (REPO_ROOT / "docs" / "DATA_CONTRACTS.md").read_text(encoding="utf-8")
     assert "Contract Changelog" in contracts_text
-    assert "`v1.11.0`" in contracts_text
+    assert "`v1.12.0`" in contracts_text
     assert "schema_migrations" in contracts_text
     assert "sync_jobs_YYYYMM.jsonl" in contracts_text
 

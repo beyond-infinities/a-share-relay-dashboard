@@ -24,8 +24,8 @@ from ui.common import (
     render_async_sync_banner,
     render_section_anchor,
     render_sidebar_toc,
-    track_action,
 )
+from ui.components.sync_actions import submit_async_feedback
 from ui.stock_viewer import render_active_kline_dialog, request_stock_kline_dialog
 from ui.tab_dragon import render_custom_themes_tab, render_dragon_radar_tab
 from ui.tab_market import (
@@ -217,12 +217,14 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
                 job_type="pipeline",
                 trigger_source="sidebar_quick_sync",
             )
-            if ok:
-                track_action("侧边栏", "quick_sync_async", "1d_eod+15d_f10")
-                st.toast("🚀 已提交后台快同步，可继续浏览；完成后右上角将提示刷新！", icon="🚀")
-                st.rerun()
-            else:
-                st.warning(str(info))
+            submit_async_feedback(
+                ok,
+                info,
+                page_name="侧边栏",
+                action_tag="quick_sync_async",
+                detail="1d_eod+15d_f10",
+                toast_message="🚀 已提交后台快同步，可继续浏览；完成后右上角将提示刷新！",
+            )
 
         cat_codes, cat_labels = _get_cached_stock_catalog()
         if cat_codes:

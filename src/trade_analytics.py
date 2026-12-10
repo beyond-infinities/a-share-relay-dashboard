@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from src.common.stock_codes import is_etf_code as _is_etf_code
 from src.db import (
     DEFAULT_DB_PATH,
     load_market_context_for_dates,
@@ -40,11 +41,6 @@ def _holding_days(entry_date: str, exit_date: str) -> int:
         return max(0, int((d2 - d1).days))
     except Exception:
         return 0
-
-
-def _is_etf_code(code: str) -> bool:
-    c = str(code).zfill(6)
-    return c.startswith(("51", "56", "58", "15", "16"))
 
 
 def diagnose_entry_bs(

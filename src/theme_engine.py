@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,6 +12,8 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+from src.common.baostock_client import baostock_session, reconnect_baostock
+from src.common.stock_codes import to_bs_code
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
     get_history_connection,
@@ -20,7 +21,6 @@ from src.history_store import (
     load_bars_5m,
     upsert_bars_5m,
 )
-from src.history_sync import to_bs_code
 
 
 @dataclass
@@ -615,8 +615,6 @@ def sync_pruned_5m_bars(
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> Sync5mReport:
     """Fetch Baostock 5-minute bars ONLY for pruned (code, divergence_date) pairs in sustained waves."""
-    import baostock as bs
-
     init_history_db(db_path)
     report = Sync5mReport()
 
@@ -654,14 +652,7 @@ def sync_pruned_5m_bars(
     grouped = pairs_df.groupby("code")["trade_date"].apply(list).to_dict()
     report.unique_stocks = len(grouped)
 
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(20.0)
-    lg = bs.login()
-    if lg.error_code != "0":
-        socket.setdefaulttimeout(old_timeout)
-        raise RuntimeError(f"Baostock 登录失败: {lg.error_code} {lg.error_msg}")
-
-    try:
+    with baostock_session(timeout=20.0) as bs:
         fields = "date,time,code,open,high,low,close,volume,amount"
         batch_frames: list[pd.DataFrame] = []
         for idx, (code, date_list) in enumerate(grouped.items(), start=1):
@@ -695,11 +686,7 @@ def sync_pruned_5m_bars(
                     break
                 except Exception as exc:
                     if attempt == 0:
-                        try:
-                            bs.logout()
-                        except Exception:
-                            pass
-                        bs.login()
+                        reconnect_baostock(bs)
                     else:
                         report.errors.append(f"{bs_code}: {exc}")
             if not fetch_ok or not rows:
@@ -733,12 +720,6 @@ def sync_pruned_5m_bars(
 
         if batch_frames:
             report.bars_written += upsert_bars_5m(pd.concat(batch_frames, ignore_index=True), db_path=db_path)
-    finally:
-        try:
-            bs.logout()
-        except Exception:
-            pass
-        socket.setdefaulttimeout(old_timeout)
 
     _, report.rescored_rows = build_theme_waves_and_dragons(
         db_path=db_path, incremental_days=max(30, int(lookback_days))

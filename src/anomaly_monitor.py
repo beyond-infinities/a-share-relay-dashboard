@@ -15,49 +15,30 @@ ratio to today's close (`P_trig / Close_T`), and remaining headroom `%` to track
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
-import socket
 from typing import Any
 
 import akshare as ak
 import numpy as np
 import pandas as pd
-import requests
 
+from src.common.baostock_client import baostock_session
+from src.common.stock_codes import (
+    BENCHMARK_INDICES,
+    get_benchmark_for_code,
+    to_bs_code,
+)
+from src.common.tx_quotes import fetch_tx_spot_bars_batch
 from src.db import DEFAULT_DB_PATH, get_connection, init_db
-from src.fetcher import _proxy_context, _retry_call
+from src.fetcher import _retry_call
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
     get_history_connection,
     init_history_db,
-    load_index_daily_bars,
-    load_recent_qfq_bars,
     upsert_index_daily_bars,
     upsert_recent_qfq_bars,
 )
-from src.history_sync import to_bs_code
-
-BENCHMARK_INDICES: dict[str, str] = {
-    "sh000002": "上证A指",
-    "sz399107": "深证A指",
-    "sz399102": "创业板综",
-    "sh000688": "科创50",
-}
-
-
-def get_benchmark_for_code(code: str) -> tuple[str, str, float] | None:
-    """Return (index_code, index_name, standard_limit_pct) for an A-share equity, or None if unsupported."""
-    c = str(code).strip().zfill(6)
-    if c.startswith(("600", "601", "603", "605")):
-        return "sh000002", "上证A指", 10.0
-    if c.startswith(("000", "001", "002", "003")):
-        return "sz399107", "深证A指", 10.0
-    if c.startswith(("300", "301")):
-        return "sz399102", "创业板综", 20.0
-    if c.startswith(("688", "689")):
-        return "sh000688", "科创50", 20.0
-    return None
 
 
 @dataclass
@@ -77,48 +58,21 @@ class AnomalyScanResult:
     badge_map: dict[str, str] = field(default_factory=dict)
 
 
-def _to_tx_symbol(code: str) -> str:
-    c = str(code).strip().zfill(6)
-    return f"sh{c}" if c.startswith(("6", "9")) else f"sz{c}"
-
-
 def _fetch_batch_tx_spot_closes(
     codes: list[str],
     *,
     bypass_proxy: bool = True,
     chunk_size: int = 50,
 ) -> list[tuple[str, str, float]]:
-    """Fetch same-day latest closes in 1-shot chunks of 50 stocks via qt.gtimg.cn (fast, zero WAF)."""
-    if not codes:
-        return []
-    out: list[tuple[str, str, float]] = []
-    sess = requests.Session()
-    sess.trust_env = not bypass_proxy
-    try:
-        for i in range(0, len(codes), chunk_size):
-            batch = codes[i : i + chunk_size]
-            q_str = ",".join(_to_tx_symbol(c) for c in batch)
-            try:
-                resp = sess.get(f"https://qt.gtimg.cn/q={q_str}", timeout=8)
-                if resp.status_code != 200:
-                    continue
-                for line in resp.text.strip().splitlines():
-                    parts = line.split("~")
-                    if len(parts) <= 32:
-                        continue
-                    code_s = str(parts[2]).strip().zfill(6)
-                    td = str(parts[30]).strip()[:8]
-                    try:
-                        cls_v = float(parts[3])
-                    except (TypeError, ValueError):
-                        continue
-                    if len(td) == 8 and td.isdigit() and cls_v > 0:
-                        out.append((td, code_s, cls_v))
-            except Exception:
-                continue
-    finally:
-        sess.close()
-    return out
+    """Fetch same-day latest closes in 1-shot chunks via shared `qt.gtimg.cn` client (fast, zero WAF)."""
+    bars = fetch_tx_spot_bars_batch(
+        codes,
+        bypass_proxy=bypass_proxy,
+        chunk_size=chunk_size,
+        timeout=8.0,
+        include_suspended=False,
+    )
+    return [(str(b["trade_date"]), str(b["code"]), float(b["close"])) for b in bars if float(b["close"]) > 0]
 
 
 def sync_anomaly_candidates_qfq(
@@ -134,8 +88,6 @@ def sync_anomaly_candidates_qfq(
     so 15:35 post-close anomaly calculations are exact to the penny even before Baostock closes at 17:30.
     Returns (stocks_synced, rows_written).
     """
-    import baostock as bs
-
     cand_codes: set[str] = set()
 
     if Path(history_db_path).exists():
@@ -204,12 +156,9 @@ def sync_anomaly_candidates_qfq(
     all_rows: list[tuple[str, str, float]] = []
     synced_set: set[str] = set()
 
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(15.0)
     try:
-        lg = bs.login()
-        if lg.error_code == "0":
-            try:
+        with baostock_session(timeout=15.0, raise_on_login_error=False) as bs:
+            if bs is not None:
                 for code_s in valid_codes:
                     bs_code = to_bs_code(code_s)
                     try:
@@ -239,15 +188,8 @@ def sync_anomaly_candidates_qfq(
                             synced_set.add(code_s)
                     except Exception:
                         continue
-            finally:
-                try:
-                    bs.logout()
-                except Exception:
-                    pass
     except Exception:
         pass
-    finally:
-        socket.setdefaulttimeout(old_timeout)
 
     # Top-up same-day closes via 1-shot batch qt.gtimg.cn (covers 15:35-17:30 before Baostock updates)
     spot_rows = _fetch_batch_tx_spot_closes(valid_codes, bypass_proxy=bypass_proxy)

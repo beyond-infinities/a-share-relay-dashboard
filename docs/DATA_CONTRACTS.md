@@ -1,6 +1,6 @@
 # 数据结构、模型与接口契约手册 (DATA CONTRACTS)
 
-> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.11.0`**（2026-12-11）  
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.12.0`**（2026-12-11）  
 > **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
 
 ---
@@ -139,6 +139,7 @@
 - **后台异步任务与审计日志**：`ui/common.py::get_sync_job_manager()` → `SyncJobManager.submit_pipeline(...)` / `submit_task(...)` → `src/job_logger.py::persist_job_log(...)`（SQLite + JSONL）
 - **UI 导航单一事实来源**：`ui/common.py::WORKSPACE_NAV`、`VIEW_LABELS`、`PAGE_TOC_MAP` 与 `app.py` 路由、`ui/tab_*.py` 签名由 `tests/test_ui_navigation.py` 强校验。
 - **版本化 Schema 迁移与只读体检**：`src/migrations.py::run_sqlite_migrations` / `run_duckdb_migrations` / `get_*_schema_status`（由 `tests/test_migrations.py` 守护 3 代历史老库升级）；`src/diagnostics.py::collect_readonly_diagnostics` / `compare_diagnostic_fingerprints`（严格只读，零写库零联网，用于重构前后指纹对比）。
+- **共享公共底座 (`src/common/*`) 与存储/界面门面兼容**：`src/common/stock_codes.py`（板块/涨跌幅/基准/ETF/符号转换）、`src/common/http_client.py`（线程安全 `http_session`）、`src/common/tx_quotes.py`（统一 `qt.gtimg.cn` 单股与批量行情客户端）、`src/common/baostock_client.py`（统一 `baostock_session` 超时保护与登出）；`src/db.py`、`src/history_store.py`、`ui/tab_market.py` 作为 100% 向后兼容的薄门面分别转发至 `src/storage/sqlite_*.py`、`src/storage/duckdb_*.py` 与 `ui/tab_{relay,anomaly,emotion,theme,journal}.py`。
 
 ---
 
@@ -146,6 +147,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.12.0` | 2026-12-11 | Modular Slimming / Shared Base (Zero Schema Change) | **新增**公共底座 `src/common/`（`stock_codes.py`、`http_client.py`、`tx_quotes.py`、`baostock_client.py`）消除 4 处跨模块重复代码，并修复 `concept_sync.py` 并发线程代理竞态与 `history_sync.py` Baostock socket 超时保护；**拆分** `src/db.py` (1,074→63 行) 至 `src/storage/sqlite_*.py`、`src/history_store.py` (1,459→97 行) 至 `src/storage/duckdb_*.py`、`ui/tab_market.py` (1,163→18 行) 至 `ui/tab_{relay,anomaly,emotion,theme,journal}.py` + `ui/components/`（并将 `ui/tab_dragon.py`、`ui/tab_strategy.py`、`app.py` 一并收口至复用组件），全部保留薄门面 100% 向后兼容；归档低频 `.bat` 至 `scripts/`；**零表结构变更、零行为漂移**（黄金快照与本机实库只读指纹 0 差异）。 |
 | `v1.11.0` | 2026-12-11 | Migrations / Diagnostics / Regression Net | **新增** SQLite 与 DuckDB `schema_migrations` 版本留痕表（同步维护 SQLite `PRAGMA user_version` 与升级前 `<data_dir>/backups/` 原子滚动备份）；**新增** `src/migrations.py`（`MigrationStep`、`SchemaStatus`、Class A/B/C 兼容性分级规范）与严格只读体检工具 `src/diagnostics.py`（`DiagnosticReport`、`collect_readonly_diagnostics`、`compare_diagnostic_fingerprints`）；**新增** 4 套防回归测试（`test_migrations.py`、`test_ui_smoke.py`、`test_e2e_pipeline.py`、`test_golden_regression.py`）。 |
 | `v1.10.0` | 2026-12-10 | SQLite / Config / Models / Perf APIs | **新增** SQLite 表 `sync_job_logs` 及按月文件契约 `data/logs/sync_jobs_YYYYMM.jsonl` (`schema_version=1`)；**新增** `JobLogRecord` 模型与 `src/job_logger.py`；**扩展** `LocalConfig.log_dir`、`PipelineStepResult(metrics, elapsed_sec)`、`SyncJobSnapshot(job_type, trigger_source, params, updates_summary, db_delta, extra)`；**新增**单连接批量读接口 `load_stock_kline_duckdb_payload()`、`load_stocks_preclose_on_date()` 与 `ui/common.py` WAL 指纹缓存层；**建立**本文档及 `tests/test_contracts.py` 自动化防漂移守卫。 |
 | `v1.9.0` | 2026-12-10 | Models / K-Line APIs | **新增** `src/kline_engine.py`（`StockKlineBundle`、`compute_qfq_bars_and_mas`、`sync_single_stock_recent_bars`、`load_stock_kline_bundle`）与 `ui/stock_viewer.py`；**新增** `load_stock_search_catalog`、`load_stock_meta_one`、`load_stock_dragon_waves`、`load_recent_market_trade_dates`；**扩展** `load_stock_kline()` 返回 `tradestatus`。 |

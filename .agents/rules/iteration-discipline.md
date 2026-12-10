@@ -17,7 +17,16 @@ Before running local commands, inspecting local databases, or running Git operat
    - `[git].safe_directory`, `[git].remote_name`, `[git].default_branch`
 3. Keep personal/machine-local DB snapshots (sync dates, personal trade counts, DuckDB row counts, real-stock calibration figures) strictly in gitignored `STATUS.local.md` — NEVER write them into `STATUS.md` or other tracked docs.
 
-## 2. Tiered Living-Document Maintenance (Automatic Before Every Milestone Commit)
+## 2. Session Sizing, Workload Evaluation & Handoff Discipline (`PITFALL #22`)
+
+To prevent context compression degradation or context-window overflow during large iterations:
+
+1. **Plan-Time Workload Assessment & Session Splitting**: Whenever planning a major feature, refactor, or multi-phase upgrade, estimate the number of core files, approximate diff scope, and verification layers upfront, and **explicitly recommend how to split the work across independent sessions** (comfort zone: 1 clear stage/sub-goal per session, roughly ≤ 10–15 core files, ending at a clean `pytest -v` green checkpoint).
+2. **Natural Split Boundaries**: When a single phase spans both deep backend engine work and broad multi-page UI wiring / real-DB calibration, split into **Session A (core engine + schema/contracts + unit tests)** and **Session B (UI wiring + smoke/E2E tests + real-DB calibration + living docs)** rather than cramming everything into one conversation.
+3. **Never Chain a New Phase into a Heavy Session**: After completing a substantial phase or large refactor, wrap up verification, handoff/commit, and **start the next phase in a fresh independent session** instead of continuing in the same context.
+4. **Structured Cross-Session Handoff**: When pausing or handing off between sessions, record exact `HEAD` commit, remaining scope, and verification checklist in gitignored `STATUS.local.md` (and public progress in `STATUS.md` / stage plan docs) so the next session starts cleanly with zero lost context.
+
+## 3. Tiered Living-Document Maintenance (Automatic Before Every Milestone Commit)
 
 To keep long-term project memory accurate without waiting for user reminders, proactively apply these exact triggers before wrapping up any milestone or commit:
 
@@ -25,7 +34,7 @@ To keep long-term project memory accurate without waiting for user reminders, pr
 2. **`docs/PITFALLS.md` (Always on real bug/trap/engineering lesson)**: Whenever you hit and resolve a non-trivial external-API quirk, rate limit, concurrency lock, UI/layout/testing trap, Windows/PowerShell/proxy bug, or numerical edge case, proactively append a concise entry (Symptom → Root Cause → Proven Fix) without hardcoding machine-local paths or ports.
 3. **`DECISIONS.md` (Only on significant ADR trade-offs)**: Proactively append a numbered `ADR-NNN` entry whenever making an enduring architectural, IA/layout, schema, data-source, or financial-methodology trade-off (skip for minor CSS tweaks or typo fixes).
 
-## 3. Verification Baseline Before Claiming Done
+## 4. Verification Baseline Before Claiming Done
 
 - Run syntax check (`py_compile`) across modified files, check config resolution (`python -m src.config`), and run the full offline unit test suite from the repository root (`<REPO_ROOT>`):
   ```powershell
@@ -35,7 +44,7 @@ To keep long-term project memory accurate without waiting for user reminders, pr
 - For financial/quantitative formulas (emotion score, FIFO PnL, dragon scores, severe-anomaly deviation), always spot-check against at least one real stock & real trading day from the local DB before shipping (store machine-local calibration notes in `STATUS.local.md`, never in tracked docs).
 - Keep `pandas` pinned `<3.0.0` in `requirements.txt` to avoid dependency backtracking with Streamlit/AKShare, and ensure any new dependency is compatible with `GPL-3.0-or-later`.
 
-## 4. Windows PowerShell 5.1 & Git Conventions
+## 5. Windows PowerShell 5.1 & Git Conventions
 
 - Never chain commands with `&&` or `||` in Windows PowerShell 5.1; use `;` and check `$LASTEXITCODE`.
 - Always invoke quoted executable paths with `& '...\python.exe'`.

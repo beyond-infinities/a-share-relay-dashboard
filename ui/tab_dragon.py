@@ -24,7 +24,6 @@ from ui.common import (
     CYAN,
     GREEN,
     ORANGE,
-    PINNED_STOCK_COLS,
     RED,
     apply_chart_layout,
     attach_concept_tags,
@@ -35,7 +34,8 @@ from ui.common import (
     render_section_anchor,
     track_action,
 )
-from ui.stock_viewer import handle_dataframe_stock_select, request_stock_kline_dialog
+from ui.components.tables import render_selectable_stock_table
+from ui.stock_viewer import request_stock_kline_dialog
 
 
 def render_custom_themes_tab() -> None:
@@ -280,57 +280,45 @@ def render_dragon_radar_tab() -> None:
         "**点击任意行即可弹出 1280px 前复权日 K 线查看器**）。"
     )
 
-    c_view = attach_concept_tags(day_cands, max_tags=None if show_full_tags else 5).reset_index(drop=True)
+    c_view = attach_concept_tags(day_cands, max_tags=None if show_full_tags else 5)
     c_view["站稳均价线"] = c_view["close_above_vwap"].apply(
         lambda v: "✅ 是" if pd.notna(v) and int(v) == 1 else ("❌ 否" if pd.notna(v) else "-")
     )
     c_view["均价线占比%"] = c_view["above_vwap_ratio"].apply(
         lambda v: round(float(v) * 100.0, 1) if pd.notna(v) else None
     )
-    ev_dr = st.dataframe(
-        c_view[
-            [
-                "code",
-                "name",
-                "concept_name",
-                "gain_rank_in_theme",
-                "cum_ret_since_launch",
-                "lianban_count",
-                "daily_initiative_score",
-                "intraday_5m_score",
-                "total_dragon_score",
-                "站稳均价线",
-                "均价线占比%",
-                "first_mover_rank",
-                "evidence_tags",
-                "concept_tags",
-            ]
-        ].rename(
-            columns={
-                "code": "代码",
-                "name": "名称",
-                "concept_name": "所属主线",
-                "gain_rank_in_theme": "波段涨幅排名",
-                "cum_ret_since_launch": "启动后累计涨幅%",
-                "lianban_count": "连板",
-                "daily_initiative_score": "日线分(60)",
-                "intraday_5m_score": "5m主动分(40)",
-                "total_dragon_score": "龙头总分",
-                "first_mover_rank": "率先拉起排名",
-                "evidence_tags": "龙头辨识度证据",
-                "concept_tags": "全部概念标签",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-        column_config=PINNED_STOCK_COLS,
-        key="tbl_dragon_cands",
-        on_select="rerun",
-        selection_mode="single-row",
-    )
-    handle_dataframe_stock_select(
-        ev_dr,
+    render_selectable_stock_table(
         c_view,
+        [
+            "code",
+            "name",
+            "concept_name",
+            "gain_rank_in_theme",
+            "cum_ret_since_launch",
+            "lianban_count",
+            "daily_initiative_score",
+            "intraday_5m_score",
+            "total_dragon_score",
+            "站稳均价线",
+            "均价线占比%",
+            "first_mover_rank",
+            "evidence_tags",
+            "concept_tags",
+        ],
+        {
+            "code": "代码",
+            "name": "名称",
+            "concept_name": "所属主线",
+            "gain_rank_in_theme": "波段涨幅排名",
+            "cum_ret_since_launch": "启动后累计涨幅%",
+            "lianban_count": "连板",
+            "daily_initiative_score": "日线分(60)",
+            "intraday_5m_score": "5m主动分(40)",
+            "total_dragon_score": "龙头总分",
+            "first_mover_rank": "率先拉起排名",
+            "evidence_tags": "龙头辨识度证据",
+            "concept_tags": "全部概念标签",
+        },
         table_key="tbl_dragon_cands",
         source="🐉 主线龙头雷达",
     )

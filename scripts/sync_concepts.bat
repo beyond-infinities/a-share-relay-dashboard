@@ -1,9 +1,9 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 if not exist ".venv\Scripts\python.exe" (
-    echo 请先双击 run.bat 初始化虚拟环境。
+    echo 请先双击根目录 run.bat 初始化虚拟环境。
     pause
     exit /b 1
 )

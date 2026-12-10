@@ -14,19 +14,22 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-import socket
-import threading
-import time
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import requests
 
 from src.anomaly_monitor import (
     BENCHMARK_INDICES,
     compute_stock_anomaly_metrics,
     get_benchmark_for_code,
+)
+from src.common.baostock_client import baostock_session, fetch_bs_table
+from src.common.stock_codes import classify_board_and_limit, to_bs_code
+from src.common.tx_quotes import (
+    clear_live_bar_cache,
+    fetch_tx_live_bar,
+    parse_tx_spot_quote_line,
 )
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, list_synced_dates
 from src.history_store import (
@@ -39,18 +42,9 @@ from src.history_store import (
     update_sync_checkpoints,
     upsert_daily_bars,
 )
-from src.history_sync import (
-    _fetch_bs_table,
-    annotate_bars_limit_and_lianban,
-    classify_board_and_limit,
-    to_bs_code,
-)
+from src.history_sync import annotate_bars_limit_and_lianban
 
 MA_WINDOWS: tuple[int, ...] = (3, 5, 7, 20, 30, 250)
-
-_TX_LIVE_LOCK = threading.Lock()
-_TX_LIVE_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
-_TX_LIVE_TTL_SEC = 120.0
 
 
 @dataclass
@@ -72,127 +66,6 @@ class StockKlineBundle:
     waves: pd.DataFrame = field(default_factory=pd.DataFrame)
     executions: pd.DataFrame = field(default_factory=pd.DataFrame)
     round_trips: pd.DataFrame = field(default_factory=pd.DataFrame)
-
-
-def clear_live_bar_cache(code: str | None = None) -> None:
-    """Clear in-memory short-lived Tencent spot bar cache for one stock or all stocks."""
-    with _TX_LIVE_LOCK:
-        if code is None:
-            _TX_LIVE_CACHE.clear()
-        else:
-            _TX_LIVE_CACHE.pop(str(code).strip().zfill(6), None)
-
-
-def _to_tx_symbol(code: str) -> str:
-    c = str(code).strip().zfill(6)
-    return f"sh{c}" if c.startswith(("6", "9", "5")) else f"sz{c}"
-
-
-def _safe_float(val: object, default: float = 0.0) -> float:
-    try:
-        out = float(str(val).strip())
-        return out if np.isfinite(out) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def parse_tx_spot_quote_line(line: str, expected_code: str = "") -> dict[str, Any] | None:
-    """Parse one `qt.gtimg.cn` tilde-delimited quote line into a normalized daily bar dict."""
-    if not line or "~" not in line:
-        return None
-    parts = line.strip().split("~")
-    if len(parts) <= 37:
-        return None
-
-    code_s = str(parts[2]).strip().zfill(6)
-    if expected_code and code_s != str(expected_code).strip().zfill(6):
-        return None
-
-    name_s = str(parts[1]).strip()
-    close_v = _safe_float(parts[3])
-    preclose_v = _safe_float(parts[4])
-    open_v = _safe_float(parts[5])
-    vol_hands = _safe_float(parts[6])
-    td = str(parts[30]).strip()[:8]
-    pct_chg = _safe_float(parts[32])
-    high_v = _safe_float(parts[33])
-    low_v = _safe_float(parts[34])
-
-    # Field 37 is turnover amount in 万元 (1e4 RMB); fallback to slash-separated field 35
-    amount_wan = _safe_float(parts[37], default=-1.0)
-    amount_yuan = amount_wan * 1e4 if amount_wan >= 0 else 0.0
-    if amount_yuan <= 0 and len(parts) > 35 and "/" in str(parts[35]):
-        seg = str(parts[35]).split("/")
-        if len(seg) >= 3:
-            amount_yuan = _safe_float(seg[2], default=0.0)
-
-    turnover_pct = _safe_float(parts[38]) if len(parts) > 38 else 0.0
-
-    if len(td) != 8 or not td.isdigit():
-        return None
-    if close_v <= 0 or open_v <= 0 or high_v <= 0 or low_v <= 0:
-        return None
-
-    high_v = max(high_v, open_v, close_v)
-    low_v = min(low_v, open_v, close_v)
-    if preclose_v <= 0 and (1.0 + pct_chg / 100.0) > 0:
-        preclose_v = round(close_v / (1.0 + pct_chg / 100.0), 4)
-
-    is_st = 1 if ("ST" in name_s.upper()) else 0
-    return {
-        "trade_date": td,
-        "code": code_s,
-        "name": name_s,
-        "open": open_v,
-        "high": high_v,
-        "low": low_v,
-        "close": close_v,
-        "preclose": preclose_v,
-        "volume": vol_hands * 100.0,
-        "amount": amount_yuan,
-        "turnover": turnover_pct,
-        "pct_chg": pct_chg,
-        "is_st": is_st,
-        "tradestatus": 1,
-        "is_live": True,
-    }
-
-
-def fetch_tx_live_bar(
-    code: str,
-    *,
-    bypass_proxy: bool = True,
-    use_cache: bool = True,
-) -> dict[str, Any] | None:
-    """Fetch same-day OHLCV spot snapshot for a single stock via `qt.gtimg.cn` (thread-safe, zero WAF)."""
-    c = str(code).strip().zfill(6)
-    now = time.monotonic()
-    if use_cache:
-        with _TX_LIVE_LOCK:
-            cached = _TX_LIVE_CACHE.get(c)
-            if cached is not None and (now - cached[0]) < _TX_LIVE_TTL_SEC:
-                return dict(cached[1]) if cached[1] is not None else None
-
-    sym = _to_tx_symbol(c)
-    sess = requests.Session()
-    sess.trust_env = not bypass_proxy
-    bar: dict[str, Any] | None = None
-    try:
-        resp = sess.get(f"https://qt.gtimg.cn/q={sym}", timeout=(1.5, 2.5))
-        if resp.status_code == 200 and resp.text:
-            for line in resp.text.strip().splitlines():
-                parsed = parse_tx_spot_quote_line(line, expected_code=c)
-                if parsed is not None:
-                    bar = parsed
-                    break
-    except Exception:
-        bar = None
-    finally:
-        sess.close()
-
-    with _TX_LIVE_LOCK:
-        _TX_LIVE_CACHE[c] = (now, dict(bar) if bar is not None else None)
-    return bar
 
 
 def compute_qfq_bars_and_mas(
@@ -315,8 +188,6 @@ def sync_single_stock_recent_bars(
     continuity via overlap lookback, and only advances `sync_checkpoint` to the actual
     latest fetched trade date.
     """
-    import baostock as bs
-
     c = str(code).strip().zfill(6)
     bc = to_bs_code(c)
     init_history_db(db_path)
@@ -333,31 +204,18 @@ def sync_single_stock_recent_bars(
     start_dash = start_dt.strftime("%Y-%m-%d")
 
     fields = "date,code,open,high,low,close,preclose,volume,amount,turn,pctChg,isST,tradestatus"
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(15.0)
-    try:
-        lg = bs.login()
-        if lg.error_code != "0":
-            raise RuntimeError(f"Baostock 登录失败: {lg.error_code} {lg.error_msg}")
-        try:
-            rs = bs.query_history_k_data_plus(
-                bc,
-                fields,
-                start_date=start_dash,
-                end_date=end_dash,
-                frequency="d",
-                adjustflag="3",
-            )
-            if rs.error_code != "0":
-                raise RuntimeError(f"Baostock 拉取 {bc} 失败: {rs.error_msg}")
-            raw = _fetch_bs_table(rs)
-        finally:
-            try:
-                bs.logout()
-            except Exception:
-                pass
-    finally:
-        socket.setdefaulttimeout(old_timeout)
+    with baostock_session(timeout=15.0) as bs:
+        rs = bs.query_history_k_data_plus(
+            bc,
+            fields,
+            start_date=start_dash,
+            end_date=end_dash,
+            frequency="d",
+            adjustflag="3",
+        )
+        if rs.error_code != "0":
+            raise RuntimeError(f"Baostock 拉取 {bc} 失败: {rs.error_msg}")
+        raw = fetch_bs_table(rs)
 
     if raw.empty:
         return 0, str(existing["trade_date"].max()) if not existing.empty else ""

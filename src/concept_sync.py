@@ -12,10 +12,11 @@ from typing import Callable
 
 import akshare as ak
 import pandas as pd
-import requests
 
-from src.fetcher import _proxy_context
+from src.common.http_client import DEFAULT_BROWSER_HEADERS, http_session
+from src.common.stock_codes import to_em_secucode as _to_em_secucode
 from src.config import get_default_bypass_proxy
+from src.fetcher import _proxy_context
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
     disable_legacy_sina_concepts,
@@ -432,46 +433,32 @@ def sync_sina_concepts(
     return report
 
 
-def _to_em_secucode(code: str) -> str:
-    c = str(code).zfill(6)
-    if c.startswith(("6", "9")):
-        return f"SH{c}"
-    if c.startswith(("8", "4")):
-        return f"BJ{c}"
-    return f"SZ{c}"
-
-
 def _fetch_one_stock_f10_concepts(code: str, bypass_proxy: bool = True) -> tuple[str, list[tuple[str, str]], str | None]:
-    """Fetch Eastmoney F10 CoreConception ssbk tags for one stock (uses emweb, NOT push2)."""
+    """Fetch Eastmoney F10 CoreConception ssbk tags for one stock (uses emweb, NOT push2, thread-safe)."""
     url = "https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax"
     em_code = _to_em_secucode(code)
     last_err: Exception | None = None
-    for attempt in range(3):
-        try:
-            with _proxy_context(bypass_proxy):
-                resp = requests.get(
-                    url,
-                    params={"code": em_code},
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                    timeout=10,
-                )
-            if resp.status_code != 200:
-                raise RuntimeError(f"HTTP {resp.status_code}")
-            payload = resp.json()
-            boards: list[tuple[str, str]] = []
-            for item in payload.get("ssbk") or []:
-                # Industry & style tags have IS_PRECISE=None; real themes have IS_PRECISE in ('0', '1')
-                if item.get("IS_PRECISE") is None:
-                    continue
-                b_code = str(item.get("BOARD_CODE") or "").strip()
-                b_name = str(item.get("BOARD_NAME") or "").strip()
-                if not b_code or not b_name or is_noise_concept_name(b_name):
-                    continue
-                boards.append((b_code, b_name))
-            return str(code).zfill(6), boards, None
-        except Exception as exc:
-            last_err = exc
-            time.sleep(0.5 * (attempt + 1))
+    with http_session(bypass_proxy=bypass_proxy, headers=DEFAULT_BROWSER_HEADERS) as sess:
+        for attempt in range(3):
+            try:
+                resp = sess.get(url, params={"code": em_code}, timeout=10)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                payload = resp.json()
+                boards: list[tuple[str, str]] = []
+                for item in payload.get("ssbk") or []:
+                    # Industry & style tags have IS_PRECISE=None; real themes have IS_PRECISE in ('0', '1')
+                    if item.get("IS_PRECISE") is None:
+                        continue
+                    b_code = str(item.get("BOARD_CODE") or "").strip()
+                    b_name = str(item.get("BOARD_NAME") or "").strip()
+                    if not b_code or not b_name or is_noise_concept_name(b_name):
+                        continue
+                    boards.append((b_code, b_name))
+                return str(code).zfill(6), boards, None
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.5 * (attempt + 1))
     return str(code).zfill(6), [], f"{em_code}: {last_err}"
 
 

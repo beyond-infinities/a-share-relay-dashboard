@@ -247,7 +247,7 @@ def test_real_dual_db_e2e_pipeline_preserves_user_assets_and_feeds_downstream_vi
             False,
         )
 
-    # Fake Eastmoney F10 concept response
+    # Fake Eastmoney F10 concept response (via thread-safe http_session)
     fake_f10_resp = MagicMock(status_code=200)
     fake_f10_resp.json.return_value = {
         "ssbk": [
@@ -255,6 +255,8 @@ def test_real_dual_db_e2e_pipeline_preserves_user_assets_and_feeds_downstream_vi
             {"BOARD_CODE": "BK0889", "BOARD_NAME": "算力租赁", "IS_PRECISE": "1"},
         ]
     }
+    fake_http_sess = MagicMock()
+    fake_http_sess.get.return_value = fake_f10_resp
 
     mgr = SyncJobManager(max_history=5, db_path=sql_db, history_db_path=duck_db, log_dir=log_dir, persist=True)
     opts = PipelineOptions(
@@ -287,7 +289,7 @@ def test_real_dual_db_e2e_pipeline_preserves_user_assets_and_feeds_downstream_vi
         patch("src.pipeline.sync_benchmark_indices", return_value=(0, [])),
         patch("src.pipeline.sync_anomaly_candidates_qfq", return_value=(0, 0)),
         patch.dict("sys.modules", {"baostock": fake_bs}),
-        patch("src.concept_sync.requests.get", return_value=fake_f10_resp),
+        patch("src.common.http_client.requests.Session", return_value=fake_http_sess),
     ):
         ok, snap = mgr.submit_pipeline("端到端集成测试", opts, bypass_proxy=True, trigger_source="e2e_test")
         assert ok is True

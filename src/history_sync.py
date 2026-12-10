@@ -13,6 +13,12 @@ import numpy as np
 import pandas as pd
 
 from src.analytics import compute_emotion_score_and_phase
+from src.common.baostock_client import baostock_session, fetch_bs_table as _fetch_bs_table
+from src.common.stock_codes import (
+    classify_board_and_limit,
+    is_a_share_bs_code as is_a_share_equity,
+    to_bs_code,
+)
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
     get_history_connection,
@@ -32,38 +38,6 @@ class HistorySyncReport:
     bars_written: int = 0
     rebuilt_days: int = 0
     errors: list[str] = field(default_factory=list)
-
-
-def classify_board_and_limit(code: str) -> tuple[str, float]:
-    """Return (board_type, standard_limit_pct) for a 6-digit A-share stock code."""
-    c = str(code).zfill(6)
-    if c.startswith(("300", "301")):
-        return "CHINEXT", 20.0
-    if c.startswith(("688", "689")):
-        return "STAR", 20.0
-    if c.startswith(("8", "4", "92")):
-        return "BSE", 30.0
-    return "MAIN", 10.0
-
-
-def is_a_share_equity(bs_code: str) -> bool:
-    """Filter Baostock codes to A-share equities (exclude indices/ETFs/bonds)."""
-    if "." not in bs_code:
-        return False
-    prefix, raw = bs_code.lower().split(".", 1)
-    if prefix == "sh":
-        return raw.startswith(("600", "601", "603", "605", "688", "689"))
-    if prefix == "sz":
-        return raw.startswith(("000", "001", "002", "003", "300", "301"))
-    return False
-
-
-def to_bs_code(code: str) -> str:
-    """Convert a 6-digit A-share code into Baostock 'sh.xxxxxx' / 'sz.xxxxxx' format."""
-    c = str(code).zfill(6)
-    if c.startswith(("6", "9")):
-        return f"sh.{c}"
-    return f"sz.{c}"
 
 
 def annotate_bars_limit_and_lianban(df: pd.DataFrame) -> pd.DataFrame:
@@ -284,15 +258,6 @@ def rebuild_historical_emotion(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) ->
     return len(mkt_df)
 
 
-def _fetch_bs_table(rs: Any) -> pd.DataFrame:
-    rows: list[list[str]] = []
-    while rs.error_code == "0" and rs.next():
-        rows.append(rs.get_row_data())
-    if not rows:
-        return pd.DataFrame()
-    return pd.DataFrame(rows, columns=rs.fields)
-
-
 def sync_baostock_history(
     *,
     years: int = 3,
@@ -304,8 +269,6 @@ def sync_baostock_history(
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> HistorySyncReport:
     """Download/incrementally sync A-share daily OHLCV history from Baostock into DuckDB."""
-    import baostock as bs
-
     init_history_db(db_path)
     report = HistorySyncReport()
 
@@ -316,11 +279,7 @@ def sync_baostock_history(
     end_ymd = target_end_dt.strftime("%Y%m%d")
     start_dash = (target_end_dt - timedelta(days=int(years * 366))).strftime("%Y-%m-%d")
 
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"Baostock 登录失败: {lg.error_code} {lg.error_msg}")
-
-    try:
+    with baostock_session(timeout=20.0) as bs:
         # 1. Fetch stock industry classification
         ind_df = _fetch_bs_table(bs.query_stock_industry())
         ind_map: dict[str, tuple[str, str]] = {}
@@ -445,9 +404,6 @@ def sync_baostock_history(
             report.bars_written += upsert_daily_bars(merged, db_path=db_path)
         if batch_cps:
             update_sync_checkpoints(batch_cps, db_path=db_path)
-
-    finally:
-        bs.logout()
 
     if rebuild:
         report.rebuilt_days = rebuild_historical_emotion(db_path=db_path)

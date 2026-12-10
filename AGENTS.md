@@ -32,8 +32,9 @@
 
 - **运行环境**：`<REPO_ROOT>/.venv`（Python 3.10+，推荐 3.12 + Streamlit + DuckDB + SQLite WAL + Pandas `<3.0.0` + Plotly + AKShare + Baostock + Pytest）；Git 远端通过 `git remote -v` 查看（默认 `origin/main`）。
 - [app.py](app.py)：精简入口壳（页面配置、全局 CSS、侧边栏、顶部异步进度横幅、懒加载顶层导航、左侧动态目录索引）。
-- `ui/`：按页面拆分的展示层模块（`common.py`、`stock_viewer.py`、`tab_market.py`、`tab_trades.py`、`tab_strategy.py`、`tab_dragon.py`、`tab_sync.py`）。
-- `src/`：纯 Python 业务与数据引擎（`config.py`、`migrations.py`、`diagnostics.py`、`db.py`、`fetcher.py`、`analytics.py`、`sync.py`、`history_store.py`、`history_sync.py`、`concept_sync.py`、`theme_engine.py`、`anomaly_monitor.py`、`kline_engine.py`、`job_logger.py`、`trade_importer.py`、`trade_analytics.py`、`strategy_engine.py`、`strategies.py`、`pipeline.py`、`sync_jobs.py`、`notifier.py`）。
+- `ui/`：按页面与组件拆分的展示层模块（`common.py`、`stock_viewer.py`、`components/`、`tab_relay.py`、`tab_anomaly.py`、`tab_emotion.py`、`tab_theme.py`、`tab_journal.py`、`tab_dragon.py`、`tab_trades.py`、`tab_strategy.py`、`tab_sync.py` + 兼容门面 `tab_market.py`）。
+- `src/`：纯 Python 业务与数据引擎（公共底座 `common/`、双库存储子模块 `storage/` + 兼容门面 `db.py`/`history_store.py`、治理工具 `config.py`/`migrations.py`/`diagnostics.py`，以及 `fetcher.py`、`analytics.py`、`sync.py`、`history_sync.py`、`concept_sync.py`、`theme_engine.py`、`anomaly_monitor.py`、`kline_engine.py`、`job_logger.py`、`trade_importer.py`、`trade_analytics.py`、`strategy_engine.py`、`strategies.py`、`pipeline.py`、`sync_jobs.py`、`notifier.py`）。
+- `scripts/`：可选的 Windows 命令行批处理同步脚本（根目录保留双击启动入口 `run.bat`）。
 - `tests/`：全离线可重复运行的 `pytest` 单元测试套件（含配置模板、规则 frontmatter 与许可证防回归自检）。
 
 ## 4. 不可破坏的核心红线
