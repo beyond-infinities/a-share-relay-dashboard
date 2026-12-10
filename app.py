@@ -11,18 +11,22 @@ import streamlit as st
 
 from src.config import get_default_bypass_proxy
 from src.db import DEFAULT_DB_PATH, list_synced_dates, load_daily_summaries, load_day_data, record_usage_event
-from src.history_store import get_history_stats, load_f10_stats
+from src.history_store import load_stock_search_catalog
 from src.pipeline import PipelineOptions
 from ui.common import (
     VIEW_LABELS,
     WORKSPACE_NAV,
+    cached_f10_stats,
+    cached_history_stats,
     fmt_date,
+    get_db_cache_fingerprint,
     get_sync_job_manager,
     render_async_sync_banner,
     render_section_anchor,
     render_sidebar_toc,
     track_action,
 )
+from ui.stock_viewer import render_active_kline_dialog, request_stock_kline_dialog
 from ui.tab_dragon import render_custom_themes_tab, render_dragon_radar_tab
 from ui.tab_market import (
     render_anomaly_tab,
@@ -133,6 +137,23 @@ st.markdown(
 )
 
 
+@st.cache_data(ttl=300)
+def _get_cached_stock_catalog() -> tuple[list[str], dict[str, str]]:
+    """Cache全市场 stock search catalog for responsive sidebar fuzzy code/name lookup."""
+    cat = load_stock_search_catalog()
+    if cat.empty:
+        return [], {}
+    codes = cat["code"].astype(str).str.zfill(6).tolist()
+    labels = {
+        str(r["code"]).zfill(6): (
+            f"{str(r['code']).zfill(6)} {r['name']}"
+            + (f" · {r['industry']}" if str(r.get("industry") or "").strip() else "")
+        )
+        for _, r in cat.iterrows()
+    }
+    return codes, labels
+
+
 def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
     """Render streamlined sidebar workspace nav, date picker, 1-click async sync, and compact status."""
     mgr = get_sync_job_manager()
@@ -189,13 +210,44 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
                 sync_5m=False,
                 refresh_trades=True,
             )
-            ok, info = mgr.submit_pipeline("⚡ 每日盘后快同步", opts, bypass_proxy=bypass_proxy)
+            ok, info = mgr.submit_pipeline(
+                "⚡ 每日盘后快同步",
+                opts,
+                bypass_proxy=bypass_proxy,
+                job_type="pipeline",
+                trigger_source="sidebar_quick_sync",
+            )
             if ok:
                 track_action("侧边栏", "quick_sync_async", "1d_eod+15d_f10")
                 st.toast("🚀 已提交后台快同步，可继续浏览；完成后右上角将提示刷新！", icon="🚀")
                 st.rerun()
             else:
                 st.warning(str(info))
+
+        cat_codes, cat_labels = _get_cached_stock_catalog()
+        if cat_codes:
+            st.markdown("**🔍 全局个股 K 线快查**")
+            sel_search_code = st.selectbox(
+                "全局个股 K 线快查",
+                options=cat_codes,
+                index=None,
+                format_func=lambda c: cat_labels.get(c, c),
+                placeholder="输入代码/简称看前复权K线...",
+                label_visibility="collapsed",
+                key="sidebar_kline_search",
+            )
+            prev_search_code = st.session_state.get("_sidebar_kline_last_code")
+            if sel_search_code and sel_search_code != prev_search_code:
+                st.session_state["_sidebar_kline_last_code"] = sel_search_code
+                request_stock_kline_dialog(sel_search_code, source="侧边栏快查")
+            elif sel_search_code is None:
+                st.session_state["_sidebar_kline_last_code"] = None
+            if sel_search_code and st.button(
+                f"📈 打开 {sel_search_code} 前复权 K 线",
+                use_container_width=True,
+                key="btn_sidebar_reopen_kline",
+            ):
+                request_stock_kline_dialog(sel_search_code, source="侧边栏快查")
 
         with st.expander("🔧 网络与本地库状态", expanded=False):
             st.checkbox(
@@ -206,8 +258,9 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
             bypass_proxy = bool(st.session_state["cfg_bypass_proxy"])
             if synced_dates:
                 st.caption(f"盘后复盘库：**{len(synced_dates)}** 天（最新 {fmt_date(synced_dates[0])}）")
-            hist_stats = get_history_stats()
-            f10_stats = load_f10_stats()
+            db_fp = get_db_cache_fingerprint()
+            hist_stats = cached_history_stats(db_fp)
+            f10_stats = cached_f10_stats(db_fp)
             if hist_stats["bar_count"] > 0:
                 st.caption(
                     f"历史日线底座：**{hist_stats['rebuilt_days']}** 天（至 {fmt_date(hist_stats['max_date'])}）"
@@ -328,6 +381,9 @@ def main() -> None:
         render_sync_center_tab(selected_date, bypass_proxy)
     elif active_view_id == "usage_settings":
         render_usage_and_settings_tab(bypass_proxy)
+
+    # Single global 1280px wide K-line modal mount (triggered by sidebar search or any stock table click)
+    render_active_kline_dialog(as_of_date=selected_date, bypass_proxy=bypass_proxy)
 
 
 if __name__ == "__main__":

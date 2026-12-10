@@ -1,0 +1,31 @@
+---
+trigger: always_on
+description: Engineering development workflow standards, data model & interface contract changelog obligations, job-logging audit discipline, and performance/caching red lines.
+---
+
+# Engineering Standards, Data Contracts & Performance Discipline
+
+## 1. Standard Feature Iteration Workflow
+
+Every non-trivial feature or refactor MUST follow this 5-step engineering sequence:
+
+1. **Scope & Contract First**: Before modifying tables, dataclasses, external APIs, or cross-module interfaces, define the exact schema/model/interface contract (and verify backward compatibility with existing local SQLite/DuckDB files).
+2. **Modular Implementation**: Keep pure business logic in `src/*.py` (zero Streamlit imports) and presentation/caching orchestration in `ui/*.py` + thin `app.py`.
+3. **Contract Documentation & Changelog**: Update [docs/DATA_CONTRACTS.md](../../docs/DATA_CONTRACTS.md) in the SAME milestone whenever adding/changing any SQLite/DuckDB table, `@dataclass` model, local file format, external endpoint, or cross-module public API, and append a versioned row to its **Contract Changelog**.
+4. **Offline Verification & Guardrails**: Add/update offline unit tests under `tests/`, run `py_compile`, `python -m src.config`, and `pytest -v` (0 errors, 0 warnings), ensuring `tests/test_contracts.py` and `tests/test_ui_navigation.py` pass with zero drift.
+5. **Living Docs & Real-Data Spot-Check**: Apply `.agents/rules/iteration-discipline.md` (update `STATUS.md`, `DECISIONS.md` / `docs/PITFALLS.md` / `docs/DEVELOPER_CONTEXT.md` as triggered, and keep machine-local calibration notes strictly in gitignored `STATUS.local.md`).
+
+## 2. Data Model & Interface Contract Rules
+
+- **Single Source of Truth**: [docs/DATA_CONTRACTS.md](../../docs/DATA_CONTRACTS.md) is the authoritative registry of all SQLite tables, DuckDB tables, structured local files, Python `@dataclass` models, external data contracts, and core internal APIs.
+- **Additive Schema Evolution**: Prefer additive columns with defaults (`ALTER TABLE ... ADD COLUMN` / `CREATE TABLE IF NOT EXISTS`) so existing user databases upgrade seamlessly without losing `daily_summary.notes`, `trade_executions`, `trade_round_trips` tags, `sync_job_logs`, or `CUSTOM_*` themes.
+- **Versioned Extensible Logs**: Any new background sync pipeline, maintenance job, or on-demand write-back action MUST emit a structured `JobLogRecord` (`schema_version` + `db_delta` + `extra`) via `SyncJobManager` or `record_standalone_job_log()` in `src/job_logger.py`, with sensitive fields (`webhook`, `token`, `secret`, `proxy`) automatically masked.
+
+## 3. Performance & Caching Red Lines
+
+Learned directly from real-DB profiling across 3.7M+ rows of `daily_bars`:
+
+1. **No Uncached Heavy Queries on Streamlit Main Rerun Path**: Any read costing `> 50 ms` (such as `scan_market_severe_anomalies`, `get_history_stats`, `load_f10_stats`, `get_dragon_stats`, or `load_stock_kline_bundle`) MUST be cached via `@st.cache_data` keyed by `ui/common.py::get_db_cache_fingerprint()` (checking SQLite+WAL and DuckDB+WAL `mtime_ns + size` plus manual bust counter), never left uncached on click reruns.
+2. **Single-Connection Batch Reads for Embedded DuckDB**: Opening/closing a 400MB DuckDB file costs ~35 ms per cycle. Consolidate multi-table reads for a single logical view into ONE `get_history_connection(..., read_only=True)` helper (e.g., `load_stock_kline_duckdb_payload`, `load_stocks_preclose_on_date`), and NEVER open DuckDB inside a Python `for` loop over stocks.
+3. **Current-State SQL Pre-Filters**: When pre-filtering multi-million-row windows before Python loops, filter against current-state metrics (e.g., `arg_max(close, trade_date) / MIN(close)` with safe bounds) rather than loose historical highs (`MAX/MIN`) that flood Python loops during bull markets.
+4. **Offline-First Zero-Redundant Network Calls**: Never fire synchronous HTTP requests (e.g., `qt.gtimg.cn`) when local DB data is already fresh (`missing_days == []`) or when viewing historical dates; restrict automatic live top-ups strictly to exact 1-day post-close gaps (`len(missing_days) == 1`) with tight connect/read timeouts and short TTL cache.

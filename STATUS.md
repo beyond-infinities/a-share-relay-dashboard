@@ -1,10 +1,10 @@
 # 项目状态看板 (STATUS)
 
-- **当前版本**：`v1.8.0`（2026-12-10）
+- **当前版本**：`v1.10.0`（2026-12-10）
 - **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE)）
 - **默认分支**：`origin/main`
 - **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)，终端运行 `.\.venv\Scripts\python.exe -m src.config` 可一键核查生效态）
-- **自动化测试基线**：`pytest -v` **35/35 通过，0 警告**（含配置模板、`.agents/` 规则/技能元数据、`LICENSE` 及 4 工作区/11 子视图 TOC 锚点与入口签名防漂移自检）
+- **自动化测试基线**：`pytest -v` **49/49 通过，0 警告**（含全量 SQLite 12 表 / DuckDB 14 表 / 16 个 Dataclass 契约防漂移守卫、SQLite+JSONL 双落盘日志与重启恢复、前复权 K 线零冗余外呼、配置/规则/许可证及 4 工作区/11 子视图 TOC 锚点自检）
 
 ---
 
@@ -21,10 +21,10 @@
 | | `📌 精选题材库` | `ui/tab_dragon.py` | 独立双栏管理页：粘贴导入开盘啦等 `CUSTOM_*` 自定义精选题材、列表维护与删除（置顶排序且永不被 F10 自动同步覆盖，保存后自动后台 60 天波段增量重算）。 |
 | **💼 实盘与策略** | `💼 交割单归因` | `ui/tab_trades.py` | 同花顺/东财/通用 CSV/Excel 哈希去重导入 + 手工录入、FIFO 回合撮合、情绪/量能比/板块排名/自动买点卖点画像/卖后 3 日最高涨幅、按概念标签筛选、B/S 复盘 K 线与主观打标。 |
 | | `🧪 策略实验室` | `ui/tab_strategy.py` | DuckDB 3 年全市场回测（T+1、一字涨跌停、涨停续持、佣金印花税滑点），内置 4 套策略（含 `DragonInitiativeStrategy`），盘后 EOD Probe 与飞书/企微/钉钉 Webhook 推送（支持 `config.local.toml` 默认值）。 |
-| **⚙️ 数据与系统** | `🔄 数据同步与任务` | `ui/tab_sync.py` | `SyncJobManager` 后台异步队列引擎（`@st.fragment` 3 秒进度 + 非打断 `st.toast` & 刷新横幅）、统一异步流水线、第四步独立异步专区（30 天增量重算 ~11s / 剪枝 5m / 全量 3 年）与实时日志。 |
-| | `📊 使用频次与设置` | `ui/tab_sync.py` | 纯本地页面/功能使用频次统计看板 + `config.local.toml` 脱敏配置与当前网络代理状态只读概览。 |
+| **⚙️ 数据与系统** | `🔄 数据同步与任务` | `ui/tab_sync.py` | `SyncJobManager` 后台异步队列引擎（`@st.fragment` 3 秒进度 + 非打断 `st.toast` & 刷新横幅）、统一异步流水线、第四步独立异步专区、**SQLite (`sync_job_logs`) + 按月 JSONL (`data/logs/sync_jobs_YYYYMM.jsonl`) 双落盘审计日志**（重启不丢，记录每次任务前后 `Before → After` 数据更新 Diff 与分步指标，支持 JSON/Markdown 导出）。 |
+| | `📊 使用频次与设置` | `ui/tab_sync.py` | 纯本地页面/功能使用频次统计看板 + `config.local.toml` 脱敏配置、日志目录与当前网络代理状态只读概览。 |
 
-- **全局交互、配置与治理**：左侧 4 大工作区纵向导航 + 顶部常驻当日 6 张大盘 KPI 卡片 + 单行短子视图懒加载切换（各工作区独立记忆子视图）+ 左侧边栏折叠网络/库状态条与动态 **`📌 当前页目录索引`**（平滑零重跑锚点跳转）+ 可选本机配置层 `src/config.py`（`config.local.toml`，支持 `python -m src.config` 脱敏自检）+ `AGENTS.md` / `GEMINI.md` / `.agents/rules/`（`trigger: always_on` 自动激活）。
+- **全局交互、性能架构、契约与治理**：左侧 4 大工作区纵向导航 + 顶部常驻当日 6 张大盘 KPI 卡片 + 单行短子视图懒加载切换 + **双库 WAL 文件指纹缓存 (`get_db_cache_fingerprint`) 与单连接 DuckDB K 线聚合读**（点击看图从 5–12 秒降至 `< 150–220 ms`，写库自动失效）+ **全站通用「前复权日 K 线查看器」**（`src/kline_engine.py` + `ui/stock_viewer.py`）+ **单一事实来源契约手册 [docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md)** + 自动生效规则 `.agents/rules/dev-standards-and-contracts.md`（与 `tests/test_contracts.py` 防漂移联动）+ 可选本机配置层 `src/config.py`。
 
 ---
 
@@ -46,9 +46,9 @@
 - **2–4 周真实使用频次采集**：通过 **「⚙️ 数据与系统 → 📊 使用频次与设置」** 收集每日盘后高频子视图与按钮点击分布，作为后续裁剪与架构演进依据（详见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
 
 ### 明确已记入待办（按优先级）
-1. **【延后高优】全站通用「前复权日 K 线查看器」**：叠加成交额与 **`MA3 / MA5 / MA7 / MA20 / MA30 / MA250`** 均线组合，并联动展示个股完整概念标签、严重异动压线位、所属活跃波段与交割单 B/S 点。
-2. **飞书复盘文档集成**：打通飞书云文档读取/推送，支持在「📋 简报与笔记」中直接关联或拉取飞书语音转文字复盘文档（当前已提供一键复制 Markdown 简报过渡）。
-3. **龙虎榜与游资席位标注**：17:30 后接入免费龙虎榜接口，在连板梯队与龙头雷达标注游资/机构净买。
-4. **情绪冰点增强指标**：增加全市场涨跌家数比、跌停核按钮指数、中证 2000 / 微盘股对照。
+1. **飞书复盘文档集成**：打通飞书云文档读取/推送，支持在「📋 简报与笔记」中直接关联或拉取飞书语音转文字复盘文档（当前已提供一键复制 Markdown 简报过渡）。
+2. **龙虎榜与游资席位标注**：17:30 后接入免费龙虎榜接口，在连板梯队与龙头雷达标注游资/机构净买。
+3. **情绪冰点增强指标**：增加全市场涨跌家数比、跌停核按钮指数、中证 2000 / 微盘股对照。
+4. **盘后无人值守定时调度**：一键生成 Windows 任务计划程序脚本（15:40 快同步 + 18:00 增量日线与 30 天波段）。
 5. **策略 × 交割单交叉复盘 & 参数热力图**：在「💼 实盘与策略」工作区下扩展实盘成交与策略信号交集诊断，避免参数过拟合。
-6. **中长期架构评估（需频次数据触发）**：视 Streamlit 瓶颈决定是否分步演进为 FastAPI 后台服务 + React/Lightweight Charts 前端。
+6. **【体验优化 · 延后】UI 视觉与金融图表组件升级**：近期优先在现有 Streamlit 架构内试水 **TradingView Lightweight Charts (Apache 2.0)** 原生嵌入替换 K 线画布 + 轻量组件（`streamlit-shadcn-ui` / `streamlit-aggrid`）美化；中长期视交互瓶颈与频次数据再评估 **NiceGUI (MIT)** 或 **FastAPI + React + shadcn/ui**（详见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [DECISIONS.md](DECISIONS.md) `ADR-014`）。

@@ -72,6 +72,7 @@ def test_app_dispatches_all_registered_views():
         )
     assert 'render_section_anchor("page-top")' in app_source
     assert "render_kpi_header(" in app_source
+    assert "render_active_kline_dialog(" in app_source
 
 
 def test_ui_render_entrypoints_import_and_signatures():

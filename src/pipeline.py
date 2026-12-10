@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable
+import time
+from typing import Any, Callable
 
 from src.anomaly_monitor import sync_anomaly_candidates_qfq, sync_benchmark_indices
 from src.concept_sync import rebuild_concept_daily, sync_f10_incremental_concepts
@@ -54,6 +55,8 @@ class PipelineStepResult:
     ok: bool
     summary: str
     warnings: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    elapsed_sec: float = 0.0
 
 
 @dataclass
@@ -159,6 +162,7 @@ def run_unified_sync_pipeline(
     # --- Stage 1: EOD post-close pools & index ---
     if options.sync_eod:
         stage_name = "1. 盘后涨跌停池与大盘指数"
+        t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.05), f"准备拉取近 {options.eod_days} 个交易日收盘数据...")
         try:
             def _eod_cb(i: int, tot: int, td: str) -> None:
@@ -200,11 +204,20 @@ def run_unified_sync_pipeline(
                 summary += f" | 基准指数 {idx_rows} 条"
             if qfq_stocks > 0:
                 summary += f" | 异动前复权候选 {qfq_stocks} 股"
-            report.steps.append(PipelineStepResult(stage_name, True, summary, all_w))
+            step_metrics = {
+                "synced_dates": list(res.synced_dates),
+                "skipped_dates": list(res.skipped_dates),
+                "index_rows": int(idx_rows),
+                "qfq_stocks": int(qfq_stocks),
+                "updated_tables": ["daily_summary", "zt_pool", "prev_zt_pool", "zb_pool", "dt_pool", "tier_promotions", "index_daily_bars", "recent_qfq_bars"],
+            }
+            report.steps.append(
+                PipelineStepResult(stage_name, True, summary, all_w, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+            )
             report.warnings.extend(all_w)
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"
-            report.steps.append(PipelineStepResult(stage_name, False, err))
+            report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         stage_idx += 1
 
@@ -212,6 +225,7 @@ def run_unified_sync_pipeline(
     if options.history_mode in ("trades_only", "full_market"):
         is_full = options.history_mode == "full_market"
         stage_name = "2. Baostock 全市场历史日线底座" if is_full else "2. Baostock 交割单个股日线补齐"
+        t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.02), "连接 Baostock 历史行情服务...")
         try:
             target_codes: list[str] | None = None
@@ -224,7 +238,7 @@ def run_unified_sync_pipeline(
                     target_codes = sorted({str(c).zfill(6) for c in exec_df["code"].dropna().tolist() if c})
 
             if skip_reason:
-                report.steps.append(PipelineStepResult(stage_name, True, skip_reason))
+                report.steps.append(PipelineStepResult(stage_name, True, skip_reason, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             else:
                 def _hist_cb(i: int, tot: int, msg: str) -> None:
                     _emit(stage_name, _stage_pct(i / max(tot, 1)), f"{msg} ({i}/{tot})")
@@ -242,11 +256,20 @@ def run_unified_sync_pipeline(
                     + (f" / 重建大盘情绪 {rep.rebuilt_days} 天" if is_full else "")
                 )
                 warns = rep.errors[:5]
-                report.steps.append(PipelineStepResult(stage_name, True, summary, warns))
+                step_metrics = {
+                    "synced_stocks": int(rep.synced_stocks),
+                    "skipped_stocks": int(rep.skipped_stocks),
+                    "bars_written": int(rep.bars_written),
+                    "rebuilt_days": int(rep.rebuilt_days),
+                    "updated_tables": ["stock_meta", "daily_bars", "sync_checkpoint"] + (["hist_market_daily", "hist_industry_daily"] if is_full else []),
+                }
+                report.steps.append(
+                    PipelineStepResult(stage_name, True, summary, warns, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+                )
                 report.warnings.extend(warns)
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"
-            report.steps.append(PipelineStepResult(stage_name, False, err))
+            report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         stage_idx += 1
 
@@ -254,6 +277,7 @@ def run_unified_sync_pipeline(
     concept_daily_rebuilt = False
     if options.sync_concepts:
         stage_name = "3. F10 现代概念多标签增量打标"
+        t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.05), "扫描近期涨停股、交割单股与自定义题材股票...")
         try:
             active_codes = collect_recent_active_codes(
@@ -263,7 +287,7 @@ def run_unified_sync_pipeline(
             )
             if not active_codes:
                 report.steps.append(
-                    PipelineStepResult(stage_name, True, "暂无待打标股票（请先同步盘后涨停池或历史日线）")
+                    PipelineStepResult(stage_name, True, "暂无待打标股票（请先同步盘后涨停池或历史日线）", elapsed_sec=round(time.perf_counter() - t_st, 2))
                 )
             else:
                 def _f10_cb(i: int, tot: int, msg: str) -> None:
@@ -284,11 +308,20 @@ def run_unified_sync_pipeline(
                     f"命中缓存跳过 {rep.skipped_cached} 只 | 写入多标签关联 {rep.total_links:,} 条"
                 )
                 warns = rep.errors[:5]
-                report.steps.append(PipelineStepResult(stage_name, True, summary, warns))
+                step_metrics = {
+                    "target_stocks": int(rep.total_boards),
+                    "f10_new_stocks": int(rep.synced_boards),
+                    "skipped_cached": int(rep.skipped_cached),
+                    "concept_links_written": int(rep.total_links),
+                    "updated_tables": ["concept_meta", "stock_concepts", "stock_f10_checkpoint", "concept_daily"],
+                }
+                report.steps.append(
+                    PipelineStepResult(stage_name, True, summary, warns, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+                )
                 report.warnings.extend(warns)
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"
-            report.steps.append(PipelineStepResult(stage_name, False, err))
+            report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         stage_idx += 1
 
@@ -302,11 +335,12 @@ def run_unified_sync_pipeline(
             if options.sync_5m
             else f"4. 重算主线概念波段与龙头评分({mode_lbl})"
         )
+        t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.05), f"正在执行{mode_lbl}概念热度与主线波段重算...")
         try:
             if not Path(history_db_path).exists():
                 report.steps.append(
-                    PipelineStepResult(stage_name, True, "DuckDB 历史底座尚未初始化，已跳过波段重算")
+                    PipelineStepResult(stage_name, True, "DuckDB 历史底座尚未初始化，已跳过波段重算", elapsed_sec=round(time.perf_counter() - t_st, 2))
                 )
             else:
                 if not concept_daily_rebuilt:
@@ -329,28 +363,51 @@ def run_unified_sync_pipeline(
                         f"写入 {rep_5m.bars_written:,} 条5m线 | 龙头记录总计 {rep_5m.rescored_rows:,} 条"
                     )
                     warns = rep_5m.errors[:5]
-                    report.steps.append(PipelineStepResult(stage_name, True, summary, warns))
+                    step_metrics = {
+                        "waves_count": int(w_cnt),
+                        "bars_5m_target_pairs": int(rep_5m.target_pairs),
+                        "bars_5m_written": int(rep_5m.bars_written),
+                        "dragon_candidates_count": int(rep_5m.rescored_rows),
+                        "updated_tables": ["concept_daily", "theme_waves", "dragon_candidates", "bars_5m"],
+                    }
+                    report.steps.append(
+                        PipelineStepResult(stage_name, True, summary, warns, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+                    )
                     report.warnings.extend(warns)
                 else:
                     summary = f"{mode_lbl}完成：库内共 {w_cnt} 个概念波段 / {c_cnt:,} 条剪枝龙头评分记录"
-                    report.steps.append(PipelineStepResult(stage_name, True, summary))
+                    step_metrics = {
+                        "waves_count": int(w_cnt),
+                        "dragon_candidates_count": int(c_cnt),
+                        "updated_tables": ["concept_daily", "theme_waves", "dragon_candidates"],
+                    }
+                    report.steps.append(
+                        PipelineStepResult(stage_name, True, summary, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+                    )
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"
-            report.steps.append(PipelineStepResult(stage_name, False, err))
+            report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         stage_idx += 1
 
     # --- Stage 5: Refresh trade round-trip attribution ---
     if options.refresh_trades:
         stage_name = "5. 刷新交割单大盘情绪与板块归因"
+        t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.3), "重新撮合交割单并回填大盘情绪/板块热度/K线诊断...")
         try:
             trip_cnt = refresh_trade_round_trips(db_path=db_path, history_db_path=history_db_path)
             summary = f"已刷新 {trip_cnt} 笔交易回合归因" if trip_cnt > 0 else "暂无交割单记录（跳过）"
-            report.steps.append(PipelineStepResult(stage_name, True, summary))
+            step_metrics = {
+                "trips_refreshed": int(trip_cnt),
+                "updated_tables": ["trade_round_trips"] if trip_cnt > 0 else [],
+            }
+            report.steps.append(
+                PipelineStepResult(stage_name, True, summary, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+            )
         except Exception as exc:
             err = f"{stage_name}失败: {exc}"
-            report.steps.append(PipelineStepResult(stage_name, False, err))
+            report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         stage_idx += 1
 

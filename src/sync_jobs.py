@@ -1,17 +1,24 @@
-"""In-process asynchronous single-queue SyncJobManager for non-blocking Streamlit UI sync."""
+"""In-process asynchronous single-queue SyncJobManager with dual-persistence audit logging."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 import threading
 import time
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 from src.db import DEFAULT_DB_PATH
 from src.history_store import DEFAULT_HISTORY_DB_PATH
+from src.job_logger import (
+    JobLogRecord,
+    capture_db_state_snapshot,
+    compute_db_delta,
+    load_persisted_job_logs,
+    persist_job_log,
+)
 from src.pipeline import (
     PipelineOptions,
     PipelineReport,
@@ -34,21 +41,111 @@ class SyncJobSnapshot:
     elapsed_sec: float = 0.0
     report: PipelineReport | None = None
     error: str | None = None
+    job_type: str = "pipeline"
+    trigger_source: str = "ui"
+    params: dict[str, Any] = field(default_factory=dict)
+    updates_summary: str = ""
+    db_delta: dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _snapshot_from_log_record(rec: JobLogRecord) -> SyncJobSnapshot:
+    steps = [
+        PipelineStepResult(
+            stage=str(s.get("stage", "")),
+            ok=bool(s.get("ok", True)),
+            summary=str(s.get("summary", "")),
+            warnings=list(s.get("warnings") or []),
+            metrics=dict(s.get("metrics") or {}),
+            elapsed_sec=float(s.get("elapsed_sec") or 0.0),
+        )
+        for s in rec.steps
+    ]
+    rep = PipelineReport(steps=steps, warnings=list(rec.warnings), errors=list(rec.errors)) if (steps or rec.warnings or rec.errors) else None
+    return SyncJobSnapshot(
+        job_id=rec.job_id,
+        title=rec.title,
+        status=rec.status,
+        stage="已完成" if rec.status == "completed" else "执行异常",
+        progress=1.0 if rec.status == "completed" else 0.0,
+        detail=rec.updates_summary or (rec.errors[0] if rec.errors else f"耗时 {rec.elapsed_sec:.1f}s"),
+        logs=list(rec.logs),
+        started_at=rec.started_at,
+        finished_at=rec.finished_at,
+        elapsed_sec=rec.elapsed_sec,
+        report=rep,
+        error="; ".join(rec.errors) if rec.errors else None,
+        job_type=rec.job_type,
+        trigger_source=rec.trigger_source,
+        params=dict(rec.params),
+        updates_summary=rec.updates_summary,
+        db_delta=dict(rec.db_delta),
+        extra=dict(rec.extra),
+    )
+
+
+def _aggregate_step_metrics(report: PipelineReport | None) -> dict[str, Any]:
+    if report is None:
+        return {}
+    agg: dict[str, Any] = {}
+    synced_dates: list[str] = []
+    updated_tables: list[str] = []
+    updated_codes: list[str] = []
+    for step in report.steps:
+        m = step.metrics or {}
+        for k, v in m.items():
+            if k == "synced_dates" and isinstance(v, list):
+                synced_dates.extend(str(x) for x in v if x)
+            elif k == "updated_tables" and isinstance(v, list):
+                updated_tables.extend(str(x) for x in v if x)
+            elif k == "updated_codes" and isinstance(v, list):
+                updated_codes.extend(str(x) for x in v if x)
+            else:
+                agg[k] = v
+    if synced_dates:
+        agg["synced_dates"] = sorted(set(synced_dates))
+    if updated_tables:
+        agg["updated_tables"] = list(dict.fromkeys(updated_tables))
+    if updated_codes:
+        agg["updated_codes"] = sorted(set(updated_codes))
+    return agg
 
 
 class SyncJobManager:
-    """Thread-safe single-worker background job manager.
+    """Thread-safe single-worker background job manager with optional SQLite + JSONL persistence.
 
     Prevents concurrent DuckDB/Baostock conflicts while keeping the Streamlit UI completely
-    responsive during long sync jobs, exposing live snapshots for `@st.fragment` polling.
+    responsive during long sync jobs, exposing live snapshots for `@st.fragment` polling and
+    recording structured before/after DB change deltas on completion.
     """
 
-    def __init__(self, max_history: int = 10) -> None:
+    def __init__(
+        self,
+        max_history: int = 15,
+        *,
+        db_path: Path | str | None = None,
+        history_db_path: Path | str | None = None,
+        log_dir: Path | str | None = None,
+        persist: bool | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._max_history = max(1, int(max_history))
+        self._persist = bool(persist) if persist is not None else (db_path is not None)
+        self._db_path: Path | str = db_path if db_path is not None else DEFAULT_DB_PATH
+        self._history_db_path: Path | str = (
+            history_db_path if history_db_path is not None else DEFAULT_HISTORY_DB_PATH
+        )
+        self._log_dir = log_dir
         self._active_job: SyncJobSnapshot | None = None
         self._active_start_ts: float = 0.0
         self._history: list[SyncJobSnapshot] = []
+
+        if self._persist:
+            try:
+                persisted = load_persisted_job_logs(limit=self._max_history, db_path=self._db_path)
+                self._history = [_snapshot_from_log_record(r) for r in persisted]
+            except Exception:
+                self._history = []
 
     def is_running(self) -> bool:
         with self._lock:
@@ -71,6 +168,12 @@ class SyncJobManager:
             elapsed_sec=round(elapsed, 1),
             report=snap.report,
             error=snap.error,
+            job_type=snap.job_type,
+            trigger_source=snap.trigger_source,
+            params=dict(snap.params),
+            updates_summary=snap.updates_summary,
+            db_delta=dict(snap.db_delta),
+            extra=dict(snap.extra),
         )
 
     def get_latest_snapshot(self) -> SyncJobSnapshot | None:
@@ -100,8 +203,8 @@ class SyncJobManager:
             entry = f"[{now_hms}] {stage}: {detail}"
             if not self._active_job.logs or self._active_job.logs[-1] != entry:
                 self._active_job.logs.append(entry)
-                if len(self._active_job.logs) > 60:
-                    self._active_job.logs = self._active_job.logs[-60:]
+                if len(self._active_job.logs) > 80:
+                    self._active_job.logs = self._active_job.logs[-80:]
 
     def _finalize(
         self,
@@ -110,8 +213,18 @@ class SyncJobManager:
         status: str,
         report: PipelineReport | None = None,
         error: str | None = None,
+        before_snap: dict[str, Any] | None = None,
+        after_snap: dict[str, Any] | None = None,
     ) -> None:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        step_metrics = _aggregate_step_metrics(report)
+        db_delta, updates_summary = (
+            compute_db_delta(before_snap, after_snap, step_metrics=step_metrics)
+            if (before_snap is not None and after_snap is not None)
+            else ({"changes": {}, "updated_entities": {}, "step_metrics": step_metrics}, "")
+        )
+
+        record_to_persist: JobLogRecord | None = None
         with self._lock:
             if self._active_job is None or self._active_job.job_id != job_id:
                 return
@@ -122,21 +235,76 @@ class SyncJobManager:
             snap.elapsed_sec = round(max(0.0, time.perf_counter() - self._active_start_ts), 1)
             snap.report = report
             snap.error = error
+            snap.updates_summary = updates_summary
+            snap.db_delta = db_delta
             if status == "completed":
                 snap.stage = "已完成"
-                snap.detail = f"全部执行完毕（耗时 {snap.elapsed_sec:.1f}s）"
+                snap.detail = updates_summary or f"全部执行完毕（耗时 {snap.elapsed_sec:.1f}s）"
             elif error:
                 snap.stage = "执行异常"
                 snap.detail = error
-            self._history.insert(0, self._clone(snap))
+            snap.logs.append(
+                f"[{now_str[11:]}] 结束({status}) · 耗时 {snap.elapsed_sec:.1f}s"
+                + (f" · {updates_summary}" if updates_summary else "")
+            )
+            cloned = self._clone(snap)
+            self._history.insert(0, cloned)
             self._history = self._history[: self._max_history]
             self._active_job = None
             self._active_start_ts = 0.0
+
+            if self._persist:
+                steps_serialized = [
+                    {
+                        "stage": s.stage,
+                        "ok": bool(s.ok),
+                        "summary": s.summary,
+                        "warnings": list(s.warnings),
+                        "metrics": dict(s.metrics),
+                        "elapsed_sec": float(s.elapsed_sec),
+                    }
+                    for s in (report.steps if report else [])
+                ]
+                record_to_persist = JobLogRecord(
+                    job_id=cloned.job_id,
+                    title=cloned.title,
+                    status=cloned.status,
+                    started_at=cloned.started_at,
+                    job_type=cloned.job_type,
+                    trigger_source=cloned.trigger_source,
+                    finished_at=cloned.finished_at,
+                    elapsed_sec=cloned.elapsed_sec,
+                    params=dict(cloned.params),
+                    steps=steps_serialized,
+                    updates_summary=cloned.updates_summary,
+                    db_delta=dict(cloned.db_delta),
+                    logs=list(cloned.logs),
+                    warnings=list(report.warnings) if report else [],
+                    errors=list(report.errors) if report else ([error] if error else []),
+                    extra=dict(cloned.extra),
+                )
+
+        if record_to_persist is not None:
+            try:
+                persist_job_log(
+                    record_to_persist,
+                    db_path=self._db_path,
+                    log_dir=self._log_dir,
+                )
+            except Exception:
+                pass
 
     def submit_task(
         self,
         title: str,
         runner: Callable[[Callable[[str, float, str], None]], PipelineReport],
+        *,
+        job_type: str = "maintenance",
+        trigger_source: str = "ui",
+        params: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+        db_path: Path | str | None = None,
+        history_db_path: Path | str | None = None,
     ) -> tuple[bool, SyncJobSnapshot | str]:
         """Submit a background sync callable if no job is currently running."""
         with self._lock:
@@ -153,25 +321,49 @@ class SyncJobManager:
                 detail="后台任务已加入执行线程...",
                 logs=[f"[{now_str[11:]}] 已启动后台任务：{title}"],
                 started_at=now_str,
+                job_type=job_type,
+                trigger_source=trigger_source,
+                params=dict(params or {}),
+                extra=dict(extra or {}),
             )
             self._active_job = snap
             self._active_start_ts = time.perf_counter()
             initial_copy = self._clone(snap)
 
+        snap_db = db_path if db_path is not None else self._db_path
+        snap_hist = history_db_path if history_db_path is not None else self._history_db_path
+
         def _worker() -> None:
+            before_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
             try:
                 cb = lambda stage, pct, msg: self._update_progress(job_id, stage, pct, msg)
                 rep = runner(cb)
                 final_status = "completed" if rep.all_ok else "failed"
                 err_msg = "; ".join(rep.errors) if rep.errors else None
-                self._finalize(job_id, status=final_status, report=rep, error=err_msg)
+                after_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
+                self._finalize(
+                    job_id,
+                    status=final_status,
+                    report=rep,
+                    error=err_msg,
+                    before_snap=before_snap,
+                    after_snap=after_snap,
+                )
             except Exception as exc:
                 err_txt = str(exc)
                 rep = PipelineReport(
                     steps=[PipelineStepResult(title, False, err_txt)],
                     errors=[err_txt],
                 )
-                self._finalize(job_id, status="failed", report=rep, error=err_txt)
+                after_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
+                self._finalize(
+                    job_id,
+                    status="failed",
+                    report=rep,
+                    error=err_txt,
+                    before_snap=before_snap,
+                    after_snap=after_snap,
+                )
 
         t = threading.Thread(target=_worker, name=f"sync-job-{job_id}", daemon=True)
         t.start()
@@ -185,8 +377,11 @@ class SyncJobManager:
         bypass_proxy: bool = True,
         db_path: Path | str = DEFAULT_DB_PATH,
         history_db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+        job_type: str = "pipeline",
+        trigger_source: str = "ui",
     ) -> tuple[bool, SyncJobSnapshot | str]:
         """Submit a PipelineOptions execution asynchronously on the background thread."""
+        params_dict = {**asdict(options), "bypass_proxy": bool(bypass_proxy)}
         return self.submit_task(
             title,
             lambda cb: run_unified_sync_pipeline(
@@ -196,4 +391,9 @@ class SyncJobManager:
                 history_db_path=history_db_path,
                 status_cb=cb,
             ),
+            job_type=job_type,
+            trigger_source=trigger_source,
+            params=params_dict,
+            db_path=db_path,
+            history_db_path=history_db_path,
         )

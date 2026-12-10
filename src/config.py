@@ -34,6 +34,7 @@ class LocalConfig:
     data_dir: Path
     market_db_path: Path
     history_db_path: Path
+    log_dir: Path
     forbidden_legacy_paths: tuple[str, ...]
     bypass_proxy: bool
     git_push_proxy: str
@@ -108,6 +109,7 @@ def load_local_config(
 
     market_db_path = _resolve_path(paths_sec.get("market_db"), root, data_dir / "market.db")
     history_db_path = _resolve_path(paths_sec.get("history_db"), root, data_dir / "history.duckdb")
+    log_dir = _resolve_path(paths_sec.get("log_dir"), root, data_dir / "logs")
 
     raw_forbidden = paths_sec.get("forbidden_legacy_paths")
     if isinstance(raw_forbidden, list):
@@ -130,6 +132,7 @@ def load_local_config(
         data_dir=data_dir,
         market_db_path=market_db_path,
         history_db_path=history_db_path,
+        log_dir=log_dir,
         forbidden_legacy_paths=forbidden,
         bypass_proxy=bypass_proxy,
         git_push_proxy=git_push_proxy,
@@ -155,6 +158,7 @@ def format_config_summary(cfg: LocalConfig | None = None) -> str:
         f"data_dir: {c.data_dir}",
         f"market_db_path: {c.market_db_path} (exists={c.market_db_path.exists()})",
         f"history_db_path: {c.history_db_path} (exists={c.history_db_path.exists()})",
+        f"log_dir: {c.log_dir}",
         f"forbidden_legacy_paths: {list(c.forbidden_legacy_paths)}",
         f"bypass_proxy: {c.bypass_proxy}",
         f"git_push_proxy: {push_proxy_state}",
@@ -173,6 +177,11 @@ def get_default_market_db_path() -> Path:
 def get_default_history_db_path() -> Path:
     """Return configured DuckDB `history.duckdb` path (defaults to `<repo>/data/history.duckdb`)."""
     return load_local_config().history_db_path
+
+
+def get_default_log_dir() -> Path:
+    """Return configured structured job-log directory (defaults to `<data_dir>/logs`)."""
+    return load_local_config().log_dir
 
 
 def get_default_bypass_proxy() -> bool:

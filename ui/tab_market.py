@@ -13,7 +13,6 @@ from src.analytics import (
     generate_daily_brief,
 )
 from src.anomaly_monitor import (
-    scan_market_severe_anomalies,
     sync_anomaly_candidates_qfq,
     sync_benchmark_indices,
 )
@@ -28,12 +27,16 @@ from ui.common import (
     SLATE,
     apply_chart_layout,
     attach_concept_tags,
+    bump_data_cache_version,
+    cached_scan_severe_anomalies,
     collect_tag_counts,
     fmt_date,
+    get_db_cache_fingerprint,
     phase_color,
     render_section_anchor,
     track_action,
 )
+from ui.stock_viewer import handle_dataframe_stock_select, request_stock_kline_dialog
 
 
 def render_kpi_header(
@@ -117,13 +120,14 @@ def render_relay_tab(
     dt_df = day_data["dt_pool"]
     promo_df = day_data["tier_promotions"]
 
-    # Scan severe anomaly monitor using current UI thresholds so badges can be injected into the relay wall
+    # Scan severe anomaly monitor using current UI thresholds (DB-fingerprint cached: <1ms on reruns)
     min_10d_thresh = float(st.session_state.get("anom_min_10d", 65.0))
     min_30d_thresh = float(st.session_state.get("anom_min_30d", 150.0))
-    anomaly_res = scan_market_severe_anomalies(
-        as_of_date=trade_date or None,
-        min_10d_dev=min_10d_thresh,
-        min_30d_dev=min_30d_thresh,
+    anomaly_res = cached_scan_severe_anomalies(
+        trade_date or None,
+        min_10d_thresh,
+        min_30d_thresh,
+        get_db_cache_fingerprint(),
     )
 
     zt_df = attach_concept_tags(enrich_zt_pool(zt_raw), max_tags=5)
@@ -199,7 +203,8 @@ def render_relay_tab(
     render_section_anchor("relay-ladder")
     st.subheader("2️⃣ 今日连板梯队墙 (2板及以上重点跟踪)")
     st.caption(
-        "💡 梯队表已联动注入严重异动「监管预警」徽章；完整全市场 T+1~T+5 压异动空间与释放曲线请点击上方 **「🚨 严重异动」** 查看。"
+        "💡 梯队表已联动注入严重异动「监管预警」徽章，**点击任意股票行即可弹出 1280px 前复权日 K 线查看器（含 MA3/5/7/20/30/250 与压线位）**；"
+        "完整全市场 T+1~T+5 空间请点击上方 **「🚨 严重异动」**。"
     )
     if zt_df.empty:
         st.info("今日无涨停数据。")
@@ -274,31 +279,49 @@ def render_relay_tab(
             for tier in tiers:
                 tier_df = relay_stocks[relay_stocks["lianban_count"] == tier].sort_values(
                     ["first_seal_time", "seal_yi"], ascending=[True, False]
-                )
+                ).reset_index(drop=True)
                 icon = "👑" if tier == tiers[0] and tier >= 3 else "🔥"
                 st.markdown(
                     f"<div class='tier-header'>{icon} {tier} 连板 ({len(tier_df)} 家)</div>",
                     unsafe_allow_html=True,
                 )
-                st.dataframe(
+                ev_tier = st.dataframe(
                     tier_df[cols_to_show].rename(columns=col_rename),
                     use_container_width=True,
                     hide_index=True,
                     column_config=PINNED_STOCK_COLS,
+                    key=f"tbl_relay_tier_{tier}",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                handle_dataframe_stock_select(
+                    ev_tier,
+                    tier_df,
+                    table_key=f"tbl_relay_tier_{tier}",
+                    source="🔥 连板梯队",
                 )
 
-        first_boards = filtered[filtered["lianban_count"] == 1]
+        first_boards = filtered[filtered["lianban_count"] == 1].sort_values(
+            ["first_seal_time", "seal_yi"], ascending=[True, False]
+        ).reset_index(drop=True)
         with st.expander(f"📌 首板股池明细 ({len(first_boards)} 家) — 筛选明日 1进2 候选", expanded=show_first_board):
             if first_boards.empty:
                 st.caption("无符合筛选条件的首板标的。")
             else:
-                st.dataframe(
-                    first_boards.sort_values(["first_seal_time", "seal_yi"], ascending=[True, False])[cols_to_show].rename(
-                        columns=col_rename
-                    ),
+                ev_first = st.dataframe(
+                    first_boards[cols_to_show].rename(columns=col_rename),
                     use_container_width=True,
                     hide_index=True,
                     column_config=PINNED_STOCK_COLS,
+                    key="tbl_relay_first",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                handle_dataframe_stock_select(
+                    ev_first,
+                    first_boards,
+                    table_key="tbl_relay_first",
+                    source="🔥 连板梯队",
                 )
 
     st.divider()
@@ -318,7 +341,7 @@ def render_relay_tab(
             st.caption(
                 f"共 {len(broken_high)} 家断板 | 红盘温和断板 {red_cnt} 家 | 重挫(≤-8%) {nuclear_cnt} 家"
             )
-            broken_high = attach_concept_tags(broken_high, max_tags=3)
+            broken_high = attach_concept_tags(broken_high, max_tags=3).reset_index(drop=True)
             bh_show = broken_high[
                 ["code", "name", "yesterday_lianban", "pct_chg", "turnover_rate", "amount_yi", "industry", "concept_tags"]
             ].rename(
@@ -333,7 +356,21 @@ def render_relay_tab(
                     "concept_tags": "概念标签",
                 }
             )
-            st.dataframe(bh_show, use_container_width=True, hide_index=True, column_config=PINNED_STOCK_COLS)
+            ev_bh = st.dataframe(
+                bh_show,
+                use_container_width=True,
+                hide_index=True,
+                column_config=PINNED_STOCK_COLS,
+                key="tbl_relay_broken",
+                on_select="rerun",
+                selection_mode="single-row",
+            )
+            handle_dataframe_stock_select(
+                ev_bh,
+                broken_high,
+                table_key="tbl_relay_broken",
+                source="🔥 连板梯队",
+            )
 
     with right_col:
         risk_tab1, risk_tab2 = st.tabs([f"💥 今日炸板池 ({len(zb_df)})", f"🧊 今日跌停池 ({len(dt_df)})"])
@@ -341,9 +378,9 @@ def render_relay_tab(
             if zb_df.empty:
                 st.info("今日无炸板数据（或该历史日期超出东财30天接口窗口）。")
             else:
-                zb_view = zb_df.copy()
+                zb_view = zb_df.copy().reset_index(drop=True)
                 zb_view["amount_yi"] = (pd.to_numeric(zb_view["amount"], errors="coerce") / 1e8).round(2)
-                st.dataframe(
+                ev_zb = st.dataframe(
                     zb_view[
                         ["code", "name", "pct_chg", "first_seal_time", "bomb_count", "limit_stat", "amount_yi", "industry"]
                     ].rename(
@@ -360,14 +397,24 @@ def render_relay_tab(
                     ),
                     use_container_width=True,
                     hide_index=True,
+                    column_config=PINNED_STOCK_COLS,
+                    key="tbl_relay_zb",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                handle_dataframe_stock_select(
+                    ev_zb,
+                    zb_view,
+                    table_key="tbl_relay_zb",
+                    source="🔥 连板梯队",
                 )
         with risk_tab2:
             if dt_df.empty:
                 st.info("今日无跌停股（或该历史日期超出东财30天接口窗口）。")
             else:
-                dt_view = dt_df.copy()
+                dt_view = dt_df.copy().reset_index(drop=True)
                 dt_view["seal_yi"] = (pd.to_numeric(dt_view["seal_amount"], errors="coerce") / 1e8).round(2)
-                st.dataframe(
+                ev_dt = st.dataframe(
                     dt_view[
                         ["code", "name", "pct_chg", "continuous_dt", "open_count", "seal_yi", "last_seal_time", "industry"]
                     ].rename(
@@ -384,6 +431,16 @@ def render_relay_tab(
                     ),
                     use_container_width=True,
                     hide_index=True,
+                    column_config=PINNED_STOCK_COLS,
+                    key="tbl_relay_dt",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                handle_dataframe_stock_select(
+                    ev_dt,
+                    dt_view,
+                    table_key="tbl_relay_dt",
+                    source="🔥 连板梯队",
                 )
 
 def render_anomaly_tab(
@@ -397,10 +454,11 @@ def render_anomaly_tab(
 
     min_10d_thresh = float(st.session_state.get("anom_min_10d", 65.0))
     min_30d_thresh = float(st.session_state.get("anom_min_30d", 150.0))
-    anomaly_res = scan_market_severe_anomalies(
-        as_of_date=trade_date or None,
-        min_10d_dev=min_10d_thresh,
-        min_30d_dev=min_30d_thresh,
+    anomaly_res = cached_scan_severe_anomalies(
+        trade_date or None,
+        min_10d_thresh,
+        min_30d_thresh,
+        get_db_cache_fingerprint(),
     )
 
     render_section_anchor("anom-kpi")
@@ -419,6 +477,7 @@ def render_anomaly_tab(
                 written, warns = sync_benchmark_indices(days=120, bypass_proxy=bypass_proxy)
                 q_cnt, _ = sync_anomaly_candidates_qfq(as_of_date=trade_date or None, bypass_proxy=bypass_proxy)
                 track_action("🚨 严重异动", "sync_benchmark_indices", f"idx={written},qfq={q_cnt}")
+                bump_data_cache_version()
                 if written > 0:
                     st.success(f"成功写入 {written} 条基准指数日线、刷新 {q_cnt} 只候选股前复权数据！")
                     st.rerun()
@@ -436,6 +495,7 @@ def render_anomaly_tab(
             written, warns = sync_benchmark_indices(days=120, bypass_proxy=bypass_proxy)
             q_cnt, _ = sync_anomaly_candidates_qfq(as_of_date=trade_date or None, bypass_proxy=bypass_proxy)
             track_action("🚨 严重异动", "sync_benchmark_indices", f"idx={written},qfq={q_cnt}")
+            bump_data_cache_version()
             if warns:
                 st.warning("；".join(warns))
         st.rerun()
@@ -490,11 +550,11 @@ def render_anomaly_tab(
         "💡 **T+1 ~ T+5 读法（前复权口径）**：`比值 (+剩余空间%) / ¥触发价 [瓶颈规则]`（假设未来基准指数走平）。"
         "例如 `1.137 (+13.74%)` 表示相对现价再涨 +13.74% 即触发严重异动；若后续某天比值突增，说明此前低点移出窗口，压异动空间释放。"
     )
-    adf_view = attach_concept_tags(adf, max_tags=4)
+    adf_view = attach_concept_tags(adf, max_tags=4).reset_index(drop=True)
     adf_view["数据日"] = adf_view["data_date"].apply(lambda d: fmt_date(str(d))[5:])
     adf_view["10日偏离"] = adf_view.apply(lambda r: f"{r['dev_10d']:+.2f}% ({int(r['dev_10d_days'])}日)", axis=1)
     adf_view["30日偏离"] = adf_view.apply(lambda r: f"{r['dev_30d']:+.2f}% ({int(r['dev_30d_days'])}日)", axis=1)
-    st.dataframe(
+    ev_anom = st.dataframe(
         adf_view[
             [
                 "code",
@@ -532,6 +592,15 @@ def render_anomaly_tab(
         use_container_width=True,
         hide_index=True,
         column_config=PINNED_STOCK_COLS,
+        key="tbl_anom_main",
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    handle_dataframe_stock_select(
+        ev_anom,
+        adf_view,
+        table_key="tbl_anom_main",
+        source="🚨 严重异动",
     )
 
     st.divider()
@@ -542,7 +611,11 @@ def render_anomaly_tab(
         str(r["code"]): f"{r['code']} {r['name']} ({r['status_label']} | 现价 ¥{r['close']:.2f})"
         for _, r in adf.iterrows()
     }
-    sel_ac = st.selectbox("选择监控标的", options=a_opts, format_func=lambda c: a_lbl[str(c)], key="anom_sel_stock")
+    as1, as2 = st.columns([3.0, 1.0])
+    sel_ac = as1.selectbox("选择监控标的", options=a_opts, format_func=lambda c: a_lbl[str(c)], key="anom_sel_stock")
+    as2.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+    if as2.button("📈 查看前复权 K 线", use_container_width=True, key="btn_anom_open_kline"):
+        request_stock_kline_dialog(sel_ac, source="🚨 严重异动")
     s_row = adf[adf["code"] == sel_ac].iloc[0]
     days_x = ["T+1", "T+2", "T+3", "T+4", "T+5"]
     pcts_y = [float(s_row[f"t{d}_pct"]) for d in range(1, 6)]
@@ -883,8 +956,8 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
         )
         sub = zt_df[zt_df["_concept_list"].apply(lambda lst: chosen_concept in lst)].sort_values(
             ["lianban_count", "first_seal_time"], ascending=[False, True]
-        )
-        st.dataframe(
+        ).reset_index(drop=True)
+        ev_tc = st.dataframe(
             sub[
                 [
                     "code",
@@ -919,6 +992,15 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
             use_container_width=True,
             hide_index=True,
             column_config=PINNED_STOCK_COLS,
+            key="tbl_theme_concept",
+            on_select="rerun",
+            selection_mode="single-row",
+        )
+        handle_dataframe_stock_select(
+            ev_tc,
+            sub,
+            table_key="tbl_theme_concept",
+            source="🧭 今日题材轮动",
         )
         return
 
@@ -990,8 +1072,8 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
     chosen_ind = st.selectbox("选择行业", options=ind_today["industry"].tolist())
     sub = zt_df[zt_df["industry"].replace("", "未分类") == chosen_ind].sort_values(
         ["lianban_count", "first_seal_time"], ascending=[False, True]
-    )
-    st.dataframe(
+    ).reset_index(drop=True)
+    ev_ti = st.dataframe(
         sub[
             [
                 "code",
@@ -1024,6 +1106,15 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
         use_container_width=True,
         hide_index=True,
         column_config=PINNED_STOCK_COLS,
+        key="tbl_theme_ind",
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    handle_dataframe_stock_select(
+        ev_ti,
+        sub,
+        table_key="tbl_theme_ind",
+        source="🧭 今日题材轮动",
     )
 
 

@@ -22,9 +22,10 @@ venv_python = ".venv/Scripts/python.exe"
 # Data directory storing `market.db` and `history.duckdb` (relative to repo root or absolute)
 data_dir = "data"
 
-# Optional: override individual DB file locations directly
+# Optional: override individual DB / structured job-log locations directly
 # market_db = "data/market.db"
 # history_db = "data/history.duckdb"
+# log_dir = "data/logs"
 
 # Optional: legacy directories that local agents/scripts must never write back to
 forbidden_legacy_paths = []

@@ -12,11 +12,10 @@ import streamlit as st
 
 from src.history_store import (
     delete_custom_theme,
-    get_dragon_stats,
     load_bars_5m,
     load_custom_themes,
     load_dragon_candidates_for_waves,
-    load_stock_kline,
+    load_stocks_preclose_on_date,
     load_theme_waves,
     save_custom_theme,
 )
@@ -29,11 +28,14 @@ from ui.common import (
     RED,
     apply_chart_layout,
     attach_concept_tags,
+    cached_dragon_stats,
     fmt_date,
+    get_db_cache_fingerprint,
     get_sync_job_manager,
     render_section_anchor,
     track_action,
 )
+from ui.stock_viewer import handle_dataframe_stock_select, request_stock_kline_dialog
 
 
 def render_custom_themes_tab() -> None:
@@ -73,6 +75,8 @@ def render_custom_themes_tab() -> None:
                         sync_5m=False,
                         refresh_trades=False,
                     ),
+                    job_type="custom_theme",
+                    trigger_source="custom_themes",
                 )
                 msg = f"已保存 **{custom_name}**（`{c_code}`，成功匹配 {len(matched)} 只股票）。"
                 if unmatched:
@@ -126,6 +130,8 @@ def render_custom_themes_tab() -> None:
                         sync_5m=False,
                         refresh_trades=False,
                     ),
+                    job_type="custom_theme",
+                    trigger_source="custom_themes",
                 )
                 st.warning("已删除并在后台异步重算波段。")
                 st.rerun()
@@ -134,7 +140,7 @@ def render_custom_themes_tab() -> None:
 def render_dragon_radar_tab() -> None:
     """Render Dragon Radar sub-view: Theme Wave State Machine, Multi-Select / All-Themes Dragon Table & 5m VWAP."""
     st.subheader("🐉 主线概念波段与龙头辨识度雷达（支持多题材叠加 / 全选全部龙头）")
-    d_stats = get_dragon_stats()
+    d_stats = cached_dragon_stats(get_db_cache_fingerprint())
     if d_stats["active_concepts"] > 0:
         st.caption(
             f"🧩 有效概念板块 **{d_stats['active_concepts']}** 个（共扫描 {d_stats['concepts']} 个） | "
@@ -270,17 +276,18 @@ def render_dragon_radar_tab() -> None:
     unique_theme_cnt = int(day_cands["concept_name"].nunique())
     st.caption(
         f"📋 {fmt_date(sel_day)} 共命中 **{len(day_cands)}** 条「主线 × 龙头」记录"
-        f"（覆盖 **{unique_theme_cnt}** 个主线题材、**{unique_stock_cnt}** 只不重复个股；同一股入选多主线时按主线各自平铺展示）。"
+        f"（覆盖 **{unique_theme_cnt}** 个主线题材、**{unique_stock_cnt}** 只不重复个股；同一股入选多主线时按主线各自平铺展示，"
+        "**点击任意行即可弹出 1280px 前复权日 K 线查看器**）。"
     )
 
-    c_view = attach_concept_tags(day_cands, max_tags=None if show_full_tags else 5)
+    c_view = attach_concept_tags(day_cands, max_tags=None if show_full_tags else 5).reset_index(drop=True)
     c_view["站稳均价线"] = c_view["close_above_vwap"].apply(
         lambda v: "✅ 是" if pd.notna(v) and int(v) == 1 else ("❌ 否" if pd.notna(v) else "-")
     )
     c_view["均价线占比%"] = c_view["above_vwap_ratio"].apply(
         lambda v: round(float(v) * 100.0, 1) if pd.notna(v) else None
     )
-    st.dataframe(
+    ev_dr = st.dataframe(
         c_view[
             [
                 "code",
@@ -317,6 +324,15 @@ def render_dragon_radar_tab() -> None:
         use_container_width=True,
         hide_index=True,
         column_config=PINNED_STOCK_COLS,
+        key="tbl_dragon_cands",
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    handle_dataframe_stock_select(
+        ev_dr,
+        c_view,
+        table_key="tbl_dragon_cands",
+        source="🐉 主线龙头雷达",
     )
 
     # 3. 5-Minute Intraday Normalized Comparison + Single-Stock VWAP Chart
@@ -346,11 +362,7 @@ def render_dragon_radar_tab() -> None:
     if not plot_peers:
         return
 
-    pre_map: dict[str, float] = {}
-    for c in plot_peers:
-        kl = load_stock_kline(c, start_date=sel_day, end_date=sel_day)
-        if not kl.empty and pd.notna(kl["preclose"].iloc[0]):
-            pre_map[c] = float(kl["preclose"].iloc[0])
+    pre_map = load_stocks_preclose_on_date(plot_peers, sel_day)
 
     c_left, c_right = st.columns([1.2, 1.0])
     with c_left:
@@ -381,12 +393,16 @@ def render_dragon_radar_tab() -> None:
         st.plotly_chart(fig_cmp, use_container_width=True)
 
     with c_right:
-        sel_peer = st.selectbox(
+        pr1, pr2 = st.columns([2.2, 1.0])
+        sel_peer = pr1.selectbox(
             "选择单只核心股查看「5分钟价格 vs 分时均价线 (VWAP)」",
             options=plot_peers,
             format_func=lambda c: f"{c} {code_to_name.get(c, '')}",
             key="dr_sel_peer_5m",
         )
+        pr2.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+        if pr2.button("📈 前复权日K", use_container_width=True, key="btn_dr_open_kline"):
+            request_stock_kline_dialog(sel_peer, source="🐉 主线龙头雷达")
         g5 = bars_5m[bars_5m["code"].astype(str) == sel_peer].sort_values("bar_time").copy()
         if not g5.empty:
             cum_a = pd.to_numeric(g5["amount"], errors="coerce").fillna(0.0).cumsum()

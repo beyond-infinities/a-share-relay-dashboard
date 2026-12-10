@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from src.db import record_usage_event
-from src.history_store import load_stock_concept_tags_map
+from src.anomaly_monitor import AnomalyScanResult, scan_market_severe_anomalies
+from src.db import DEFAULT_DB_PATH, record_usage_event
+from src.history_store import (
+    DEFAULT_HISTORY_DB_PATH,
+    get_dragon_stats,
+    get_history_stats,
+    load_f10_stats,
+    load_stock_concept_tags_map,
+)
+from src.kline_engine import StockKlineBundle, load_stock_kline_bundle
 from src.sync_jobs import SyncJobManager
 
 # A-share color convention: Red = Up/Strong, Green = Down/Weak
@@ -170,6 +181,91 @@ def apply_chart_layout(
     return fig
 
 
+def _file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st_res = path.stat()
+        return int(st_res.st_mtime_ns), int(st_res.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def get_db_cache_fingerprint() -> tuple[tuple[int, int], ...]:
+    """Return lightweight (<0.05ms) SQLite/DuckDB + WAL fingerprint for automatic cache invalidation."""
+    m_path = Path(DEFAULT_DB_PATH)
+    h_path = Path(DEFAULT_HISTORY_DB_PATH)
+    ver = int(st.session_state.get("_data_cache_ver", 0))
+    return (
+        _file_sig(m_path),
+        _file_sig(Path(f"{m_path}-wal")),
+        _file_sig(h_path),
+        _file_sig(Path(f"{h_path}.wal")),
+        (ver, 0),
+    )
+
+
+def bump_data_cache_version() -> None:
+    """Explicitly invalidate UI data caches after manual writes or sync refresh."""
+    st.session_state["_data_cache_ver"] = int(st.session_state.get("_data_cache_ver", 0)) + 1
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_history_stats(db_fp: tuple[tuple[int, int], ...]) -> dict[str, Any]:
+    _ = db_fp
+    return get_history_stats()
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_f10_stats(db_fp: tuple[tuple[int, int], ...]) -> dict[str, int]:
+    _ = db_fp
+    return load_f10_stats()
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_dragon_stats(db_fp: tuple[tuple[int, int], ...]) -> dict[str, int]:
+    _ = db_fp
+    return get_dragon_stats()
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_stock_concept_tags_map(
+    codes_key: tuple[str, ...],
+    db_fp: tuple[tuple[int, int], ...],
+) -> dict[str, list[str]]:
+    _ = db_fp
+    return load_stock_concept_tags_map(list(codes_key))
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_scan_severe_anomalies(
+    as_of_date: str | None,
+    min_10d_dev: float,
+    min_30d_dev: float,
+    db_fp: tuple[tuple[int, int], ...],
+) -> AnomalyScanResult:
+    _ = db_fp
+    return scan_market_severe_anomalies(
+        as_of_date=as_of_date,
+        min_10d_dev=min_10d_dev,
+        min_30d_dev=min_30d_dev,
+    )
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def cached_stock_kline_bundle(
+    code: str,
+    as_of_date: str | None,
+    bypass_proxy: bool,
+    db_fp: tuple[tuple[int, int], ...],
+) -> StockKlineBundle:
+    _ = db_fp
+    return load_stock_kline_bundle(
+        code,
+        as_of_date=as_of_date,
+        auto_fetch_live=True,
+        bypass_proxy=bypass_proxy,
+    )
+
+
 def attach_concept_tags(
     df: pd.DataFrame,
     code_col: str = "code",
@@ -185,8 +281,8 @@ def attach_concept_tags(
         out["concept_tags"] = ""
         return out
 
-    codes = sorted({str(c).zfill(6) for c in out[code_col].dropna().tolist() if str(c).strip()})
-    tag_map = load_stock_concept_tags_map(codes)
+    codes = tuple(sorted({str(c).zfill(6) for c in out[code_col].dropna().tolist() if str(c).strip()}))
+    tag_map = cached_stock_concept_tags_map(codes, get_db_cache_fingerprint())
 
     def _lookup(c: object) -> list[str]:
         s = str(c or "").strip()
@@ -226,8 +322,13 @@ def track_action(page_name: str, action_name: str, detail: str = "") -> None:
 
 @st.cache_resource
 def get_sync_job_manager() -> SyncJobManager:
-    """Return process-wide singleton background SyncJobManager."""
-    return SyncJobManager(max_history=15)
+    """Return process-wide singleton background SyncJobManager with SQLite + JSONL persistence."""
+    return SyncJobManager(
+        max_history=20,
+        db_path=DEFAULT_DB_PATH,
+        history_db_path=DEFAULT_HISTORY_DB_PATH,
+        persist=True,
+    )
 
 
 @st.fragment(run_every=3)
@@ -274,6 +375,7 @@ def render_async_sync_banner() -> None:
                 )
             if c_ref.button("🔄 刷新最新数据", type="primary", use_container_width=True, key=f"banner_ref_{snap.job_id}"):
                 st.session_state["_ack_sync_job_id"] = snap.job_id
+                bump_data_cache_version()
                 st.rerun(scope="app")
             if c_cls.button("✖️ 稍后", use_container_width=True, key=f"banner_cls_{snap.job_id}"):
                 st.session_state["_ack_sync_job_id"] = snap.job_id

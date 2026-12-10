@@ -1,6 +1,6 @@
 # 历史踩坑与排雷记录 (PITFALLS)
 
-记录本项目从 `v1.0.0` 到 `v1.8.0` 实际踩过的真实坑点与已验证解法，供后续迭代查阅避雷。
+记录本项目从 `v1.0.0` 到 `v1.10.0` 实际踩过的真实坑点与已验证解法，供后续迭代查阅避雷。
 
 ---
 
@@ -44,16 +44,25 @@
 - **现象**：每次同步都用 `g.iloc[i]` 和 `day_bars[day_bars["code"].isin(members)]` 遍历 3 年 35,000 次 `(波段, 日)`，单次耗时 60–120 秒，且每轮重复打开 DuckDB 读 `bars_5m`。
 - **解法**：一次性预加载 `bars_5m`、将日线索引为 `{trade_date: {code: tuple}}` 字典（`O(|members|)` 查找）、仅 SQL 加载有效概念成分股，并新增 `incremental_days=30` 增量窗口合并（`concept_daily 0.48s` + `waves ~11s`）。
 
+### 9. Streamlit 重跑路径无缓存全市场扫描 + 重复开关 DuckDB + 本地已最新时误发同步网络请求（点击看图卡 5–12 秒）
+- **现象**：点击连板梯队或侧边栏查看单股前复权 K 线时，UI 卡顿长达 5–12 秒才刷出弹窗。
+- **根因（3 重叠加）**：(1) `scan_market_severe_anomalies()` 裸奔在主页面重跑路径且 SQL 用 `MAX(close)/MIN(close) >= 0.30` 预筛，在普涨行情下把 3,470 只股（15.6 万行）全放进 Python 循环，每次点击空耗 **4.56 秒**；(2) `kline_engine.py` 误将自动补实时日线写成 `len(missing_days) <= 1`，导致本地已最新（`missing=0`）时仍同步请求 `qt.gtimg.cn`（最长阻塞 **6 秒**）；(3) 单股加载连续开关 DuckDB 7 次（每次打开 400MB 文件固定耗 ~35 ms，共耗 273 ms），叠加侧边栏 `get_history_stats()` 每次重跑全扫 371 万行（113 ms）。
+- **通用解法（已沉淀为 `.agents/rules/dev-standards-and-contracts.md` 性能红线）**：
+  1. 用 SQLite(`-wal`) + DuckDB(`.wal`) 的 `mtime_ns + size` 指纹 (`ui/common.py::get_db_cache_fingerprint`) 驱动 `@st.cache_data`，让高频只读查询在点击重跑时 `< 1 ms` 命中且写库后自动失效；
+  2. 嵌入式 DuckDB 单业务请求的多表查询合并到**一次只读连接**（`load_stock_kline_duckdb_payload`，7 次连接 273 ms → 单连接 34.5 ms），严禁在 `for` 循环中开库；
+  3. 窗口预筛改用当前态 `arg_max(close, trade_date) / MIN(close)`（附安全余量与保底条件），冷跑 4,560 ms → 958 ms 且结果 100% 一致；
+  4. 离线优先：严格仅当 `len(missing_days) == 1` 时才发起短超时 `(1.5s, 2.5s)` 实时快照请求，本地已最新或查看历史日时 **0 网络请求**。
+
 ---
 
 ## 三、金融口径与数据对齐坑
 
-### 9. 异动扫描时 DuckDB 滞后导致非涨停强势股读到旧收盘价
+### 10. 异动扫描时 DuckDB 滞后导致非涨停强势股读到旧收盘价
 - **现象**：`2026-12-09` 实盘校对 `000158 常山北明` 时，看板算出 `23.72 / +82.6%`，实际应为 `25.25 / +93.37% / T+1 +13.74%`。
 - **根因**：DuckDB `daily_bars` 停在 `12-07`，常山北明在 `12-08/12-09` 未涨停，未被 `market.db` 涨停池融合覆盖。
 - **解法**：新增 `recent_qfq_bars` 轻量缓存表，按 `latest_close/min_12d >= 1.45 OR latest_close/min_32d >= 1.95` 精筛 ~70 只高涨幅候选股 + 近 3 日连板股，通过 Baostock 前复权 + `qt.gtimg.cn` 批量更新至当日，并在前端展示 `数据日` 列。
 
-### 10. 交割单归因中东财行业名 vs Baostock 证监会行业名不匹配 & ETF 误标
+### 11. 交割单归因中东财行业名 vs Baostock 证监会行业名不匹配 & ETF 误标
 - **现象**：涨停池买入的交割单 `entry_sector_rank` 为 `NaN`；ETF 交易被诊断为 `待补历史日线`。
 - **解法**：`src/trade_analytics.py` 优先按 Baostock 行业名匹配 `hist_industry_daily`；将 `51/56/58/15/16` 开头的代码直接标注为 `ETF波段介入`，并在 F10 概念采集时自动跳过 ETF。
 
@@ -61,34 +70,38 @@
 
 ## 四、Streamlit / Plotly 前端坑
 
-### 11. `st.tabs()` 全量后台重跑拖慢点击且无法埋点
+### 12. `st.tabs()` 全量后台重跑拖慢点击且无法埋点
 - **现象**：8 个顶层页面用 `st.tabs()` 时，任意筛选触发全部 8 页的 DuckDB 查询与图表重绘。
 - **解法**：顶层改为按需懒加载的横向 `st.radio`（配合 `flex-wrap: wrap !important` 防右侧溢出），并按页拆分为 `ui/tab_*.py`。
 
-### 12. Streamlit 1.68 顶部主标题被顶栏裁切
+### 13. Streamlit 1.68 顶部主标题被顶栏裁切
 - **现象**：`.block-container { padding-top: 1.3rem }` 导致页面顶部 `h2` 标题及 emoji 上半截被透明工具栏遮住。
 - **解法**：设置 `.block-container { padding-top: 3.1rem !important }` 并增加 `h1/h2/h3` 行高 `1.38`。
 
-### 13. Plotly 图表标题与横向图例重叠 & 热力图 `MM-DD` 被误解析为年份
+### 14. Plotly 图表标题与横向图例重叠 & 热力图 `MM-DD` 被误解析为年份
 - **现象**：标题盖住 legend；热力图横轴 `11-28` 等字符串被 Plotly 当成 `Jan 2000–Jan 2001` 压缩成细条。
 - **解法**：统一走 `ui/common.py::apply_chart_layout()`（`t=72`, `title y=0.97`, `legend y=1.02`），热力图与 K 线强制 `xaxis=dict(type="category")`。
 
-### 14. Streamlit 双层导航 CSS 串扰、`st.segmented_control` 反选 `None` 与 TOC 锚点漂移
+### 15. Streamlit 双层导航 CSS 串扰、`st.segmented_control` 反选 `None` 与 TOC 锚点漂移
 - **现象**：把工作区导航迁到左侧边栏、主区保留单行子视图后，全局 `div[role="radiogroup"]` CSS 会干扰侧边栏纵向菜单；改用 `st.segmented_control` 时误点当前已选中项会反选返回 `None` 导致正文空白；子页拆分后侧边栏目录锚点容易漏同步。
 - **解法**：CSS 严格分域隔离（`[data-testid="stSidebar"] div[role="radiogroup"]` 纵向全宽菜单 vs `section.stMain div[role="radiogroup"]` 横向单行胶囊）；子视图继续使用必有单选值的 `st.radio(horizontal=True)` 并按工作区独立分配 `key=f"nav_subview_{ws_idx}"` 记忆停留页；以 `ui/common.py::WORKSPACE_NAV` + `PAGE_TOC_MAP` 为单一事实来源，并用 `tests/test_ui_navigation.py` 自动守护锚点、路由与渲染入口签名一致性。
 
-### 15. 受限沙盒下 `streamlit.testing.v1.AppTest` 阻塞在 `asyncio.socketpair()`
+### 16. 受限沙盒下 `streamlit.testing.v1.AppTest` 阻塞在 `asyncio.socketpair()`
 - **现象**：在无网络/受限本地沙盒中运行 `AppTest.from_file("app.py").run()` 时，进程卡死在 Windows `asyncio.proactor_events._make_self_pipe` (`socket.socketpair`)，根本未进入业务代码。
 - **解法**：离线自动化 UI 防回归以纯静态 AST/源码检查 + 真实模块导入与 `inspect.signature` 签名校验（如 `tests/test_ui_navigation.py`）+ 核心业务函数单测为主，不将 `AppTest` 事件循环塞进离线 `pytest` 基线。
+
+### 17. `st.dataframe(on_select="rerun")` + `@st.dialog` 关闭后误重弹，以及跨年 K 线 `MM-DD` 坐标碰撞
+- **现象**：(1) 开启 `st.dataframe(on_select="rerun")` 后，用户点行弹出 `@st.dialog` 并关闭弹窗，随后再切其他筛选控件时，因为表格行选中状态仍留在组件里，弹窗会被重复触发；若传入未 `reset_index(drop=True)` 的过滤 DataFrame，位置索引还可能错位；(2) K 线横轴若仅用 `MM-DD` 分类标签，在切换 `250日 / 全3年` 时不同年份的同月同日会碰撞折叠；(3) 历史除权前成交的交割单原始价格直接画在前复权 K 线上会严重偏离实体。
+- **解法**：(1) 所有可点选表格在渲染前强制 `.reset_index(drop=True)`，并通过 `ui/stock_viewer.py::resolve_dataframe_row_selection_trigger` 按 `table_key` 记录上次已处理的 `(row_idx, code)`，仅在选中真正变化时触发弹窗且渲染后立即消费 `_kline_dialog_open` 标记；(2) 前复权 K 线横轴统一采用带年份前缀的 `YY-MM-DD` 分类标签（`xaxis=dict(type="category")`）；(3) `B/S` 点纵坐标统一乘以成交日 `qfq_factor` 对齐前复权 K 线，同时在 Hover 提示保留原始真实成交价。
 
 ---
 
 ## 五、Windows / PowerShell 5.1 / Git 环境坑
 
-### 16. `pandas 3.x` 依赖回溯冲突 & 迁移目录后 `.venv` 指向失效旧 Python
+### 18. `pandas 3.x` 依赖回溯冲突 & 迁移目录后 `.venv` 指向失效旧 Python
 - **现象**：不锁版本安装触发 `pandas 3.1.2` 与 Streamlit/AKShare 冲突；项目迁移磁盘/目录后 `.venv` 指向已删除的旧 Python 解释器。
 - **解法**：`requirements.txt` 锁定 `pandas>=2.2.0,<3.0.0`；使用当前有效 Python 执行 `& '<PYTHON_312_EXE>' -m venv --upgrade .venv` 重建指向（本机解释器路径可记录在 `config.local.toml` 的 `[paths].system_python`）。
 
-### 17. Windows 代理、PowerShell 5.1 引号与 Git 所有权/推送重置
+### 19. Windows 代理、PowerShell 5.1 引号与 Git 所有权/推送重置
 - **现象**：本机代理导致国内行情 SSL 超时（需直连），而推送 `github.com` 直连又易出现 `Recv failure: Connection was reset`（需走系统代理）；PowerShell 5.1 不支持 `&&`/`||` 且内联双引号转义易吞引号；跨盘目录执行 Git 偶发 `dubious ownership`。
 - **解法**：行情默认直连模式（可在 `config.local.toml` 的 `[network].bypass_proxy` 定制）；推送 GitHub 遇重置时优先读取 `config.local.toml` 的 `[network].git_push_proxy` 或 Windows 注册表 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyServer` 并单次传入 `-c http.proxy=...`；跨盘 Git 命令按 `[git].safe_directory` 传入 `-c safe.directory=<REPO_ROOT>`。

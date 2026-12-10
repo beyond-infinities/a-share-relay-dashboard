@@ -5,6 +5,7 @@
 ## 1. 核心上下文入口（新会话优先按需阅读）
 
 - **当前项目状态与待办**：[STATUS.md](STATUS.md)（每次新迭代前优先阅读，掌握当前版本、模块清单与挂起需求；如本机存在被 `.gitignore` 忽略的 `STATUS.local.md`，可一并读取当前机器实库快照）
+- **数据结构、模型与接口契约（单一事实来源）**：[docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md)（完整登记全部 SQLite/DuckDB 表结构、Dataclass 模型、外部/内部接口及版本留痕；改动任意结构或接口必须同步更新并过 `tests/test_contracts.py` 校验）
 - **本机可选配置**：如仓库根目录存在 `config.local.toml`（被 `.gitignore` 忽略，模板见 [config.local.example.toml](config.local.example.toml)），优先按其中的本机路径、禁止回写目录、代理及 Git 参数执行命令
 - **关键架构与业务决策 (ADR)**：[DECISIONS.md](DECISIONS.md)（了解为何选型、为何放弃某些方案，避免走回头路）
 - **历史踩坑与排雷百科**：[docs/PITFALLS.md](docs/PITFALLS.md)（改动爬虫、并发、DuckDB、Plotly、Streamlit 或 PowerShell 命令前必查）
@@ -31,8 +32,8 @@
 
 - **运行环境**：`<REPO_ROOT>/.venv`（Python 3.10+，推荐 3.12 + Streamlit + DuckDB + SQLite WAL + Pandas `<3.0.0` + Plotly + AKShare + Baostock + Pytest）；Git 远端通过 `git remote -v` 查看（默认 `origin/main`）。
 - [app.py](app.py)：精简入口壳（页面配置、全局 CSS、侧边栏、顶部异步进度横幅、懒加载顶层导航、左侧动态目录索引）。
-- `ui/`：按页面拆分的展示层模块（`common.py`、`tab_market.py`、`tab_trades.py`、`tab_strategy.py`、`tab_dragon.py`、`tab_sync.py`）。
-- `src/`：纯 Python 业务与数据引擎（`config.py`、`db.py`、`fetcher.py`、`analytics.py`、`sync.py`、`history_store.py`、`history_sync.py`、`concept_sync.py`、`theme_engine.py`、`anomaly_monitor.py`、`trade_importer.py`、`trade_analytics.py`、`strategy_engine.py`、`strategies.py`、`pipeline.py`、`sync_jobs.py`、`notifier.py`）。
+- `ui/`：按页面拆分的展示层模块（`common.py`、`stock_viewer.py`、`tab_market.py`、`tab_trades.py`、`tab_strategy.py`、`tab_dragon.py`、`tab_sync.py`）。
+- `src/`：纯 Python 业务与数据引擎（`config.py`、`db.py`、`fetcher.py`、`analytics.py`、`sync.py`、`history_store.py`、`history_sync.py`、`concept_sync.py`、`theme_engine.py`、`anomaly_monitor.py`、`kline_engine.py`、`job_logger.py`、`trade_importer.py`、`trade_analytics.py`、`strategy_engine.py`、`strategies.py`、`pipeline.py`、`sync_jobs.py`、`notifier.py`）。
 - `tests/`：全离线可重复运行的 `pytest` 单元测试套件（含配置模板、规则 frontmatter 与许可证防回归自检）。
 
 ## 4. 不可破坏的核心红线

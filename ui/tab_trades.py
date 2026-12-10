@@ -7,6 +7,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from src.config import get_default_bypass_proxy
 from src.db import (
     clear_all_trades,
     delete_trade_execution,
@@ -15,7 +16,7 @@ from src.db import (
     load_trade_executions,
     update_round_trip_tags,
 )
-from src.history_store import get_history_stats, load_stock_kline
+from src.history_store import get_history_stats
 from src.trade_analytics import (
     compute_attribution_breakdown,
     refresh_trade_round_trips,
@@ -34,106 +35,36 @@ from ui.common import (
     RED,
     apply_chart_layout,
     attach_concept_tags,
+    cached_history_stats,
     collect_tag_counts,
     fmt_date,
+    get_db_cache_fingerprint,
     render_section_anchor,
     track_action,
 )
+from ui.stock_viewer import render_stock_kline_panel
 
 
-def _render_trade_kline_bs(sel_row: pd.Series, exec_df: pd.DataFrame) -> None:
-    """Render Candlestick + Volume + B/S markers for the selected trade round trip."""
+def _render_trade_kline_bs(sel_row: pd.Series) -> None:
+    """Render embedded forward-adjusted Candlestick + MA3/5/7/20/30/250 + QFQ-aligned B/S replay."""
     code = str(sel_row["code"])
     entry_date = str(sel_row["entry_date"])
     exit_date = str(sel_row["exit_date"] or "")
-    start_dt = (pd.to_datetime(entry_date) - pd.Timedelta(days=35)).strftime("%Y%m%d")
-    end_ref = pd.to_datetime(exit_date) if exit_date else pd.Timestamp.now()
-    end_dt = (end_ref + pd.Timedelta(days=25)).strftime("%Y%m%d")
-
-    kline = load_stock_kline(code, start_date=start_dt, end_date=end_dt)
-    if kline.empty:
-        st.caption("📉 尚未拉取该股历史日线。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「交割单个股日线」或「全市场历史日线」同步后即可查看 B/S 买卖点 K 线图。")
-        return
-
-    kline = kline.copy()
-    kline["date_lbl"] = kline["trade_date"].apply(lambda d: fmt_date(str(d))[5:])
-    date_to_lbl = dict(zip(kline["trade_date"].astype(str), kline["date_lbl"]))
-
-    fig_k = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.06,
-        row_heights=[0.72, 0.28],
+    bypass_proxy = bool(st.session_state.get("cfg_bypass_proxy", get_default_bypass_proxy()))
+    title = (
+        f"{code} {sel_row['name']} 买卖点前复权 K 线 "
+        f"({sel_row.get('entry_bs_diagnosis', '')} → {sel_row.get('exit_bs_diagnosis', '')})"
     )
-    fig_k.add_trace(
-        go.Candlestick(
-            x=kline["date_lbl"],
-            open=kline["open"],
-            high=kline["high"],
-            low=kline["low"],
-            close=kline["close"],
-            name="日K",
-            increasing_line_color=RED,
-            decreasing_line_color=GREEN,
-        ),
-        row=1,
-        col=1,
+    render_stock_kline_panel(
+        code,
+        as_of_date=None,
+        bypass_proxy=bypass_proxy,
+        key_prefix=f"tr_{int(sel_row['id'])}",
+        focus_start=entry_date,
+        focus_end=exit_date or None,
+        height=470,
+        title_override=title,
     )
-
-    vol_colors = [RED if c >= o else GREEN for c, o in zip(kline["close"], kline["open"])]
-    fig_k.add_trace(
-        go.Bar(x=kline["date_lbl"], y=kline["amount"] / 1e8, name="成交额(亿)", marker_color=vol_colors, opacity=0.65),
-        row=2,
-        col=1,
-    )
-
-    sub_exec = exec_df[
-        (exec_df["code"].astype(str) == code)
-        & (exec_df["trade_date"].astype(str) >= str(kline["trade_date"].min()))
-        & (exec_df["trade_date"].astype(str) <= str(kline["trade_date"].max()))
-    ]
-    buys = sub_exec[sub_exec["side"] == "BUY"]
-    sells = sub_exec[sub_exec["side"] == "SELL"]
-    if not buys.empty:
-        fig_k.add_trace(
-            go.Scatter(
-                x=[date_to_lbl.get(str(d), "") for d in buys["trade_date"]],
-                y=buys["price"],
-                mode="markers+text",
-                name="买入 (B)",
-                text=["B"] * len(buys),
-                textposition="bottom center",
-                marker=dict(symbol="triangle-up", size=12, color="#facc15", line=dict(color="#111827", width=1)),
-            ),
-            row=1,
-            col=1,
-        )
-    if not sells.empty:
-        fig_k.add_trace(
-            go.Scatter(
-                x=[date_to_lbl.get(str(d), "") for d in sells["trade_date"]],
-                y=sells["price"],
-                mode="markers+text",
-                name="卖出 (S)",
-                text=["S"] * len(sells),
-                textposition="top center",
-                marker=dict(symbol="triangle-down", size=12, color=CYAN, line=dict(color="#111827", width=1)),
-            ),
-            row=1,
-            col=1,
-        )
-
-    apply_chart_layout(
-        fig_k,
-        title=f"{code} {sel_row['name']} 买卖点复盘 K 线 ({sel_row.get('entry_bs_diagnosis', '')} → {sel_row.get('exit_bs_diagnosis', '')})",
-        height=390,
-        xaxis_rangeslider_visible=False,
-    )
-    fig_k.update_xaxes(type="category")
-    fig_k.update_yaxes(title_text="价格", row=1, col=1)
-    fig_k.update_yaxes(title_text="成交(亿)", row=2, col=1)
-    st.plotly_chart(fig_k, use_container_width=True)
 
 
 def render_trades_tab() -> None:
@@ -142,7 +73,7 @@ def render_trades_tab() -> None:
     trips_df = load_round_trips()
     exec_df = load_trade_executions()
 
-    hist_stats = get_history_stats()
+    hist_stats = cached_history_stats(get_db_cache_fingerprint())
     if hist_stats["bar_count"] > 0:
         st.caption(
             f"🗄️ **DuckDB 历史底座**：已收录 **{hist_stats['stock_count']}** 只股票 / **{hist_stats['bar_count']:,}** 条日线 "
@@ -416,11 +347,9 @@ def render_trades_tab() -> None:
         int(r["id"]): f"#{int(r['id'])} | {fmt_date(str(r['entry_date']))} {r['code']} {r['name']} ({r['net_pnl']:+.0f}元 / {r['entry_emotion_phase']})"
         for _, r in trips_df.iterrows()
     }
-    sel_trip_id = st.selectbox("选择一笔回合查看 B/S K线并进行主观打标", options=trip_options, format_func=lambda i: trip_label_map[int(i)])
+    sel_trip_id = st.selectbox("选择一笔回合查看前复权 B/S K线并进行主观打标", options=trip_options, format_func=lambda i: trip_label_map[int(i)])
     sel_row = trips_df[trips_df["id"] == sel_trip_id].iloc[0]
-    if sel_row.get("_concept_list"):
-        st.caption(f"🏷️ **该股全部概念标签（可重叠）**：{'、'.join(sel_row['_concept_list'])}")
-    _render_trade_kline_bs(sel_row, exec_df)
+    _render_trade_kline_bs(sel_row)
 
     strategy_presets = ["", "1进2接力", "2进3接力", "高标龙头", "冰点低吸", "首阴反包", "主线首板", "分歧转一致", "其他"]
     mistake_presets = ["", "无明显失误", "高潮追高", "逆情绪硬顶", "退潮未止损", "卖飞", "打板炸板", "仓位过重"]

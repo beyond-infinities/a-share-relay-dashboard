@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -9,6 +12,7 @@ from src.config import load_local_config
 from src.db import clear_usage_events, list_synced_dates, load_usage_summary
 from src.history_store import get_dragon_stats, get_history_stats, load_f10_stats
 from src.history_sync import rebuild_historical_emotion
+from src.job_logger import JOB_TYPE_LABELS, load_persisted_job_logs
 from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult
 from src.sync import sync_trade_dates
 from src.trade_analytics import refresh_trade_round_trips
@@ -111,41 +115,134 @@ def _apply_sync_preset() -> None:
 
 @st.fragment(run_every=3)
 def _render_live_job_history() -> None:
-    """Live-updating background task log and history viewer inside Tab 8."""
+    """Live-updating background task card + persisted SQLite/JSONL job history & DB delta viewer."""
     mgr = get_sync_job_manager()
     history = mgr.get_history()
-    if not history:
-        st.caption("暂无后台异步任务执行记录。提交任意同步任务后，这里会实时滚动显示阶段日志与执行结果。")
+
+    if history:
+        latest = history[0]
+        with st.container(border=True):
+            badge = {"running": "⏳ 运行中", "completed": "✅ 已完成", "failed": "⚠️ 有异常"}.get(latest.status, latest.status)
+            type_lbl = JOB_TYPE_LABELS.get(latest.job_type, latest.job_type)
+            st.markdown(
+                f"**最新任务：{latest.title}** · `{type_lbl}` · `{badge}` · 启动 `{latest.started_at}` · 耗时 **{latest.elapsed_sec:.1f}s**"
+            )
+            if latest.updates_summary:
+                st.caption(f"📌 **本次更新摘要**：{latest.updates_summary}")
+            if latest.status == "running":
+                st.progress(latest.progress, text=f"{latest.stage} — {latest.detail}")
+            if latest.report and latest.report.steps:
+                for step in latest.report.steps:
+                    icon = "✅" if step.ok else "❌"
+                    t_tag = f" ({step.elapsed_sec:.1f}s)" if step.elapsed_sec > 0 else ""
+                    st.markdown(f"- {icon} **{step.stage}**{t_tag}：{step.summary}")
+                if latest.report.warnings:
+                    with st.expander(f"⚠️ 警告明细 ({len(latest.report.warnings)} 条)", expanded=False):
+                        for w in latest.report.warnings[:15]:
+                            st.write(f"- {w}")
+            if latest.logs:
+                with st.expander(f"📜 实时执行日志 ({len(latest.logs)} 行)", expanded=(latest.status == "running")):
+                    st.code("\n".join(latest.logs[-30:]), language="text")
+    else:
+        st.caption("暂无后台异步任务执行记录。提交任意同步任务或单股补齐后，这里会实时展示进度并持久化落盘。")
+
+    # Persisted job log history (survives app restarts; backed by SQLite sync_job_logs + monthly JSONL)
+    cfg = load_local_config()
+    st.markdown("**🗂️ 持久化任务历史与数据变更审计（重启不丢）**")
+    st.caption(f"📁 双落盘位置：SQLite `sync_job_logs` + 结构化 JSONL 目录 `{cfg.log_dir}`")
+
+    f1, f2, f3 = st.columns([1.2, 1.0, 1.0])
+    sel_type = f1.selectbox(
+        "按任务类型筛选",
+        options=["all", *list(JOB_TYPE_LABELS.keys())],
+        format_func=lambda k: "全部类型" if k == "all" else JOB_TYPE_LABELS.get(k, k),
+        key="log_filter_type",
+    )
+    sel_status = f2.selectbox(
+        "按状态筛选",
+        options=["all", "completed", "failed"],
+        format_func=lambda k: {"all": "全部状态", "completed": "✅ 已完成", "failed": "⚠️ 有异常"}[k],
+        key="log_filter_status",
+    )
+    log_limit = f3.selectbox("显示条数", options=[20, 50, 100], index=0, key="log_filter_limit")
+
+    persisted = load_persisted_job_logs(
+        limit=int(log_limit),
+        job_type=None if sel_type == "all" else sel_type,
+        status=None if sel_status == "all" else sel_status,
+    )
+    if not persisted:
+        st.info("当前筛选条件下暂无已落盘的历史任务日志。")
         return
 
-    latest = history[0]
-    with st.container(border=True):
-        badge = {"running": "⏳ 运行中", "completed": "✅ 已完成", "failed": "⚠️ 有异常"}.get(latest.status, latest.status)
-        st.markdown(
-            f"**最新任务：{latest.title}** · `{badge}` · 启动 `{latest.started_at}` · 耗时 **{latest.elapsed_sec:.1f}s**"
-        )
-        if latest.status == "running":
-            st.progress(latest.progress, text=f"{latest.stage} — {latest.detail}")
-        if latest.report and latest.report.steps:
-            for step in latest.report.steps:
-                icon = "✅" if step.ok else "❌"
-                st.markdown(f"- {icon} **{step.stage}**：{step.summary}")
-            if latest.report.warnings:
-                with st.expander(f"⚠️ 警告明细 ({len(latest.report.warnings)} 条)", expanded=False):
-                    for w in latest.report.warnings[:15]:
-                        st.write(f"- {w}")
-        if latest.logs:
-            with st.expander(f"📜 实时执行日志 ({len(latest.logs)} 行)", expanded=(latest.status == "running")):
-                st.code("\n".join(latest.logs[-25:]), language="text")
+    hist_rows = [
+        {
+            "任务ID": r.job_id,
+            "启动时间": r.started_at,
+            "类型": JOB_TYPE_LABELS.get(r.job_type, r.job_type),
+            "来源": r.trigger_source,
+            "任务名称": r.title,
+            "状态": "✅ 完成" if r.status == "completed" else "⚠️ 异常",
+            "耗时(s)": round(r.elapsed_sec, 1),
+            "本次数据更新摘要": r.updates_summary or "-",
+        }
+        for r in persisted
+    ]
+    st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
 
-    if len(history) > 1:
-        with st.expander(f"🗂️ 更早的后台任务记录 ({len(history) - 1} 条)", expanded=False):
-            for h in history[1:]:
-                b_ico = "✅" if h.status == "completed" else ("⏳" if h.status == "running" else "⚠️")
-                st.markdown(
-                    f"- {b_ico} **{h.title}** | `{h.started_at}` → `{h.finished_at or '运行中'}` | "
-                    f"耗时 {h.elapsed_sec:.1f}s | {h.detail}"
-                )
+    rec_map = {r.job_id: r for r in persisted}
+    sel_jid = st.selectbox(
+        "选择一条历史记录查看数据变更 Diff、分步指标与导出报告",
+        options=[r.job_id for r in persisted],
+        format_func=lambda jid: f"[{rec_map[jid].started_at}] {rec_map[jid].title} ({rec_map[jid].status} · {rec_map[jid].elapsed_sec:.1f}s)",
+        key="log_inspect_jid",
+    )
+    sel_rec = rec_map[sel_jid]
+    with st.expander(f"🔎 任务详情与变更明细：{sel_rec.title} (`{sel_rec.job_id}`)", expanded=False):
+        changes = sel_rec.db_delta.get("changes") if isinstance(sel_rec.db_delta, dict) else {}
+        if changes:
+            st.markdown("**📊 本次数据更新变更明细 (Before → After)**")
+            diff_rows = [
+                {
+                    "库指标": item.get("label", k),
+                    "执行前": str(item.get("before", "-")),
+                    "执行后": str(item.get("after", "-")),
+                    "变化": f"{item['delta']:+,}" if isinstance(item.get("delta"), int) else "已更新",
+                }
+                for k, item in changes.items()
+            ]
+            st.dataframe(pd.DataFrame(diff_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption(f"本次变更摘要：{sel_rec.updates_summary or '无库体量变化'}")
+
+        if sel_rec.steps:
+            st.markdown("**🧩 分步执行结果**")
+            for s in sel_rec.steps:
+                ico = "✅" if s.get("ok", True) else "❌"
+                t_s = f" ({float(s.get('elapsed_sec', 0)):.1f}s)" if s.get("elapsed_sec") else ""
+                st.markdown(f"- {ico} **{s.get('stage', '')}**{t_s}：{s.get('summary', '')}")
+
+        if sel_rec.logs:
+            st.markdown("**📜 原始执行日志**")
+            st.code("\n".join(sel_rec.logs), language="text")
+
+        ex1, ex2 = st.columns(2)
+        ex1.download_button(
+            "📥 导出结构化 JSON",
+            data=json.dumps(sel_rec.to_dict(), ensure_ascii=False, indent=2),
+            file_name=f"sync_job_{sel_rec.job_id}.json",
+            mime="application/json",
+            use_container_width=True,
+            key=f"dl_json_{sel_rec.job_id}",
+        )
+        ex2.download_button(
+            "📝 导出 Markdown 报告",
+            data=sel_rec.to_markdown(),
+            file_name=f"sync_job_{sel_rec.job_id}.md",
+            mime="text/markdown",
+            use_container_width=True,
+            key=f"dl_md_{sel_rec.job_id}",
+        )
 
 
 def _submit_async_feedback(ok: bool, info, action_tag: str) -> None:
@@ -354,7 +451,13 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
             refresh_trades=bool(refresh_trades),
         )
         title = _SYNC_PRESETS[preset_key]["label"].split(" (")[0]
-        ok, info = mgr.submit_pipeline(title, opts, bypass_proxy=bypass_proxy)
+        ok, info = mgr.submit_pipeline(
+            title,
+            opts,
+            bypass_proxy=bypass_proxy,
+            job_type="pipeline",
+            trigger_source=f"sync_center_{preset_key}",
+        )
         _submit_async_feedback(ok, info, f"pipeline_{preset_key}")
 
     st.divider()
@@ -382,6 +485,8 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     sync_5m=False,
                     refresh_trades=False,
                 ),
+                job_type="stage4",
+                trigger_source="sync_center_stage4",
             )
             _submit_async_feedback(ok, info, "stage4_wave_inc30")
 
@@ -407,6 +512,8 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     days_5m=int(standalone_5m_days),
                     refresh_trades=False,
                 ),
+                job_type="stage4",
+                trigger_source="sync_center_stage4",
             )
             _submit_async_feedback(ok, info, "stage4_sync_5m")
 
@@ -428,6 +535,8 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     sync_5m=False,
                     refresh_trades=False,
                 ),
+                job_type="stage4",
+                trigger_source="sync_center_stage4",
             )
             _submit_async_feedback(ok, info, "stage4_wave_full")
 
@@ -449,7 +558,13 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     warnings=list(res.warnings),
                 )
 
-            ok, info = mgr.submit_task(f"♻️ 刷新 {fmt_date(td_target)}", _run_refresh_day)
+            ok, info = mgr.submit_task(
+                f"♻️ 刷新 {fmt_date(td_target)}",
+                _run_refresh_day,
+                job_type="maintenance",
+                trigger_source="sync_center_maint",
+                params={"trade_date": td_target},
+            )
             _submit_async_feedback(ok, info, "maint_refresh_day")
 
     with b2:
@@ -465,7 +580,12 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     steps=[PipelineStepResult("重算3年大盘情绪", True, f"已重算 {days_cnt} 个交易日")]
                 )
 
-            ok, info = mgr.submit_task("📐 重算3年大盘情绪", _run_emo)
+            ok, info = mgr.submit_task(
+                "📐 重算3年大盘情绪",
+                _run_emo,
+                job_type="maintenance",
+                trigger_source="sync_center_maint",
+            )
             _submit_async_feedback(ok, info, "maint_rebuild_emotion")
 
     with b3:
@@ -481,7 +601,12 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     steps=[PipelineStepResult("刷新交割单归因", True, f"已刷新 {cnt} 笔交易回合")]
                 )
 
-            ok, info = mgr.submit_task("💼 刷新交割单归因", _run_tr)
+            ok, info = mgr.submit_task(
+                "💼 刷新交割单归因",
+                _run_tr,
+                job_type="maintenance",
+                trigger_source="sync_center_maint",
+            )
             _submit_async_feedback(ok, info, "maint_refresh_trades")
 
     st.divider()
@@ -584,5 +709,6 @@ def render_usage_and_settings_tab(bypass_proxy: bool) -> None:
         st.markdown(
             f"- **SQLite 路径**：`{cfg.market_db_path}`（存在：`{cfg.market_db_path.exists()}`）\n"
             f"- **DuckDB 路径**：`{cfg.history_db_path}`（存在：`{cfg.history_db_path.exists()}`）\n"
+            f"- **结构化任务日志目录**：`{cfg.log_dir}`（按月写入 `sync_jobs_YYYYMM.jsonl`）\n"
             "- **切换代理模式**：可随时展开左侧边栏 **「🔧 网络与本地库状态」** 勾选/取消 `直连模式 (绕过系统代理)`；如需修改永久默认值，请编辑根目录被 `.gitignore` 忽略的 `config.local.toml`（模板见 `config.local.example.toml`）。"
         )

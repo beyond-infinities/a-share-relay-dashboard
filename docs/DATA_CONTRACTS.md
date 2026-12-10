@@ -1,0 +1,146 @@
+# 数据结构、模型与接口契约手册 (DATA CONTRACTS)
+
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.10.0`**（2026-12-10）  
+> **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
+
+---
+
+## 1. SQLite (`data/market.db`, WAL 模式) — 全部 12 张表
+
+所有 `trade_date` 均统一为 8 位字符串 `YYYYMMDD`；6 位股票代码 `code` 统一零填充（如 `000158`）。默认路径由 `src/config.py::get_default_market_db_path()` 解析。
+
+| 表名 | 主键 / 唯一约束 | 写入模块 | 核心字段与业务语义 | 数据保护红线 |
+| :--- | :--- | :--- | :--- | :--- |
+| `daily_summary` | `PK (trade_date)` | `src/db.py` (`save_day_snapshot` / `update_daily_note`) | `zt_count`, `lianban_count`, `dt_count`, `zb_count`, `zb_rate`, `max_height`, `prev_zt_*`, `prev_lb_*`, `promo_1_to_2_rate`, `promo_2_to_3_rate`, `promo_lb_rate`, `sh_index_close`, `sh_index_pct`, `total_amount`, `emotion_score`, `emotion_phase`, `notes`, `synced_at` | **重抓覆盖时必须无条件保留用户 `notes`** |
+| `zt_pool` | `PK (trade_date, code)` | `src/db.py` | 当日涨停池：`name`, `pct_chg`, `close_price`, `amount`, `float_mv`, `total_mv`, `turnover_rate`, `seal_amount`, `first_seal_time`, `last_seal_time`, `bomb_count`, `limit_stat`, `lianban_count`, `industry` | 单副本按日替换 |
+| `prev_zt_pool` | `PK (trade_date, code)` | `src/db.py` | 昨日涨停今日表现：`yesterday_lianban`, `yesterday_seal_time`, `pct_chg`, `close_price`, `limit_up_price`, `turnover_rate`, `speed`, `amplitude`, `today_promoted`, `today_lianban`, `industry` | 单副本按日替换 |
+| `zb_pool` | `PK (trade_date, code)` | `src/db.py` | 当日炸板池：`pct_chg`, `close_price`, `limit_up_price`, `amount`, `turnover_rate`, `first_seal_time`, `bomb_count`, `limit_stat`, `amplitude`, `industry` | 东财仅留 30 天，本地永久留存 |
+| `dt_pool` | `PK (trade_date, code)` | `src/db.py` | 当日跌停池：`pct_chg`, `close_price`, `amount`, `turnover_rate`, `seal_amount`, `last_seal_time`, `board_amount`, `continuous_dt`, `open_count`, `industry` | 网络异常时禁止写 0 覆盖 |
+| `tier_promotions` | `PK (trade_date, from_tier)` | `src/db.py` | 4 级晋级漏斗（`from_tier` ∈ `{1,2,3,4}`）：`tier_label`, `from_count`, `promoted_count`, `promotion_rate`, `avg_pct`, `win_rate`, `promoted_stocks_json` | 按日由 `zt_pool` × `prev_zt_pool` 计算 |
+| `trade_executions` | `PK (id)`, `UNIQUE (exec_hash)` | `src/db.py` (`insert_trade_executions`) | 原始交割单成交流水：`exec_hash` (SHA-256 去重), `trade_date`, `trade_time`, `code`, `name`, `side` (`BUY`/`SELL`), `price`, `quantity`, `amount`, `commission`, `stamp_duty`, `transfer_fee`, `net_cash_flow`, `source`, `order_id`, `notes`, `imported_at` | **用户资产红线：任何同步不得删除或篡改** |
+| `trade_round_trips` | `PK (id)`, `UNIQUE (trip_key)` | `src/trade_analytics.py` -> `src/db.py` (`replace_round_trips`) | FIFO 撮合交易回合：`code`, `name`, `entry_date`, `exit_date`, `status` (`CLOSED`/`OPEN`), `buy_qty`, `sell_qty`, `avg_buy_price`, `avg_sell_price`, `buy_amount`, `sell_amount`, `total_fees`, `net_pnl`, `return_pct`, `holding_days`, `entry_emotion_*`, `entry_tier_label`, `entry_amount_ratio`, `entry_sector_rank`, `entry_bs_diagnosis`, `exit_bs_diagnosis`, `post_exit_3d_max_pct`, `strategy_tag`, `mistake_tag`, `review_note` | **重算归因时按 `trip_key` 严格保留主观 `strategy_tag` / `mistake_tag` / `review_note`** |
+| `strategy_runs` | `PK (run_id)` | `src/db.py` (`save_strategy_run`) | 已保存历史回测记录：`strategy_name`, `params_json`, `start_date`, `end_date`, `total_return_pct`, `win_rate`, `profit_factor`, `max_drawdown_pct`, `trade_count`, `equity_curve_json`, `created_at` | 只增不覆盖 |
+| `strategy_signals` | `PK (trade_date, strategy_name, code)` | `src/db.py` (`save_strategy_signals`) | 盘后策略探测信号：`name`, `signal_type`, `score`, `reason`, `notified`, `created_at` | 幂等 Upsert |
+| `ui_usage_events` | `PK (id)` | `src/db.py` (`record_usage_event`) | 纯本地频次埋点：`event_time`, `event_date`, `page_name`, `action_name`, `detail` | 100% 本地统计、失败静默兜底 |
+| `sync_job_logs` | `PK (job_id)` | `src/job_logger.py` (`persist_job_log`) | 后台/单步任务审计日志：`schema_version`, `job_type`, `trigger_source`, `title`, `status`, `started_at`, `finished_at`, `elapsed_sec`, `params_json`, `steps_json`, `updates_summary`, `db_delta_json`, `logs_json`, `warnings_json`, `errors_json`, `extra_json` | 敏感参数自动脱敏；与应用重启解耦持久化 |
+
+---
+
+## 2. DuckDB (`data/history.duckdb`) — 全部 14 张表
+
+所有连接必须经过 `src/history_store.py::get_history_connection()`（按文件路径 `threading.RLock` 串行化）。默认路径由 `src/config.py::get_default_history_db_path()` 解析。
+
+| 表名 | 主键 | 写入模块 | 核心字段与业务语义 | 性能与业务约束 |
+| :--- | :--- | :--- | :--- | :--- |
+| `stock_meta` | `PK (code)` | `src/history_sync.py` -> `upsert_stock_meta` | 全 A 股元数据：`bs_code`, `name`, `industry` (证监会行业), `board` (`MAIN`/`CHINEXT`/`STAR`/`BSE`), `limit_pct`, `updated_at` | 用于全局搜股目录与板块涨跌幅判定 |
+| `daily_bars` | `PK (trade_date, code)` | `src/history_sync.py` / `src/kline_engine.py` -> `upsert_daily_bars` | 3 年全市场**不复权**日线：`open`, `high`, `low`, `close`, `preclose`, `volume`, `amount`, `turnover`, `pct_chg`, `is_st`, `tradestatus`, `is_zt`, `is_dt`, `touched_zt`, `lianban_count` | **严格单副本不复权**（保涨跌停精确性）；前复权由 `preclose/prev_close` 链式实时还原 |
+| `sync_checkpoint` | `PK (code)` | `src/history_sync.py` / `src/kline_engine.py` | 个股断点续传位点：`last_synced_date`, `row_count`, `updated_at` | 单股补齐仅推进至实际拉取到的 `max_td` |
+| `hist_market_daily` | `PK (trade_date)` | `src/history_sync.py` (`rebuild_historical_emotion`) | 3 年重建全市场情绪：`zt_count`, `lianban_count`, `dt_count`, `zb_count`, `zb_rate`, `max_height`, `up_count`, `down_count`, `total_amount`, `amount_ma5`, `amount_ratio_ma5`, `prev_zt_avg_pct`, `prev_lb_avg_pct`, `prev_zt_win_rate`, `promo_1_to_2_rate`, `promo_2_to_3_rate`, `promo_lb_rate`, `emotion_score`, `emotion_phase`, `top_industries_json` | 供策略回测与交割单历史情绪匹配 |
+| `hist_industry_daily` | `PK (trade_date, industry)` | `src/history_sync.py` (`rebuild_historical_emotion`) | 3 年行业热度排名：`zt_count`, `lianban_count`, `max_height`, `avg_pct`, `total_amount`, `rank_by_zt` | 交割单与策略按证监会行业关联 |
+| `concept_meta` | `PK (concept_code)` | `src/concept_sync.py` / `src/history_store.py` | 概念板块元数据：`concept_name`, `member_count`, `is_noise`, `updated_at`（前缀 `CUSTOM_*` / `EM_*`） | **`CUSTOM_*` 置顶且永不被 F10 自动覆盖** |
+| `stock_concepts` | `PK (concept_code, code)` | `src/concept_sync.py` / `src/history_store.py` | 多对多概念标签映射：`concept_code`, `concept_name`, `code` | 标签自由重叠、底层行情不复制 |
+| `concept_daily` | `PK (trade_date, concept_code)` | `src/concept_sync.py` (`rebuild_concept_daily`) | 概念日度强度：`member_count`, `zt_count`, `zt_20cm_count`, `zt_10cm_count`, `has_resonance`, `lianban_count`, `max_height`, `zb_count`, `zb_rate`, `avg_pct`, `up_ratio`, `total_amount`, `rank_by_zt` | 支持 `incremental_days=30` 极速增量合并 |
+| `theme_waves` | `PK (wave_id)` | `src/theme_engine.py` (`build_theme_waves_and_dragons`) | 主线波段状态机：`concept_code`, `concept_name`, `launch_date`, `end_date`, `status` (`ACTIVE`/`ENDED`), `duration_days`, `sustained_3d`, `launch_score`, `has_launch_resonance`, `peak_zt_count`, `peak_max_height`, `divergence_dates_json` | 30 天活跃窗口增量合并保留完整历史 |
+| `dragon_candidates` | `PK (wave_id, trade_date, code)` | `src/theme_engine.py` | 波段 Top-3 剪枝核心龙头评分：`concept_code`, `concept_name`, `name`, `wave_day_num`, `cum_ret_since_launch`, `gain_rank_in_theme`, `lianban_count`, `is_divergence_day`, `daily_initiative_score`, `intraday_5m_score`, `total_dragon_score`, `evidence_tags`, `close_above_vwap`, `above_vwap_ratio`, `intraday_div_to_zt`, `first_mover_rank` | 展示时按「主线 × 龙头」平铺不裁剪 |
+| `bars_5m` | `PK (trade_date, bar_time, code)` | `src/theme_engine.py` (`sync_pruned_5m_bars`) | 仅分歧日剪枝核心标的 5 分钟 K 线：`open`, `high`, `low`, `close`, `volume`, `amount` | 仅拉取剪枝分歧日，严控库体积 |
+| `stock_f10_checkpoint` | `PK (code)` | `src/concept_sync.py` (`upsert_f10_stock_concepts`) | 个股 F10 打标缓存检查点：`tag_count`, `updated_at` | 避免重复抓取已打标股票 |
+| `index_daily_bars` | `PK (trade_date, index_code)` | `src/anomaly_monitor.py` (`sync_benchmark_indices`) | 4 条交易所监管基准指数收盘价：`sh000002`, `sz399107`, `sz399102`, `sh000688` + `close`, `pct_chg` | 腾讯主源 + 新浪兜底；兼作轻量交易日历 |
+| `recent_qfq_bars` | `PK (trade_date, code)` | `src/anomaly_monitor.py` (`sync_anomaly_candidates_qfq`) | 近 45 日高涨幅/连板候选股前复权收盘价：`trade_date`, `code`, `close` | 保障 15:35 盘后严重异动 0.00% 误差 |
+
+---
+
+## 3. 本地结构化文件契约（均被 `.gitignore` 忽略）
+
+### 3.1 `config.local.toml`（模板见 `config.local.example.toml`）
+- `[paths]`：`repo_root`、`venv_python`、`system_python`、`data_dir`、`market_db`、`history_db`、`log_dir`（默认 `<data_dir>/logs`）、`forbidden_legacy_paths`
+- `[network]`：`bypass_proxy`（bool，默认 `true`）、`git_push_proxy`
+- `[git]`：`safe_directory`、`remote_name`、`default_branch`
+- `[notifications]`：`webhook_url`（日志与终端诊断必须脱敏）
+
+### 3.2 结构化任务日志 `<log_dir>/sync_jobs_YYYYMM.jsonl`（`schema_version: 1`）
+每条完成/失败任务追加一行 UTF-8 JSON，键结构与 `JobLogRecord.to_dict()` 一一对应：
+```json
+{
+  "schema_version": 1,
+  "job_id": "a1b2c3d4e5",
+  "job_type": "pipeline | stage4 | single_stock_kline | custom_theme | maintenance",
+  "trigger_source": "sidebar_quick_sync | sync_center_* | kline_viewer | custom_themes | cli",
+  "title": "⚡ 每日盘后快同步",
+  "status": "completed | failed",
+  "started_at": "YYYY-MM-DD HH:MM:SS",
+  "finished_at": "YYYY-MM-DD HH:MM:SS",
+  "elapsed_sec": 12.4,
+  "params": {},
+  "steps": [{"stage": "...", "ok": true, "summary": "...", "warnings": [], "metrics": {}, "elapsed_sec": 1.2}],
+  "updates_summary": "盘后库最新日 20261209→20261210 | 历史日线条数 +5,120",
+  "db_delta": {
+    "changes": {"metric_key": {"label": "...", "before": 0, "after": 1, "delta": 1}},
+    "updated_entities": {"synced_dates": [], "updated_codes": [], "updated_tables": []},
+    "step_metrics": {}
+  },
+  "logs": ["[15:36:01] ..."],
+  "warnings": [],
+  "errors": [],
+  "extra": {}
+}
+```
+> 扩展约定：新增非破坏性字段时优先放入 `extra` 或以带默认值的可选字段加入并保持 `schema_version = 1`；若发生破坏性结构变更，必须递增 `LOG_SCHEMA_VERSION` 并提供 `JobLogRecord.from_dict()` 向后兼容解析。
+
+---
+
+## 4. 核心 Python 数据模型 (`@dataclass`) 清单
+
+| 模型名 | 定义位置 | 核心字段与职责 |
+| :--- | :--- | :--- |
+| `LocalConfig` | `src/config.py` | `repo_root`, `venv_python`, `data_dir`, `market_db_path`, `history_db_path`, `log_dir`, `forbidden_legacy_paths`, `bypass_proxy`, `git_push_proxy`, `git_safe_directory`, `git_remote_name`, `git_default_branch`, `webhook_url`, `config_file`, `config_loaded` |
+| `SyncResult` | `src/sync.py` | `synced_dates`, `skipped_dates`, `warnings`（盘后 EOD 同步返回） |
+| `HistorySyncReport` | `src/history_sync.py` | `total_stocks`, `synced_stocks`, `skipped_stocks`, `bars_written`, `rebuilt_days`, `errors` |
+| `ConceptSyncReport` | `src/concept_sync.py` | `total_boards`, `synced_boards`, `skipped_noise`, `skipped_cached`, `total_links`, `rebuilt_rows`, `errors` |
+| `Sync5mReport` | `src/theme_engine.py` | `target_pairs`, `unique_stocks`, `bars_written`, `rescored_rows`, `errors` |
+| `AnomalyScanResult` | `src/anomaly_monitor.py` | `as_of_date`, `duckdb_max_date`, `qfq_max_date`, `blended_dates`, `has_index_data`, `scanned_stocks`, `near_10d_count`, `triggered_10d_count`, `near_30d_count`, `triggered_30d_count`, `zt_tomorrow_trigger_count`, `alerts_df`, `badge_map` |
+| `StockKlineBundle` | `src/kline_engine.py` | `code`, `name`, `industry`, `board`, `limit_pct`, `bars`, `local_max_date`, `data_max_date`, `as_of_date`, `missing_trade_days`, `live_bar_used`, `freshness_note`, `concept_tags`, `anomaly_info`, `waves`, `executions`, `round_trips` |
+| `ImportParseResult` | `src/trade_importer.py` | `records`, `skipped_rows`, `warnings`, `detected_columns` |
+| `ParamSpec` | `src/strategy_engine.py` | `name`, `label`, `kind`, `default`, `min_val`, `max_val`, `step`, `help_text` |
+| `BacktestConfig` | `src/strategy_engine.py` | `start_date`, `end_date`, `initial_capital`, `max_positions`, `entry_mode`, `exit_mode`, `hold_days`, `keep_holding_if_zt`, `max_open_gap_pct`, `commission_rate`, `min_commission`, `stamp_duty_rate`, `slippage_bps` |
+| `BacktestResult` | `src/strategy_engine.py` | `strategy_name`, `strategy_title`, `params`, `config`, `metrics`, `equity_curve`, `trades`, `skipped_signals` |
+| `PipelineOptions` | `src/pipeline.py` | `sync_eod`, `eod_days`, `eod_force`, `history_mode`, `history_years`, `sync_concepts`, `concept_lookback_days`, `concept_force`, `concept_workers`, `rebuild_waves`, `wave_mode`, `wave_incremental_days`, `sync_5m`, `days_5m`, `refresh_trades` |
+| `PipelineStepResult` | `src/pipeline.py` | `stage`, `ok`, `summary`, `warnings`, `metrics`, `elapsed_sec` |
+| `PipelineReport` | `src/pipeline.py` | `steps`, `warnings`, `errors`, `@property all_ok` |
+| `SyncJobSnapshot` | `src/sync_jobs.py` | `job_id`, `title`, `status`, `stage`, `progress`, `detail`, `logs`, `started_at`, `finished_at`, `elapsed_sec`, `report`, `error`, `job_type`, `trigger_source`, `params`, `updates_summary`, `db_delta`, `extra` |
+| `JobLogRecord` | `src/job_logger.py` | `job_id`, `title`, `status`, `started_at`, `schema_version`, `job_type`, `trigger_source`, `finished_at`, `elapsed_sec`, `params`, `steps`, `updates_summary`, `db_delta`, `logs`, `warnings`, `errors`, `extra` |
+
+---
+
+## 5. 外部数据源与核心内部接口契约
+
+### 5.1 合规零成本外部数据源接口
+| 用途 | 接口 / 端点 | 消费模块 | 限流与防御约束 |
+| :--- | :--- | :--- | :--- |
+| 交易日历 | `ak.calendar_trade_date_hist_sina()` | `src/fetcher.py` | 需截断 `d <= today` 且 `09:30` 前不含当日 |
+| 涨停/昨涨/炸板/跌停池 | `ak.stock_zt_pool*_em(date)` (东财 `push2ex`) | `src/fetcher.py` | 校验 `_verify_eastmoney_qdate()`；`zb`/`dt` 仅支持近 30 天；空跌停池捕 `TypeError` |
+| 大盘与 4 条监管基准指数 | 主源 `ak.index_zh_daily_tx` / 兜底 `ak.index_zh_daily_sina` | `src/fetcher.py`, `src/anomaly_monitor.py` | 禁用 `push2his`；对标 `sh000002`/`sz399107`/`sz399102`/`sh000688` |
+| 历史日线 / 前复权 / 5m 线 | Baostock `query_history_k_data_plus` (`adjustflag='3'/'2'`, `frequency='d'/'5'`) | `src/history_sync.py`, `src/theme_engine.py`, `src/anomaly_monitor.py`, `src/kline_engine.py` | 必须设 `socket.setdefaulttimeout(15-20s)` 并在 `finally` 恢复 + `bs.logout()` |
+| 当日实时收盘/单股 OHLCV | `https://qt.gtimg.cn/q={sh/sz}{code}` | `src/anomaly_monitor.py`, `src/kline_engine.py` | 独立 `requests.Session()`（`trust_env = not bypass_proxy`）；K 线严格仅在 `len(missing_days)==1` 触发，超时 `(1.5, 2.5)` |
+| 现代概念多标签 | `emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax` | `src/concept_sync.py` | 仅取 `IS_PRECISE is not None`；禁用 `push2` 概念分页 |
+
+### 5.2 核心跨模块公开接口约定
+- **K 线单连接聚合读**：`src/history_store.py::load_stock_kline_duckdb_payload(code, benchmark_index=...)` → `src/kline_engine.py::load_stock_kline_bundle(...)` → `ui/common.py::cached_stock_kline_bundle(..., db_fp)` → `ui/stock_viewer.py::render_stock_kline_panel(...)`
+- **异动监管扫描**：`src/anomaly_monitor.py::scan_market_severe_anomalies(...)` → `ui/common.py::cached_scan_severe_anomalies(..., db_fp)`（高标/连板页共享指纹缓存）
+- **后台异步任务与审计日志**：`ui/common.py::get_sync_job_manager()` → `SyncJobManager.submit_pipeline(...)` / `submit_task(...)` → `src/job_logger.py::persist_job_log(...)`（SQLite + JSONL）
+- **UI 导航单一事实来源**：`ui/common.py::WORKSPACE_NAV`、`VIEW_LABELS`、`PAGE_TOC_MAP` 与 `app.py` 路由、`ui/tab_*.py` 签名由 `tests/test_ui_navigation.py` 强校验。
+
+---
+
+## 6. Contract Changelog（契约变更留痕）
+
+| 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
+| :--- | :--- | :--- | :--- |
+| `v1.10.0` | 2026-12-10 | SQLite / Config / Models / Perf APIs | **新增** SQLite 表 `sync_job_logs` 及按月文件契约 `data/logs/sync_jobs_YYYYMM.jsonl` (`schema_version=1`)；**新增** `JobLogRecord` 模型与 `src/job_logger.py`；**扩展** `LocalConfig.log_dir`、`PipelineStepResult(metrics, elapsed_sec)`、`SyncJobSnapshot(job_type, trigger_source, params, updates_summary, db_delta, extra)`；**新增**单连接批量读接口 `load_stock_kline_duckdb_payload()`、`load_stocks_preclose_on_date()` 与 `ui/common.py` WAL 指纹缓存层；**建立**本文档及 `tests/test_contracts.py` 自动化防漂移守卫。 |
+| `v1.9.0` | 2026-12-10 | Models / K-Line APIs | **新增** `src/kline_engine.py`（`StockKlineBundle`、`compute_qfq_bars_and_mas`、`sync_single_stock_recent_bars`、`load_stock_kline_bundle`）与 `ui/stock_viewer.py`；**新增** `load_stock_search_catalog`、`load_stock_meta_one`、`load_stock_dragon_waves`、`load_recent_market_trade_dates`；**扩展** `load_stock_kline()` 返回 `tradestatus`。 |
+| `v1.8.0` | 2026-12-10 | UI Navigation Contract | **确立** `ui/common.py::WORKSPACE_NAV`（4 工作区 × 11 子视图）与 `PAGE_TOC_MAP` 契约，引入 `tests/test_ui_navigation.py` 入口签名与锚点守卫。 |
+| `v1.7.1–v1.7.2` | 2026-12-10 | Local Config Contract | **新增** `src/config.py::LocalConfig` 与 `config.local.example.toml` 契约及 `python -m src.config` 脱敏诊断 CLI。 |
+| `v1.7.0` | 2026-12-09 | DuckDB / Anomaly Models | **新增** DuckDB 表 `index_daily_bars`、`recent_qfq_bars` 及 `AnomalyScanResult`。 |
+| `v1.6.0` | 2026-12-09 | SQLite / Async Models | **新增** SQLite 表 `ui_usage_events`、`SyncJobSnapshot` 与 `SyncJobManager`。 |
+| `v1.4.0–v1.5.0` | 2026-12-08 | DuckDB / Pipeline Models | **新增** DuckDB 表 `concept_meta`、`stock_concepts`、`concept_daily`、`theme_waves`、`dragon_candidates`、`bars_5m`、`stock_f10_checkpoint` 及 `ConceptSyncReport`、`Sync5mReport`、`PipelineOptions`、`PipelineStepResult`、`PipelineReport`。 |
+| `v1.1.0–v1.3.0` | 2026-12-08 | SQLite / DuckDB / Trade & Strategy | **新增** SQLite 表 `trade_executions`、`trade_round_trips`、`strategy_runs`、`strategy_signals`；**新增** DuckDB 底座 `stock_meta`、`daily_bars`、`sync_checkpoint`、`hist_market_daily`、`hist_industry_daily` 及 `ImportParseResult`、`HistorySyncReport`、`ParamSpec`、`BacktestConfig`、`BacktestResult`。 |
+| `v1.0.0` | 2026-12-01 | Initial SQLite Schema | **初始化** 6 张核心盘后表（`daily_summary`、`zt_pool`、`prev_zt_pool`、`zb_pool`、`dt_pool`、`tier_promotions`）与 `SyncResult`。 |

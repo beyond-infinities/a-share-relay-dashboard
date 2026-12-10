@@ -19,17 +19,20 @@ from ui.common import (
     RED,
     apply_chart_layout,
     attach_concept_tags,
+    cached_history_stats,
     fmt_date,
+    get_db_cache_fingerprint,
     render_section_anchor,
     track_action,
 )
+from ui.stock_viewer import handle_dataframe_stock_select
 
 
 def render_strategy_tab() -> None:
     """Render Tab 6: Python cross-sectional Strategy Lab (Make / Test / EOD Probe + Webhook)."""
     render_section_anchor("st-config")
     st.subheader("🧪 策略回测实验室与盘后信号探测 (Make → Test → Probe)")
-    hist_stats = get_history_stats()
+    hist_stats = cached_history_stats(get_db_cache_fingerprint())
     if not hist_stats["exists"] or hist_stats["rebuilt_days"] < 5:
         st.warning(
             "策略回测需要全市场历史底座 (`data/history.duckdb`)。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「全市场历史日线底座」完成拉取与情绪重建。"
@@ -192,12 +195,12 @@ def render_strategy_tab() -> None:
 
         trades_df = bt_res.trades
         if not trades_df.empty:
-            with st.expander(f"📋 回测逐笔成交明细 ({len(trades_df)} 笔)", expanded=False):
-                t_show = attach_concept_tags(trades_df, max_tags=4)
+            with st.expander(f"📋 回测逐笔成交明细 ({len(trades_df)} 笔) — 点击任意行看前复权 K 线", expanded=False):
+                t_show = attach_concept_tags(trades_df, max_tags=4).reset_index(drop=True)
                 t_show["信号日"] = t_show["signal_date"].apply(fmt_date)
                 t_show["买入日"] = t_show["entry_date"].apply(fmt_date)
                 t_show["卖出日"] = t_show["exit_date"].apply(fmt_date)
-                st.dataframe(
+                ev_bt = st.dataframe(
                     t_show[
                         ["code", "name", "concept_tags", "信号日", "买入日", "卖出日", "entry_price", "exit_price", "holding_days", "net_pnl", "return_pct", "entry_emotion_phase", "entry_sector_rank", "reason"]
                     ].rename(
@@ -218,6 +221,15 @@ def render_strategy_tab() -> None:
                     use_container_width=True,
                     hide_index=True,
                     column_config=PINNED_STOCK_COLS,
+                    key="tbl_strat_bt_trades",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                handle_dataframe_stock_select(
+                    ev_bt,
+                    t_show,
+                    table_key="tbl_strat_bt_trades",
+                    source="🧪 策略实验室",
                 )
 
     probe_res = st.session_state.get("last_probe_result")
@@ -236,9 +248,10 @@ def render_strategy_tab() -> None:
         if p_df.empty:
             st.info("该交易日未触发符合策略参数的候选标的。")
         else:
-            p_view = attach_concept_tags(p_df, max_tags=5)
+            st.caption("💡 点击任意候选股行即可弹出 1280px 前复权日 K 线查看器（含 MA3/5/7/20/30/250 与压线位）。")
+            p_view = attach_concept_tags(p_df, max_tags=5).reset_index(drop=True)
             p_view["成交(亿)"] = (pd.to_numeric(p_view["amount"], errors="coerce") / 1e8).round(2)
-            st.dataframe(
+            ev_pr = st.dataframe(
                 p_view[
                     ["code", "name", "industry", "concept_tags", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "成交(亿)", "score", "reason"]
                 ].rename(
@@ -259,6 +272,15 @@ def render_strategy_tab() -> None:
                 use_container_width=True,
                 hide_index=True,
                 column_config=PINNED_STOCK_COLS,
+                key="tbl_strat_probe",
+                on_select="rerun",
+                selection_mode="single-row",
+            )
+            handle_dataframe_stock_select(
+                ev_pr,
+                p_view,
+                table_key="tbl_strat_probe",
+                source="🧪 策略实验室",
             )
 
         md_msg = format_probe_markdown(p_td, probe_res["strategy_title"], p_mkt, p_df)

@@ -70,3 +70,18 @@
   2. 保留顶部 **当日 6 张大盘 KPI 卡片全站常驻**，确保在看题材龙头、复盘交割单或做策略研究时始终保持大盘温度锚点；
   3. 拆出独立子视图 `🚨 严重异动`（同时在 `🔥 连板梯队` 保持 `监管预警` 徽章联动）、`📌 精选题材库`（统一归入 `🐉 题材与龙头`）与 `📊 使用频次与设置`；将侧边栏低频代理设置与库状态收纳进默认折叠条；
   4. 新增 `tests/test_ui_navigation.py` 自动化守护 `WORKSPACE_NAV`、`PAGE_TOC_MAP`、`ui/tab_*.py` 锚点与 `app.py` 路由的一致性。
+
+## ADR-013：零冗余表本地链式前复权 K 线引擎 + 混合单股实时补齐 + `@st.dialog` 1280px 宽屏局部重跑查看器
+- **背景**：盘后复盘在「连板梯队 / 严重异动 / 龙头雷达 / 今日题材 / 策略实验室 / 交割单」6 大高频页均需随时查看个股前复权日 K 线与 `MA3/5/7/20/30/250` 均线位置；若在 DuckDB 再存一份全市场 3 年前复权表会导致双倍磁盘膨胀且同步翻倍；若采用独立页面跳转又会打断梯队/龙头对比节奏。
+- **决策**：
+  1. **零冗余表精确本地前复权 (`src/kline_engine.py`)**：直接基于 DuckDB 现有 3 年不复权 `daily_bars` 的除权参考价 `preclose[t] / close[t-1]` 反向累乘还原全量前复权 OHLC 与每日 `qfq_factor`（实测与 Baostock `adjustflag='2'` 误差 `≤ 1e-6`），在切片展示前先基于完整 3 年序列计算 `MA3/5/7/20/30/250`，并按 `qfq_factor` 自动折算历史交割单 `B/S` 点纵坐标（Hover 保留原始真实成交价）；
+  2. **混合按需最新日线补齐**：仅缺 1 个交易日（15:35–17:30 窗口）时自动通过 `qt.gtimg.cn` 单股快照（~0.1s、零 WAF、120s 内存缓存）融合当日完整 OHLCV；缺多日时绝不拼接跨日跳空假 K 线，而是显式标注 `K线数据日` 并提供「⚡ 一键补齐该股近 20 日线」（单股直连 Baostock 写回 `daily_bars`，不拉全市场行业表，~0.5s 完成）；
+  3. **全站统一宽屏弹窗 + 原地内嵌 (`ui/stock_viewer.py`)**：依托 Streamlit 1.68 `@st.dialog(width="large", position="center")` 原生 `@st.fragment` 局部重跑能力，在弹窗内切换周期与均线不触发主页面重跑；通过 `resolve_dataframe_row_selection_trigger` 按表去重记忆防关闭后误重弹，并在 `💼 交割单归因` 原地内嵌复用同一组件。
+
+## ADR-014：WAL 文件指纹缓存 + 双落盘审计日志 + 自动化契约防漂移 + 渐进式开源 UI 演进路线
+- **背景**：(1) `v1.9.0` 实测发现点击股票行弹出 K 线时体感耗时 5–12 秒（主因系 `scan_market_severe_anomalies` 无缓存重跑 4.5s + `missing_days <= 1` 误触发 6s 网络请求 + 单股重复开关 DuckDB 7 次）；(2) 同步任务日志仅驻留内存，重启即丢且缺乏结构化数据变更审计；(3) 长期迭代中表结构、Dataclass 与接口缺乏单一事实来源与强制防漂移约束；(4) 需要明确后续 UI 美化的开源选型路线而不盲目重写前端。
+- **决策**：
+  1. **WAL 文件指纹自动失效缓存 + 单连接批量读**：在 `ui/common.py` 引入 `get_db_cache_fingerprint()`（读取 `market.db(+wal)` 与 `history.duckdb(+wal)` 的 `mtime_ns + size` + 手动版本号），缓存侧边栏统计、严重异动扫描与单股 K 线 Bundle；同步将单股 K 线 6 个查询合并为 `load_stock_kline_duckdb_payload()` 单连接读，并将异动 SQL 预筛收紧为当前态 `arg_max(close, trade_date)/MIN(close)`，点击看图耗时降至 `< 150–220 ms`；
+  2. **SQLite + 按月 JSONL 双落盘任务日志 (`src/job_logger.py`)**：每次任务执行前后自动抓双库轻量快照算 `db_delta`（Before → After），同时写入 `sync_job_logs`（供前端重启恢复与筛选）与 `<log_dir>/sync_jobs_YYYYMM.jsonl`（带 `schema_version=1` 与 `extra` 扩展区，敏感字段自动脱敏）；
+  3. **单一事实来源契约 + 自动规则 + 测试拦截**：新增 [docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md)、`.agents/rules/dev-standards-and-contracts.md` (`trigger: always_on`) 与 `tests/test_contracts.py`，确保所有真实数据表与核心 Dataclass 100% 留痕同步；
+  4. **UI 开源框架分阶段演进（体验优化、暂不重写）**：近期首选在现有 Streamlit 架构内嵌入 **TradingView Lightweight Charts (Apache 2.0)**（Canvas 金融级 K 线）配合轻量组件美化（`streamlit-shadcn-ui` / `streamlit-aggrid`）；若后续 Streamlit 重跑模型确成核心瓶颈，再按顺序评估纯 Python **NiceGUI (MIT)** 或 **FastAPI + React + shadcn/ui**。

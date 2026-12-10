@@ -264,6 +264,29 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_ui_usage_date ON ui_usage_events(event_date);
             CREATE INDEX IF NOT EXISTS idx_ui_usage_page ON ui_usage_events(page_name, action_name);
+
+            CREATE TABLE IF NOT EXISTS sync_job_logs (
+                job_id TEXT PRIMARY KEY,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                job_type TEXT NOT NULL DEFAULT 'pipeline',
+                trigger_source TEXT NOT NULL DEFAULT 'ui',
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                elapsed_sec REAL NOT NULL DEFAULT 0.0,
+                params_json TEXT NOT NULL DEFAULT '{}',
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                updates_summary TEXT NOT NULL DEFAULT '',
+                db_delta_json TEXT NOT NULL DEFAULT '{}',
+                logs_json TEXT NOT NULL DEFAULT '[]',
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                errors_json TEXT NOT NULL DEFAULT '[]',
+                extra_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sync_job_logs_started ON sync_job_logs(started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sync_job_logs_type_status ON sync_job_logs(job_type, status);
             """
         )
         # Safe additive schema migration for existing market.db files (preserves all user trades)
