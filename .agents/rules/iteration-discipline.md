@@ -17,13 +17,13 @@ Before running local commands, inspecting local databases, or running Git operat
    - `[git].safe_directory`, `[git].remote_name`, `[git].default_branch`
 3. Keep personal/machine-local DB snapshots (sync dates, personal trade counts, DuckDB row counts, real-stock calibration figures) strictly in gitignored `STATUS.local.md` — NEVER write them into `STATUS.md` or other tracked docs.
 
-## 2. Tiered Living-Document Maintenance
+## 2. Tiered Living-Document Maintenance (Automatic Before Every Milestone Commit)
 
-To keep long-term project memory accurate without noisy boilerplate, apply these exact triggers at the end of a task:
+To keep long-term project memory accurate without waiting for user reminders, proactively apply these exact triggers before wrapping up any milestone or commit:
 
-1. **`STATUS.md` (Always on feature/version milestone)**: Update version badge, public capabilities, automated test count, and deferred backlog whenever a feature or version bump ships. Also append the concise row to `docs/DEVELOPER_CONTEXT.md` Section 9 (and update `docs/USER_GUIDE.md` if user-facing UI changed). Update local DB numbers only in gitignored `STATUS.local.md`.
-2. **`docs/PITFALLS.md` (Always on real bug/trap)**: Whenever you hit and resolve a non-trivial external-API quirk, rate limit, concurrency lock, Windows/PowerShell/proxy bug, or numerical edge case, append a concise entry (Symptom → Root Cause → Proven Fix) without hardcoding machine-local paths or ports.
-3. **`DECISIONS.md` (Only on significant ADR trade-offs)**: Append a numbered `ADR-NNN` entry ONLY when making an enduring architectural, schema, data-source, or financial-methodology trade-off (skip for minor CSS tweaks or typo fixes).
+1. **`STATUS.md` & Iteration Log (Always on feature/version milestone)**: Update version badge, public capabilities, automated test count, and deferred backlog whenever a feature or version bump ships. Always append a concise row to `docs/DEVELOPER_CONTEXT.md` Section 9 (and update `docs/USER_GUIDE.md` / `README.md` / `docs/ROADMAP.md` when user-facing UI or priorities change). Update local DB numbers only in gitignored `STATUS.local.md`.
+2. **`docs/PITFALLS.md` (Always on real bug/trap/engineering lesson)**: Whenever you hit and resolve a non-trivial external-API quirk, rate limit, concurrency lock, UI/layout/testing trap, Windows/PowerShell/proxy bug, or numerical edge case, proactively append a concise entry (Symptom → Root Cause → Proven Fix) without hardcoding machine-local paths or ports.
+3. **`DECISIONS.md` (Only on significant ADR trade-offs)**: Proactively append a numbered `ADR-NNN` entry whenever making an enduring architectural, IA/layout, schema, data-source, or financial-methodology trade-off (skip for minor CSS tweaks or typo fixes).
 
 ## 3. Verification Baseline Before Claiming Done
 

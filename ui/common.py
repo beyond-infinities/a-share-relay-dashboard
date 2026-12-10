@@ -22,47 +22,86 @@ PINNED_STOCK_COLS = {
     "名称": st.column_config.TextColumn("名称", pinned=True),
 }
 
+WORKSPACE_NAV: dict[str, list[tuple[str, str]]] = {
+    "📊 每日盘后复盘": [
+        ("relay", "🔥 连板梯队"),
+        ("anomaly", "🚨 严重异动"),
+        ("emotion", "🌡️ 情绪周期"),
+        ("journal", "📋 简报与笔记"),
+    ],
+    "🐉 题材与龙头": [
+        ("dragon_radar", "🐉 主线龙头雷达"),
+        ("theme_rotation", "🧭 今日题材轮动"),
+        ("custom_themes", "📌 精选题材库"),
+    ],
+    "💼 实盘与策略": [
+        ("trades", "💼 交割单归因"),
+        ("strategy", "🧪 策略实验室"),
+    ],
+    "⚙️ 数据与系统": [
+        ("sync_center", "🔄 数据同步与任务"),
+        ("usage_settings", "📊 使用频次与设置"),
+    ],
+}
+
+VIEW_LABELS: dict[str, str] = {
+    view_id: view_label
+    for views in WORKSPACE_NAV.values()
+    for view_id, view_label in views
+}
+
 PAGE_TOC_MAP: dict[str, list[tuple[str, str]]] = {
-    "🔥 连板梯队与接力台": [
+    "relay": [
         ("relay-funnel", "1️⃣ 梯队晋级漏斗"),
         ("relay-ladder", "2️⃣ 今日连板梯队墙"),
         ("relay-risk", "3️⃣ 高标断板与炸板跌停"),
-        ("relay-anomaly", "4️⃣ 严重异动监管预警"),
     ],
-    "🌡️ 情绪周期与冰点监控": [
+    "anomaly": [
+        ("anom-kpi", "📊 异动监控指标与筛选"),
+        ("anom-table", "🚨 严重异动与 T+1~T+5 表"),
+        ("anom-chart", "📉 单股 5 日压异动释放曲线"),
+    ],
+    "emotion": [
         ("emo-score", "📈 情绪评分 vs 上证指数"),
         ("emo-breadth", "📊 涨跌停广度与溢价"),
         ("emo-table", "📋 历史日度对比表"),
     ],
-    "🧭 题材梯队与轮动": [
-        ("theme-charts", "📊 今日Top15与10日热力图"),
+    "journal": [
+        ("journal-brief", "📋 系统盘后简报（飞书复制）"),
+        ("journal-note", "📝 本地复盘笔记与预案"),
+    ],
+    "dragon_radar": [
+        ("dr-waves", "1️⃣ 主线概念波段榜"),
+        ("dr-scorecard", "2️⃣ 多题材龙头评分卡"),
+        ("dr-5m", "⏱️ 5 分钟分时与 VWAP"),
+    ],
+    "theme_rotation": [
+        ("theme-charts", "📊 今日 Top15 与 10 日热力图"),
         ("theme-drill", "🔎 按标签查看涨停明细"),
     ],
-    "📝 每日复盘笔记": [
-        ("journal-main", "📋 盘后简报与复盘笔记"),
+    "custom_themes": [
+        ("ct-editor", "📥 导入/编辑精选题材"),
+        ("ct-list", "📚 已入库精选题材清单"),
     ],
-    "💼 交割单与交易归因": [
+    "trades": [
         ("tr-import", "📥 导入交割单与录入"),
         ("tr-kpi", "📊 核心绩效与盈亏归因"),
-        ("tr-review", "🎯 逐笔回合与B/S K线"),
+        ("tr-review", "🎯 逐笔回合与 B/S K 线"),
     ],
-    "🧪 策略回测与信号探测": [
+    "strategy": [
         ("st-config", "⚙️ 策略选型与回测参数"),
         ("st-bt-report", "📊 历史回测报告"),
         ("st-probe", "📡 盘后信号探测与推送"),
     ],
-    "🐉 主线题材与龙头雷达": [
-        ("dr-custom", "📌 自定义精选题材库"),
-        ("dr-waves", "1️⃣ 主线概念波段榜"),
-        ("dr-scorecard", "2️⃣ 多题材龙头评分卡"),
-        ("dr-5m", "⏱️ 5分钟分时与VWAP"),
-    ],
-    "⚙️ 数据同步中心": [
+    "sync_center": [
         ("sync-health", "🩺 本地数据健康总览"),
         ("sync-pipeline", "1️⃣ 统一异步流水线"),
         ("sync-stage4", "2️⃣ 第四步独立异步专区"),
         ("sync-logs", "3️⃣ 后台任务实时日志"),
-        ("sync-usage", "4️⃣ 本地使用频次统计"),
+    ],
+    "usage_settings": [
+        ("sys-usage", "📊 本地使用频次统计"),
+        ("sys-config", "🔧 本机配置与网络环境"),
     ],
 }
 
@@ -72,9 +111,9 @@ def render_section_anchor(anchor_id: str) -> None:
     st.markdown(f"<div id='{anchor_id}' class='toc-anchor'></div>", unsafe_allow_html=True)
 
 
-def render_sidebar_toc(active_page: str) -> None:
+def render_sidebar_toc(active_view_id: str) -> None:
     """Render clickable same-page section index links inside the left sidebar."""
-    sections = PAGE_TOC_MAP.get(active_page, [])
+    sections = PAGE_TOC_MAP.get(active_view_id, [])
     st.markdown("**📌 当前页目录索引**")
     links_html = ["<a class='toc-link' href='#page-top' target='_self'>⬆️ 回到页面顶部</a>"]
     for anchor_id, label in sections:

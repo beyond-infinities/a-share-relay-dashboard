@@ -52,7 +52,7 @@ def _render_trade_kline_bs(sel_row: pd.Series, exec_df: pd.DataFrame) -> None:
 
     kline = load_stock_kline(code, start_date=start_dt, end_date=end_dt)
     if kline.empty:
-        st.caption("📉 尚未拉取该股历史日线。请前往 **「⚙️ 数据同步中心」** 勾选「交割单个股日线」或「全市场历史日线」同步后即可查看 B/S 买卖点 K 线图。")
+        st.caption("📉 尚未拉取该股历史日线。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「交割单个股日线」或「全市场历史日线」同步后即可查看 B/S 买卖点 K 线图。")
         return
 
     kline = kline.copy()
@@ -147,11 +147,11 @@ def render_trades_tab() -> None:
         st.caption(
             f"🗄️ **DuckDB 历史底座**：已收录 **{hist_stats['stock_count']}** 只股票 / **{hist_stats['bar_count']:,}** 条日线 "
             f"（{fmt_date(hist_stats['min_date'])} ~ {fmt_date(hist_stats['max_date'])}） | "
-            f"已重建全市场历史情绪 **{hist_stats['rebuilt_days']}** 天 · 如需补齐 K 线或刷新归因请前往 **「⚙️ 数据同步中心」**"
+            f"已重建全市场历史情绪 **{hist_stats['rebuilt_days']}** 天 · 如需补齐 K 线或刷新归因请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」**"
         )
     else:
         st.info(
-            "🗄️ **历史行情底座 (`data/history.duckdb`) 尚未初始化**：请前往 **「⚙️ 数据同步中心」** 一键补齐交割单个股 K 线或全市场近 3 年日线与历史大盘情绪。"
+            "🗄️ **历史行情底座 (`data/history.duckdb`) 尚未初始化**：请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 一键补齐交割单个股 K 线或全市场近 3 年日线与历史大盘情绪。"
         )
 
     render_section_anchor("tr-import")
@@ -197,7 +197,7 @@ def render_trades_tab() -> None:
                     )
                     inserted, dupes = insert_trade_executions(parsed.records)
                     trip_cnt = refresh_trade_round_trips()
-                    track_action("💼 交割单与交易归因", "import_trades", f"+{inserted}")
+                    track_action("💼 交割单归因", "import_trades", f"+{inserted}")
                     st.success(
                         f"导入完成：新增 {inserted} 笔成交，跳过重复 {dupes} 笔，忽略非交易流水 {parsed.skipped_rows} 行，当前共生成 {trip_cnt} 笔交易回合。"
                     )
@@ -242,7 +242,7 @@ def render_trades_tab() -> None:
                         inserted, dupes = insert_trade_executions([rec])
                         refresh_trade_round_trips()
                         if inserted:
-                            track_action("💼 交割单与交易归因", "manual_add_trade", m_code)
+                            track_action("💼 交割单归因", "manual_add_trade", m_code)
                             st.success("已录入成交记录并刷新回合归因。")
                             st.rerun()
                         else:
@@ -438,12 +438,12 @@ def render_trades_tab() -> None:
     new_note = e3.text_input("交易心得备注", value=str(sel_row["review_note"] or ""), key=f"rnote_{sel_trip_id}")
     if st.button("💾 保存交易标签", key=f"save_trip_{sel_trip_id}"):
         update_round_trip_tags(int(sel_trip_id), new_strategy, new_mistake, new_note)
-        track_action("💼 交割单与交易归因", "save_trade_tags", f"#{sel_trip_id}")
+        track_action("💼 交割单归因", "save_trade_tags", f"#{sel_trip_id}")
         st.success("已保存该笔交易标签与复盘备注！")
         st.rerun()
 
     with st.expander(f"🧾 原始成交流水 ({len(exec_df)} 笔) 与流水清理"):
-        st.caption("提示：如需重新匹配大盘情绪与板块热度归因，请前往 **「⚙️ 数据同步中心」→ 单步异步维护**。")
+        st.caption("提示：如需重新匹配大盘情绪与板块热度归因，请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」→ 单步异步维护**。")
         if st.button("🗑️ 清空全部交割单记录", help="仅清空交易流水与回合，不会影响行情复盘数据和复盘笔记"):
             clear_all_trades()
             st.warning("已清空全部交割单记录。")

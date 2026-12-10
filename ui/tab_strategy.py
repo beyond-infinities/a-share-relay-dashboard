@@ -32,7 +32,7 @@ def render_strategy_tab() -> None:
     hist_stats = get_history_stats()
     if not hist_stats["exists"] or hist_stats["rebuilt_days"] < 5:
         st.warning(
-            "策略回测需要全市场历史底座 (`data/history.duckdb`)。请前往 **「⚙️ 数据同步中心」** 勾选「全市场历史日线底座」完成拉取与情绪重建。"
+            "策略回测需要全市场历史底座 (`data/history.duckdb`)。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「全市场历史日线底座」完成拉取与情绪重建。"
         )
         return
 
@@ -126,7 +126,7 @@ def render_strategy_tab() -> None:
         with st.spinner(f"正在 DuckDB 3年全市场底座上回测 {strategy.title}..."):
             res = run_backtest(strategy, params, cfg)
             st.session_state["last_bt_result"] = res
-            track_action("🧪 策略回测与信号探测", "run_backtest", strategy.name)
+            track_action("🧪 策略实验室", "run_backtest", strategy.name)
 
     if run_probe_clicked:
         target_pd = probe_date_input.strip().replace("-", "") or None
@@ -141,7 +141,7 @@ def render_strategy_tab() -> None:
                 "market_row": p_mkt,
                 "signals": p_df,
             }
-            track_action("🧪 策略回测与信号探测", "run_eod_probe", strategy.name)
+            track_action("🧪 策略实验室", "run_eod_probe", strategy.name)
 
     bt_res = st.session_state.get("last_bt_result")
     render_section_anchor("st-bt-report")
@@ -161,7 +161,7 @@ def render_strategy_tab() -> None:
                 metrics=m,
                 equity_curve=bt_res.equity_curve,
             )
-            track_action("🧪 策略回测与信号探测", "save_backtest_run", run_id)
+            track_action("🧪 策略实验室", "save_backtest_run", run_id)
             st.success(f"已保存回测记录 `{run_id}`")
 
         k1, k2, k3, k4, k5, k6 = st.columns(6)
@@ -279,7 +279,7 @@ def render_strategy_tab() -> None:
                 )
                 if ok:
                     save_strategy_signals(p_td, probe_res["strategy_name"], p_df, notified=1)
-                    track_action("🧪 策略回测与信号探测", "webhook_push", probe_res["strategy_name"])
+                    track_action("🧪 策略实验室", "webhook_push", probe_res["strategy_name"])
                     st.success(info)
                 else:
                     st.error(info)

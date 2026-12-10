@@ -109,9 +109,8 @@ def render_kpi_header(
 def render_relay_tab(
     day_data: dict,
     trade_date: str = "",
-    bypass_proxy: bool = True,
 ) -> None:
-    """Render Tab 1: Consecutive board ladder, tier promotions, high-board feedback, and severe anomaly monitor."""
+    """Render Relay sub-view: tier promotion funnel, consecutive board ladder (with anomaly badges), and risk pools."""
     zt_raw = day_data["zt_pool"]
     prev_zt = day_data["prev_zt_pool"]
     zb_df = day_data["zb_pool"]
@@ -199,6 +198,9 @@ def render_relay_tab(
     # 2. Consecutive board ladder
     render_section_anchor("relay-ladder")
     st.subheader("2️⃣ 今日连板梯队墙 (2板及以上重点跟踪)")
+    st.caption(
+        "💡 梯队表已联动注入严重异动「监管预警」徽章；完整全市场 T+1~T+5 压异动空间与释放曲线请点击上方 **「🚨 严重异动」** 查看。"
+    )
     if zt_df.empty:
         st.info("今日无涨停数据。")
     else:
@@ -384,11 +386,25 @@ def render_relay_tab(
                     hide_index=True,
                 )
 
-    st.divider()
+def render_anomaly_tab(
+    day_data: dict,
+    trade_date: str = "",
+    bypass_proxy: bool = True,
+) -> None:
+    """Render Severe Abnormal Fluctuation (严重异动监管) dedicated sub-view & T+1..T+5 headroom chart."""
+    zt_raw = day_data["zt_pool"]
+    zt_df = enrich_zt_pool(zt_raw) if not zt_raw.empty else pd.DataFrame()
 
-    # 4. Severe Abnormal Fluctuation (严重异动监管) monitor & T+1..T+5 headroom forecast
-    render_section_anchor("relay-anomaly")
-    st.subheader("4️⃣ 严重异动监管预警与未来 5 日压异动空间")
+    min_10d_thresh = float(st.session_state.get("anom_min_10d", 65.0))
+    min_30d_thresh = float(st.session_state.get("anom_min_30d", 150.0))
+    anomaly_res = scan_market_severe_anomalies(
+        as_of_date=trade_date or None,
+        min_10d_dev=min_10d_thresh,
+        min_30d_dev=min_30d_thresh,
+    )
+
+    render_section_anchor("anom-kpi")
+    st.subheader("🚨 严重异动监管预警与未来 5 日压异动空间")
     st.caption(
         "按交易所正式口径（沪主板→上证A指 `000002`、深主板→深证A指 `399107`、创业板→创业板综 `399102`、科创板→科创50 `000688`，剔除 ST）"
         "计算 10 日内累计偏离 100% / 30 日内累计偏离 200%，并测算未来 T+1~T+5 触发异动预估价与现价的比值。"
@@ -402,7 +418,7 @@ def render_relay_tab(
             with st.spinner("正在拉取 4 条监管基准指数与异动候选股前复权收盘价..."):
                 written, warns = sync_benchmark_indices(days=120, bypass_proxy=bypass_proxy)
                 q_cnt, _ = sync_anomaly_candidates_qfq(as_of_date=trade_date or None, bypass_proxy=bypass_proxy)
-                track_action("🔥 连板梯队与接力台", "sync_benchmark_indices", f"idx={written},qfq={q_cnt}")
+                track_action("🚨 严重异动", "sync_benchmark_indices", f"idx={written},qfq={q_cnt}")
                 if written > 0:
                     st.success(f"成功写入 {written} 条基准指数日线、刷新 {q_cnt} 只候选股前复权数据！")
                     st.rerun()
@@ -419,7 +435,7 @@ def render_relay_tab(
         with st.spinner("刷新 4 条基准指数与异动候选股前复权收盘价..."):
             written, warns = sync_benchmark_indices(days=120, bypass_proxy=bypass_proxy)
             q_cnt, _ = sync_anomaly_candidates_qfq(as_of_date=trade_date or None, bypass_proxy=bypass_proxy)
-            track_action("🔥 连板梯队与接力台", "sync_benchmark_indices", f"idx={written},qfq={q_cnt}")
+            track_action("🚨 严重异动", "sync_benchmark_indices", f"idx={written},qfq={q_cnt}")
             if warns:
                 st.warning("；".join(warns))
         st.rerun()
@@ -457,6 +473,10 @@ def render_relay_tab(
         delta_color="off",
     )
 
+    st.divider()
+    render_section_anchor("anom-table")
+    st.markdown("**🚨 全市场临近 / 触发严重异动明细（T+1 ~ T+5 触发比值与空间）**")
+
     adf = anomaly_res.alerts_df
     if only_today_zt and not adf.empty and not zt_df.empty:
         zt_code_set = set(zt_df["code"].astype(str).str.zfill(6).tolist())
@@ -464,100 +484,102 @@ def render_relay_tab(
 
     if adf.empty:
         st.success("当前阈值条件下，全市场暂无临近或触发严重异动的非 ST 个股。")
-    else:
-        st.caption(
-            "💡 **T+1 ~ T+5 读法（前复权口径）**：`比值 (+剩余空间%) / ¥触发价 [瓶颈规则]`（假设未来基准指数走平）。"
-            "例如 `1.137 (+13.74%)` 表示相对现价再涨 +13.74% 即触发严重异动；若后续某天比值突增，说明此前低点移出窗口，压异动空间释放。"
-        )
-        adf_view = attach_concept_tags(adf, max_tags=4)
-        adf_view["数据日"] = adf_view["data_date"].apply(lambda d: fmt_date(str(d))[5:])
-        adf_view["10日偏离"] = adf_view.apply(lambda r: f"{r['dev_10d']:+.2f}% ({int(r['dev_10d_days'])}日)", axis=1)
-        adf_view["30日偏离"] = adf_view.apply(lambda r: f"{r['dev_30d']:+.2f}% ({int(r['dev_30d_days'])}日)", axis=1)
-        st.dataframe(
-            adf_view[
-                [
-                    "code",
-                    "name",
-                    "数据日",
-                    "status_label",
-                    "industry",
-                    "concept_tags",
-                    "benchmark",
-                    "close",
-                    "10日偏离",
-                    "30日偏离",
-                    "t1_label",
-                    "t2_label",
-                    "t3_label",
-                    "t4_label",
-                    "t5_label",
-                ]
-            ].rename(
-                columns={
-                    "code": "代码",
-                    "name": "名称",
-                    "status_label": "监管状态",
-                    "industry": "行业",
-                    "concept_tags": "概念标签",
-                    "benchmark": "对标指数",
-                    "close": "现价(前复权)",
-                    "t1_label": "T+1 触发比值/空间",
-                    "t2_label": "T+2 触发比值/空间",
-                    "t3_label": "T+3 触发比值/空间",
-                    "t4_label": "T+4 触发比值/空间",
-                    "t5_label": "T+5 触发比值/空间",
-                }
-            ),
-            use_container_width=True,
-            hide_index=True,
-            column_config=PINNED_STOCK_COLS,
-        )
+        return
 
-        # Optional 5-day headroom trajectory visual for any selected alert stock
-        with st.expander("📉 查看单股未来 5 个交易日「压异动安全空间」释放曲线", expanded=False):
-            a_opts = adf["code"].tolist()
-            a_lbl = {
-                str(r["code"]): f"{r['code']} {r['name']} ({r['status_label']} | 现价 ¥{r['close']:.2f})"
-                for _, r in adf.iterrows()
+    st.caption(
+        "💡 **T+1 ~ T+5 读法（前复权口径）**：`比值 (+剩余空间%) / ¥触发价 [瓶颈规则]`（假设未来基准指数走平）。"
+        "例如 `1.137 (+13.74%)` 表示相对现价再涨 +13.74% 即触发严重异动；若后续某天比值突增，说明此前低点移出窗口，压异动空间释放。"
+    )
+    adf_view = attach_concept_tags(adf, max_tags=4)
+    adf_view["数据日"] = adf_view["data_date"].apply(lambda d: fmt_date(str(d))[5:])
+    adf_view["10日偏离"] = adf_view.apply(lambda r: f"{r['dev_10d']:+.2f}% ({int(r['dev_10d_days'])}日)", axis=1)
+    adf_view["30日偏离"] = adf_view.apply(lambda r: f"{r['dev_30d']:+.2f}% ({int(r['dev_30d_days'])}日)", axis=1)
+    st.dataframe(
+        adf_view[
+            [
+                "code",
+                "name",
+                "数据日",
+                "status_label",
+                "industry",
+                "concept_tags",
+                "benchmark",
+                "close",
+                "10日偏离",
+                "30日偏离",
+                "t1_label",
+                "t2_label",
+                "t3_label",
+                "t4_label",
+                "t5_label",
+            ]
+        ].rename(
+            columns={
+                "code": "代码",
+                "name": "名称",
+                "status_label": "监管状态",
+                "industry": "行业",
+                "concept_tags": "概念标签",
+                "benchmark": "对标指数",
+                "close": "现价(前复权)",
+                "t1_label": "T+1 触发比值/空间",
+                "t2_label": "T+2 触发比值/空间",
+                "t3_label": "T+3 触发比值/空间",
+                "t4_label": "T+4 触发比值/空间",
+                "t5_label": "T+5 触发比值/空间",
             }
-            sel_ac = st.selectbox("选择监控标的", options=a_opts, format_func=lambda c: a_lbl[str(c)], key="anom_sel_stock")
-            s_row = adf[adf["code"] == sel_ac].iloc[0]
-            days_x = ["T+1", "T+2", "T+3", "T+4", "T+5"]
-            pcts_y = [float(s_row[f"t{d}_pct"]) for d in range(1, 6)]
-            ratios_y = [float(s_row[f"t{d}_ratio"]) for d in range(1, 6)]
-            prices_y = [float(s_row[f"t{d}_price"]) for d in range(1, 6)]
-            rules_y = [str(s_row[f"t{d}_rule"]) for d in range(1, 6)]
-            lim_v = float(s_row["limit_pct"])
+        ),
+        use_container_width=True,
+        hide_index=True,
+        column_config=PINNED_STOCK_COLS,
+    )
 
-            fig_an = go.Figure()
-            bar_cols = [RED if v <= 0 else (ORANGE if v < lim_v else GREEN) for v in pcts_y]
-            fig_an.add_trace(
-                go.Bar(
-                    x=days_x,
-                    y=pcts_y,
-                    name="距触发异动剩余涨幅(%)",
-                    marker_color=bar_cols,
-                    text=[f"{r:.3f} ({p:+.2f}%)<br>¥{px:.2f} [{rl}]" for r, p, px, rl in zip(ratios_y, pcts_y, prices_y, rules_y)],
-                    textposition="outside",
-                )
-            )
-            fig_an.add_hline(
-                y=lim_v,
-                line_dash="dash",
-                line_color=CYAN,
-                annotation_text=f"单日涨停线 (+{lim_v:.0f}%)",
-                annotation_position="top right",
-            )
-            fig_an.add_hline(y=0, line_color="#64748b", line_width=1)
-            apply_chart_layout(
-                fig_an,
-                title=f"{s_row['code']} {s_row['name']} 未来 5 个交易日触发异动空间（比值 / 剩余涨幅%）",
-                height=310,
-                has_legend=False,
-                xaxis=dict(type="category"),
-            )
-            fig_an.update_yaxes(title_text="剩余安全空间涨幅 %")
-            st.plotly_chart(fig_an, use_container_width=True)
+    st.divider()
+    render_section_anchor("anom-chart")
+    st.markdown("**📉 单股未来 5 个交易日「压异动安全空间」释放曲线**")
+    a_opts = adf["code"].tolist()
+    a_lbl = {
+        str(r["code"]): f"{r['code']} {r['name']} ({r['status_label']} | 现价 ¥{r['close']:.2f})"
+        for _, r in adf.iterrows()
+    }
+    sel_ac = st.selectbox("选择监控标的", options=a_opts, format_func=lambda c: a_lbl[str(c)], key="anom_sel_stock")
+    s_row = adf[adf["code"] == sel_ac].iloc[0]
+    days_x = ["T+1", "T+2", "T+3", "T+4", "T+5"]
+    pcts_y = [float(s_row[f"t{d}_pct"]) for d in range(1, 6)]
+    ratios_y = [float(s_row[f"t{d}_ratio"]) for d in range(1, 6)]
+    prices_y = [float(s_row[f"t{d}_price"]) for d in range(1, 6)]
+    rules_y = [str(s_row[f"t{d}_rule"]) for d in range(1, 6)]
+    lim_v = float(s_row["limit_pct"])
+
+    fig_an = go.Figure()
+    bar_cols = [RED if v <= 0 else (ORANGE if v < lim_v else GREEN) for v in pcts_y]
+    fig_an.add_trace(
+        go.Bar(
+            x=days_x,
+            y=pcts_y,
+            name="距触发异动剩余涨幅(%)",
+            marker_color=bar_cols,
+            text=[f"{r:.3f} ({p:+.2f}%)<br>¥{px:.2f} [{rl}]" for r, p, px, rl in zip(ratios_y, pcts_y, prices_y, rules_y)],
+            textposition="outside",
+        )
+    )
+    fig_an.add_hline(
+        y=lim_v,
+        line_dash="dash",
+        line_color=CYAN,
+        annotation_text=f"单日涨停线 (+{lim_v:.0f}%)",
+        annotation_position="top right",
+    )
+    fig_an.add_hline(y=0, line_color="#64748b", line_width=1)
+    apply_chart_layout(
+        fig_an,
+        title=f"{s_row['code']} {s_row['name']} 未来 5 个交易日触发异动空间（比值 / 剩余涨幅%）",
+        height=320,
+        has_legend=False,
+        xaxis=dict(type="category"),
+    )
+    fig_an.update_yaxes(title_text="剩余安全空间涨幅 %")
+    st.plotly_chart(fig_an, use_container_width=True)
 
 
 def render_emotion_tab(history_df: pd.DataFrame) -> None:
@@ -565,7 +587,7 @@ def render_emotion_tab(history_df: pd.DataFrame) -> None:
     render_section_anchor("emo-score")
     st.subheader("🌡️ 情绪周期与冰点监控趋势")
     if history_df.empty or len(history_df) < 2:
-        st.info("目前入库交易日少于2天，请前往 **「⚙️ 数据同步中心」** 回溯同步更多交易日，即可生成情绪趋势曲线。")
+        st.info("目前入库交易日少于2天，请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 回溯同步更多交易日，即可生成情绪趋势曲线。")
         return
 
     df = history_df.copy()
@@ -740,7 +762,7 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
     if stat_mode == "concept_multi":
         if tagged_stock_cnt == 0:
             st.info(
-                "当前涨停股尚未挂载现代概念多标签。请前往 **「⚙️ 数据同步中心」** 勾选「F10 现代概念多标签增量打标」后一键同步，或切换到「东财所属行业」视图。"
+                "当前涨停股尚未挂载现代概念多标签。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「F10 现代概念多标签增量打标」后一键同步，或切换到「东财所属行业」视图。"
             )
             return
 
@@ -1006,31 +1028,33 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
 
 
 def render_journal_tab(trade_date: str, day_data: dict) -> None:
-    """Render Tab 4: Auto-generated daily brief + editable persistent Markdown notes."""
-    render_section_anchor("journal-main")
+    """Render Daily Brief (1-click Feishu copy) + editable persistent local SQLite notes."""
     summary = day_data["summary"]
     zt_df = day_data["zt_pool"]
     promo_df = day_data["tier_promotions"]
     broken_high = build_broken_high_boards(day_data["prev_zt_pool"], min_yesterday_lb=2)
 
-    col_brief, col_note = st.columns([1.0, 1.2])
+    col_brief, col_note = st.columns([1.05, 1.15])
     with col_brief:
-        st.subheader("📋 系统自动盘后简报")
+        render_section_anchor("journal-brief")
+        st.subheader("📋 系统盘后简报（适配飞书复制）")
         brief = generate_daily_brief(fmt_date(trade_date), summary, zt_df, promo_df, broken_high)
         st.markdown(brief)
-        with st.expander("复制 Markdown 文本"):
-            st.code(brief, language="markdown")
+        st.caption("👇 点击下方代码块右上角复制按钮，可直接粘贴进飞书语音复盘文档：")
+        st.code(brief, language="markdown")
 
     with col_note:
-        st.subheader("📝 个人复盘笔记与明日预案")
+        render_section_anchor("journal-note")
+        st.subheader("📝 本地复盘笔记与明日预案")
+        st.caption("本地 SQLite 持久保存，重抓行情不覆盖；后续路线图规划支持直接加载/同步飞书复盘文档。")
         current_note = summary.get("notes", "")
         note_text = st.text_area(
             "记录今日市场核心主线、龙头强弱、明日接力备选与仓位计划（自动保存到本地 SQLite）",
             value=current_note,
-            height=280,
+            height=300,
             key=f"note_editor_{trade_date}",
         )
         if st.button("💾 保存复盘笔记", type="primary"):
             update_daily_note(trade_date, note_text)
-            track_action("📝 每日复盘笔记", "save_daily_note", trade_date)
+            track_action("📋 简报与笔记", "save_daily_note", trade_date)
             st.success(f"已保存 {fmt_date(trade_date)} 复盘笔记！")

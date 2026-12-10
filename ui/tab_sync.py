@@ -150,7 +150,7 @@ def _render_live_job_history() -> None:
 
 def _submit_async_feedback(ok: bool, info, action_tag: str) -> None:
     if ok:
-        track_action("⚙️ 数据同步中心", action_tag, info.title)
+        track_action("🔄 数据同步与任务", action_tag, info.title)
         st.toast(f"🚀 已提交后台异步任务「{info.title}」，可自由切换其他页面！", icon="🚀")
         st.rerun()
     else:
@@ -158,8 +158,8 @@ def _submit_async_feedback(ok: bool, info, action_tag: str) -> None:
 
 
 def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> None:
-    """Render Tab 8: Asynchronous Unified Data Sync Center + Split Stage 4 + Usage Telemetry."""
-    st.subheader("⚙️ 异步数据同步中心与使用频次看板")
+    """Render Sync Center sub-view: Asynchronous Unified Pipeline, Split Stage 4 & Live Task Logs."""
+    st.subheader("🔄 异步数据同步与任务管理")
     st.caption(
         "所有同步与重算均在**后台线程异步执行**，不阻塞你切页复盘；完成后页面右上角自动弹出 Toast 通知并在顶部提供一键刷新按钮。"
     )
@@ -489,13 +489,34 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     st.markdown("### 3️⃣ 后台任务实时日志与历史")
     _render_live_job_history()
 
-    st.divider()
-    render_section_anchor("sync-usage")
-    st.markdown("### 4️⃣ 📊 本地使用频次统计（数据驱动后续功能裁剪与优化）")
-    st.caption("纯本地记录在 `data/market.db`（`ui_usage_events` 表），零联网上传；跑 2–4 周后可依据真实高频页面决定下一阶段架构与布局演进。")
+    with st.expander("🤖 自动化脚本说明（可选：配合 Windows 任务计划程序定时运行）", expanded=False):
+        st.markdown(
+            """
+            日常交互复盘已全部整合到本页面的 **异步数据同步与任务管理**。
+            如需每天收盘后无人值守静默运行，项目根目录仍保留以下 CLI 入口：
+            - `sync_history.bat`（`python -m src.history_sync`）：断点续传全市场日线并重建 3 年情绪
+            - `sync_concepts.bat`（`python -m src.concept_sync`）：F10 现代概念多标签增量打标
+            - `sync_5m_pruned.bat`（`python -m src.theme_engine`）：核心主线分歧日剪枝 5 分钟线同步
+            """
+        )
 
-    u_col1, u_col2 = st.columns([1.2, 2.5])
-    usage_days = u_col1.selectbox("统计窗口", options=[7, 14, 30, 90], index=2, format_func=lambda d: f"最近 {d} 天", key="usage_days_sel")
+
+def render_usage_and_settings_tab(bypass_proxy: bool) -> None:
+    """Render Usage Telemetry & Machine-Local Config Status sub-view."""
+    render_section_anchor("sys-usage")
+    st.subheader("📊 本地使用频次统计（数据驱动功能裁剪与演进）")
+    st.caption(
+        "纯本地记录在 `data/market.db`（`ui_usage_events` 表），零联网上传；跑 2–4 周后可依据真实高频页面决定下一阶段功能与架构演进。"
+    )
+
+    u_col1, _ = st.columns([1.2, 2.5])
+    usage_days = u_col1.selectbox(
+        "统计窗口",
+        options=[7, 14, 30, 90],
+        index=2,
+        format_func=lambda d: f"最近 {d} 天",
+        key="usage_days_sel",
+    )
     u_sum = load_usage_summary(days=int(usage_days))
 
     uk1, uk2, uk3 = st.columns(3)
@@ -528,13 +549,40 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     else:
         st.info("刚刚开启统计，随着你日常切页与操作，这里会自动沉淀真实频次分布。")
 
-    with st.expander("🤖 自动化脚本说明（可选：配合 Windows 任务计划程序定时运行）", expanded=False):
+    st.divider()
+    render_section_anchor("sys-config")
+    st.subheader("🔧 本机配置与网络环境（脱敏只读概览）")
+    cfg = load_local_config()
+
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    sc1.metric(
+        "配置覆盖层",
+        cfg.config_file.name if (cfg.config_loaded and cfg.config_file is not None) else "默认模式",
+        delta="已加载本地覆盖" if cfg.config_loaded else "未创建 config.local.toml",
+        delta_color="off",
+    )
+    sc2.metric(
+        "当前会话网络模式",
+        "直连 (绕过代理)" if bypass_proxy else "跟随系统代理",
+        delta=f"配置默认：{'直连' if cfg.bypass_proxy else '系统代理'}",
+        delta_color="off",
+    )
+    sc3.metric(
+        "策略推送 Webhook",
+        "已配置 (脱敏)" if cfg.webhook_url else "未配置",
+        delta="在策略实验室生效",
+        delta_color="off",
+    )
+    sc4.metric(
+        "Git 推送目标",
+        f"{cfg.git_remote_name}/{cfg.git_default_branch}",
+        delta="终端可用 python -m src.config 核查",
+        delta_color="off",
+    )
+
+    with st.container(border=True):
         st.markdown(
-            """
-            日常交互复盘已全部整合到本页面的 **异步数据同步中心**。
-            如需每天收盘后无人值守静默运行，项目根目录仍保留以下 CLI 入口：
-            - `sync_history.bat`（`python -m src.history_sync`）：断点续传全市场日线并重建 3 年情绪
-            - `sync_concepts.bat`（`python -m src.concept_sync`）：F10 现代概念多标签增量打标
-            - `sync_5m_pruned.bat`（`python -m src.theme_engine`）：核心主线分歧日剪枝 5 分钟线同步
-            """
+            f"- **SQLite 路径**：`{cfg.market_db_path}`（存在：`{cfg.market_db_path.exists()}`）\n"
+            f"- **DuckDB 路径**：`{cfg.history_db_path}`（存在：`{cfg.history_db_path.exists()}`）\n"
+            "- **切换代理模式**：可随时展开左侧边栏 **「🔧 网络与本地库状态」** 勾选/取消 `直连模式 (绕过系统代理)`；如需修改永久默认值，请编辑根目录被 `.gitignore` 忽略的 `config.local.toml`（模板见 `config.local.example.toml`）。"
         )

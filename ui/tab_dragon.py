@@ -36,8 +36,103 @@ from ui.common import (
 )
 
 
+def render_custom_themes_tab() -> None:
+    """Render dedicated Custom Curated Themes (CUSTOM_*) manager sub-view."""
+    st.subheader("📌 自定义 / 导入开盘啦精选题材库")
+    st.caption(
+        "粘贴股票中文简称或 6 位代码即可永久写入本地 `CUSTOM_*` 精选题材，全站置顶排序且**永远不会被 F10 自动同步覆盖**；"
+        "底层日线与交易数据依然单副本存储。"
+    )
+
+    ct_l, ct_r = st.columns([1.1, 1.05])
+    with ct_l:
+        render_section_anchor("ct-editor")
+        st.markdown("### 📥 导入 / 更新精选题材")
+        custom_name = st.text_input("题材名称", placeholder="如：开盘啦·华为昇腾", key="ct_name_in")
+        custom_raw = st.text_area(
+            "成分股列表（支持中文简称或 6 位代码，用空格/逗号/顿号/换行分隔）",
+            placeholder="华胜天成 常山北明 拓维信息 神州信息 润和软件 软通动力 烽火通信...",
+            height=180,
+            key="ct_raw_in",
+        )
+        if st.button("💾 保存自定义题材并后台重算波段", type="primary", key="ct_save_btn"):
+            tokens = [t for t in _re.split(r"[\s,，、;；|]+", custom_raw.strip()) if t]
+            try:
+                c_code, matched, unmatched = save_custom_theme(custom_name, tokens)
+                track_action("📌 精选题材库", "save_custom_theme", custom_name)
+                mgr = get_sync_job_manager()
+                ok, info = mgr.submit_pipeline(
+                    f"🐉 重算精选题材波段 ({custom_name})",
+                    PipelineOptions(
+                        sync_eod=False,
+                        history_mode="none",
+                        sync_concepts=False,
+                        rebuild_waves=True,
+                        wave_mode="incremental",
+                        wave_incremental_days=60,
+                        sync_5m=False,
+                        refresh_trades=False,
+                    ),
+                )
+                msg = f"已保存 **{custom_name}**（`{c_code}`，成功匹配 {len(matched)} 只股票）。"
+                if unmatched:
+                    msg += f" 未识别 {len(unmatched)} 项：{', '.join(unmatched[:8])}。"
+                msg += " 已提交后台异步波段重算，完成后右上角会提示刷新。" if ok else f" ({info})"
+                st.success(msg)
+            except Exception as exc:
+                st.error(f"保存失败: {exc}")
+
+    with ct_r:
+        render_section_anchor("ct-list")
+        st.markdown("### 📚 已入库精选题材清单")
+        ct_df = load_custom_themes()
+        if ct_df.empty:
+            st.info(
+                "暂无自定义精选题材。你可以随时把开盘啦 / 同花顺里的主线核心股粘贴到左侧入库，永远不会被自动同步覆盖。"
+            )
+        else:
+            st.dataframe(
+                ct_df.rename(
+                    columns={
+                        "concept_code": "编号",
+                        "concept_name": "自定义题材",
+                        "member_count": "成分数",
+                        "sample_members": "成分股",
+                        "updated_at": "更新时间",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+            del_cc = st.selectbox(
+                "选择要删除的自定义题材",
+                options=ct_df["concept_code"].tolist(),
+                format_func=lambda x: ct_df[ct_df["concept_code"] == x]["concept_name"].iloc[0],
+                key="ct_del_sel",
+            )
+            if st.button("🗑️ 删除所选自定义题材", key="ct_del_btn"):
+                delete_custom_theme(del_cc)
+                track_action("📌 精选题材库", "delete_custom_theme", del_cc)
+                mgr = get_sync_job_manager()
+                mgr.submit_pipeline(
+                    "🐉 删除题材后重算波段",
+                    PipelineOptions(
+                        sync_eod=False,
+                        history_mode="none",
+                        sync_concepts=False,
+                        rebuild_waves=True,
+                        wave_mode="incremental",
+                        wave_incremental_days=60,
+                        sync_5m=False,
+                        refresh_trades=False,
+                    ),
+                )
+                st.warning("已删除并在后台异步重算波段。")
+                st.rerun()
+
+
 def render_dragon_radar_tab() -> None:
-    """Render Tab 7: Theme Wave State Machine, Multi-Select / All-Themes Dragon Table & 5m VWAP."""
+    """Render Dragon Radar sub-view: Theme Wave State Machine, Multi-Select / All-Themes Dragon Table & 5m VWAP."""
     st.subheader("🐉 主线概念波段与龙头辨识度雷达（支持多题材叠加 / 全选全部龙头）")
     d_stats = get_dragon_stats()
     if d_stats["active_concepts"] > 0:
@@ -46,93 +141,12 @@ def render_dragon_radar_tab() -> None:
             f"主线波段 **{d_stats['waves']}** 个（3日确认 **{d_stats['sustained_waves']}** 个） | "
             f"剪枝核心候选 **{d_stats['candidates']:,}** 条 | "
             f"已缓存剪枝 5m 分歧日 **{d_stats['bars_5m_pairs']}** 组 · "
-            "增量打标/波段重算/剪枝5m已解耦为异步任务，位于 **「⚙️ 数据同步中心」**"
+            "导入精选题材见上方 **「📌 精选题材库」**，异步重算/5m 位于 **「⚙️ 数据与系统 → 🔄 数据同步与任务」**"
         )
     else:
         st.info(
-            "尚未同步概念板块映射。请前往 **「⚙️ 数据同步中心」** 启动 F10 现代概念多标签同步与概念波段异步重算。"
+            "尚未同步概念板块映射。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 启动 F10 现代概念多标签同步与概念波段异步重算。"
         )
-
-    render_section_anchor("dr-custom")
-    with st.expander("📌 自定义 / 导入开盘啦精选题材库（粘贴股票名或代码即可永久入库）", expanded=False):
-        ct_l, ct_r = st.columns([1.15, 1.0])
-        with ct_l:
-            custom_name = st.text_input("题材名称", placeholder="如：开盘啦·华为昇腾", key="ct_name_in")
-            custom_raw = st.text_area(
-                "成分股列表（支持中文简称或 6 位代码，用空格/逗号/顿号/换行分隔）",
-                placeholder="华胜天成 常山北明 拓维信息 神州信息 润和软件 软通动力 烽火通信...",
-                height=110,
-                key="ct_raw_in",
-            )
-            if st.button("💾 保存自定义题材并后台重算波段", type="primary", key="ct_save_btn"):
-                tokens = [t for t in _re.split(r"[\s,，、;；|]+", custom_raw.strip()) if t]
-                try:
-                    c_code, matched, unmatched = save_custom_theme(custom_name, tokens)
-                    track_action("🐉 主线题材与龙头雷达", "save_custom_theme", custom_name)
-                    mgr = get_sync_job_manager()
-                    ok, info = mgr.submit_pipeline(
-                        f"🐉 重算精选题材波段 ({custom_name})",
-                        PipelineOptions(
-                            sync_eod=False,
-                            history_mode="none",
-                            sync_concepts=False,
-                            rebuild_waves=True,
-                            wave_mode="incremental",
-                            wave_incremental_days=60,
-                            sync_5m=False,
-                            refresh_trades=False,
-                        ),
-                    )
-                    msg = f"已保存 **{custom_name}**（`{c_code}`，成功匹配 {len(matched)} 只股票）。"
-                    if unmatched:
-                        msg += f" 未识别 {len(unmatched)} 项：{', '.join(unmatched[:8])}。"
-                    msg += " 已提交后台异步波段重算，完成后右上角会提示刷新。" if ok else f" ({info})"
-                    st.success(msg)
-                except Exception as exc:
-                    st.error(f"保存失败: {exc}")
-        with ct_r:
-            ct_df = load_custom_themes()
-            if ct_df.empty:
-                st.caption("暂无自定义精选题材。你可以随时把开盘啦/同花顺里的主线核心股粘贴到左侧入库，永远不会被自动同步覆盖。")
-            else:
-                st.dataframe(
-                    ct_df.rename(
-                        columns={
-                            "concept_code": "编号",
-                            "concept_name": "自定义题材",
-                            "member_count": "成分数",
-                            "sample_members": "成分股",
-                            "updated_at": "更新时间",
-                        }
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-                del_cc = st.selectbox(
-                    "选择要删除的自定义题材",
-                    options=ct_df["concept_code"].tolist(),
-                    format_func=lambda x: ct_df[ct_df["concept_code"] == x]["concept_name"].iloc[0],
-                    key="ct_del_sel",
-                )
-                if st.button("🗑️ 删除所选自定义题材", key="ct_del_btn"):
-                    delete_custom_theme(del_cc)
-                    track_action("🐉 主线题材与龙头雷达", "delete_custom_theme", del_cc)
-                    mgr = get_sync_job_manager()
-                    mgr.submit_pipeline(
-                        "🐉 删除题材后重算波段",
-                        PipelineOptions(
-                            sync_eod=False,
-                            history_mode="none",
-                            sync_concepts=False,
-                            rebuild_waves=True,
-                            wave_mode="incremental",
-                            wave_incremental_days=60,
-                            sync_5m=False,
-                            refresh_trades=False,
-                        ),
-                    )
-                    st.warning("已删除并在后台异步重算波段。")
-                    st.rerun()
 
     if d_stats["waves"] == 0:
         return
@@ -313,7 +327,7 @@ def render_dragon_radar_tab() -> None:
     bars_5m = load_bars_5m(unique_peers, sel_day)
     if bars_5m.empty:
         st.caption(
-            "💡 该日期尚未缓存 5 分钟 K 线。请前往 **「⚙️ 数据同步中心」→ 第四步独立异步专区** 触发剪枝 5 分钟 VWAP 同步。"
+            "💡 该日期尚未缓存 5 分钟 K 线。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」→ 第四步独立异步专区** 触发剪枝 5 分钟 VWAP 同步。"
         )
         return
 

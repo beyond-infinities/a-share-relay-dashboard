@@ -1,6 +1,6 @@
 # 历史踩坑与排雷记录 (PITFALLS)
 
-记录本项目从 `v1.0.0` 到 `v1.7.0` 实际踩过的真实坑点与已验证解法，供后续迭代查阅避雷。
+记录本项目从 `v1.0.0` 到 `v1.8.0` 实际踩过的真实坑点与已验证解法，供后续迭代查阅避雷。
 
 ---
 
@@ -73,14 +73,22 @@
 - **现象**：标题盖住 legend；热力图横轴 `11-28` 等字符串被 Plotly 当成 `Jan 2000–Jan 2001` 压缩成细条。
 - **解法**：统一走 `ui/common.py::apply_chart_layout()`（`t=72`, `title y=0.97`, `legend y=1.02`），热力图与 K 线强制 `xaxis=dict(type="category")`。
 
+### 14. Streamlit 双层导航 CSS 串扰、`st.segmented_control` 反选 `None` 与 TOC 锚点漂移
+- **现象**：把工作区导航迁到左侧边栏、主区保留单行子视图后，全局 `div[role="radiogroup"]` CSS 会干扰侧边栏纵向菜单；改用 `st.segmented_control` 时误点当前已选中项会反选返回 `None` 导致正文空白；子页拆分后侧边栏目录锚点容易漏同步。
+- **解法**：CSS 严格分域隔离（`[data-testid="stSidebar"] div[role="radiogroup"]` 纵向全宽菜单 vs `section.stMain div[role="radiogroup"]` 横向单行胶囊）；子视图继续使用必有单选值的 `st.radio(horizontal=True)` 并按工作区独立分配 `key=f"nav_subview_{ws_idx}"` 记忆停留页；以 `ui/common.py::WORKSPACE_NAV` + `PAGE_TOC_MAP` 为单一事实来源，并用 `tests/test_ui_navigation.py` 自动守护锚点、路由与渲染入口签名一致性。
+
+### 15. 受限沙盒下 `streamlit.testing.v1.AppTest` 阻塞在 `asyncio.socketpair()`
+- **现象**：在无网络/受限本地沙盒中运行 `AppTest.from_file("app.py").run()` 时，进程卡死在 Windows `asyncio.proactor_events._make_self_pipe` (`socket.socketpair`)，根本未进入业务代码。
+- **解法**：离线自动化 UI 防回归以纯静态 AST/源码检查 + 真实模块导入与 `inspect.signature` 签名校验（如 `tests/test_ui_navigation.py`）+ 核心业务函数单测为主，不将 `AppTest` 事件循环塞进离线 `pytest` 基线。
+
 ---
 
 ## 五、Windows / PowerShell 5.1 / Git 环境坑
 
-### 14. `pandas 3.x` 依赖回溯冲突 & 迁移目录后 `.venv` 指向失效旧 Python
+### 16. `pandas 3.x` 依赖回溯冲突 & 迁移目录后 `.venv` 指向失效旧 Python
 - **现象**：不锁版本安装触发 `pandas 3.1.2` 与 Streamlit/AKShare 冲突；项目迁移磁盘/目录后 `.venv` 指向已删除的旧 Python 解释器。
 - **解法**：`requirements.txt` 锁定 `pandas>=2.2.0,<3.0.0`；使用当前有效 Python 执行 `& '<PYTHON_312_EXE>' -m venv --upgrade .venv` 重建指向（本机解释器路径可记录在 `config.local.toml` 的 `[paths].system_python`）。
 
-### 15. Windows 代理、PowerShell 5.1 引号与 Git 所有权/推送重置
+### 17. Windows 代理、PowerShell 5.1 引号与 Git 所有权/推送重置
 - **现象**：本机代理导致国内行情 SSL 超时（需直连），而推送 `github.com` 直连又易出现 `Recv failure: Connection was reset`（需走系统代理）；PowerShell 5.1 不支持 `&&`/`||` 且内联双引号转义易吞引号；跨盘目录执行 Git 偶发 `dubious ownership`。
 - **解法**：行情默认直连模式（可在 `config.local.toml` 的 `[network].bypass_proxy` 定制）；推送 GitHub 遇重置时优先读取 `config.local.toml` 的 `[network].git_push_proxy` 或 Windows 注册表 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyServer` 并单次传入 `-c http.proxy=...`；跨盘 Git 命令按 `[git].safe_directory` 传入 `-c safe.directory=<REPO_ROOT>`。
