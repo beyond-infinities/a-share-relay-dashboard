@@ -12,6 +12,12 @@ from typing import Any, Iterator
 import pandas as pd
 
 from src.config import get_default_market_db_path
+from src.migrations import (
+    SQLITE_SCHEMA_VERSION,
+    backup_sqlite_database,
+    get_sqlite_current_version,
+    run_sqlite_migrations,
+)
 
 DEFAULT_DB_PATH = get_default_market_db_path()
 
@@ -33,8 +39,21 @@ def get_connection(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Co
 
 
 def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
-    """Create all database tables and indexes if they do not exist."""
+    """Create all database tables/indexes and run versioned idempotent schema migrations."""
     with get_connection(db_path) as conn:
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        had_existing_tables = bool(existing_tables)
+        cur_ver = get_sqlite_current_version(conn)
+
+        # Take an atomic WAL-safe backup BEFORE modifying any existing legacy SQLite database
+        if had_existing_tables and cur_ver < SQLITE_SCHEMA_VERSION:
+            backup_sqlite_database(conn, db_path, old_version=cur_ver)
+
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS daily_summary (
@@ -287,23 +306,17 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_sync_job_logs_started ON sync_job_logs(started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sync_job_logs_type_status ON sync_job_logs(job_type, status);
+
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
+            );
             """
         )
-        # Safe additive schema migration for existing market.db files (preserves all user trades)
-        existing_cols = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(trade_round_trips)").fetchall()
-        }
-        migrations = {
-            "entry_amount_ratio": "REAL",
-            "entry_sector_rank": "INTEGER",
-            "entry_bs_diagnosis": "TEXT NOT NULL DEFAULT ''",
-            "exit_bs_diagnosis": "TEXT NOT NULL DEFAULT ''",
-            "post_exit_3d_max_pct": "REAL",
-        }
-        for col_name, col_def in migrations.items():
-            if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE trade_round_trips ADD COLUMN {col_name} {col_def}")
+        # Versioned, idempotent additive migrations (backup already created above if upgrading legacy DB)
+        run_sqlite_migrations(conn, db_path, had_existing_tables=False, create_backup=False)
 
 
 def _replace_pool_rows(

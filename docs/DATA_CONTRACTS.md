@@ -1,11 +1,11 @@
 # 数据结构、模型与接口契约手册 (DATA CONTRACTS)
 
-> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.10.0`**（2026-12-10）  
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.11.0`**（2026-12-11）  
 > **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
 
 ---
 
-## 1. SQLite (`data/market.db`, WAL 模式) — 全部 12 张表
+## 1. SQLite (`data/market.db`, WAL 模式) — 全部 13 张表
 
 所有 `trade_date` 均统一为 8 位字符串 `YYYYMMDD`；6 位股票代码 `code` 统一零填充（如 `000158`）。默认路径由 `src/config.py::get_default_market_db_path()` 解析。
 
@@ -23,10 +23,11 @@
 | `strategy_signals` | `PK (trade_date, strategy_name, code)` | `src/db.py` (`save_strategy_signals`) | 盘后策略探测信号：`name`, `signal_type`, `score`, `reason`, `notified`, `created_at` | 幂等 Upsert |
 | `ui_usage_events` | `PK (id)` | `src/db.py` (`record_usage_event`) | 纯本地频次埋点：`event_time`, `event_date`, `page_name`, `action_name`, `detail` | 100% 本地统计、失败静默兜底 |
 | `sync_job_logs` | `PK (job_id)` | `src/job_logger.py` (`persist_job_log`) | 后台/单步任务审计日志：`schema_version`, `job_type`, `trigger_source`, `title`, `status`, `started_at`, `finished_at`, `elapsed_sec`, `params_json`, `steps_json`, `updates_summary`, `db_delta_json`, `logs_json`, `warnings_json`, `errors_json`, `extra_json` | 敏感参数自动脱敏；与应用重启解耦持久化 |
+| `schema_migrations` | `PK (version)` | `src/migrations.py` (`run_sqlite_migrations`) | Schema 版本留痕：`version`, `name`, `applied_at`, `notes`（同步维护 `PRAGMA user_version`） | 升级现有老库前自动 WAL-safe 备份至 `<data_dir>/backups/`（保留最近 3 份） |
 
 ---
 
-## 2. DuckDB (`data/history.duckdb`) — 全部 14 张表
+## 2. DuckDB (`data/history.duckdb`) — 全部 15 张表
 
 所有连接必须经过 `src/history_store.py::get_history_connection()`（按文件路径 `threading.RLock` 串行化）。默认路径由 `src/config.py::get_default_history_db_path()` 解析。
 
@@ -46,6 +47,12 @@
 | `stock_f10_checkpoint` | `PK (code)` | `src/concept_sync.py` (`upsert_f10_stock_concepts`) | 个股 F10 打标缓存检查点：`tag_count`, `updated_at` | 避免重复抓取已打标股票 |
 | `index_daily_bars` | `PK (trade_date, index_code)` | `src/anomaly_monitor.py` (`sync_benchmark_indices`) | 4 条交易所监管基准指数收盘价：`sh000002`, `sz399107`, `sz399102`, `sh000688` + `close`, `pct_chg` | 腾讯主源 + 新浪兜底；兼作轻量交易日历 |
 | `recent_qfq_bars` | `PK (trade_date, code)` | `src/anomaly_monitor.py` (`sync_anomaly_candidates_qfq`) | 近 45 日高涨幅/连板候选股前复权收盘价：`trade_date`, `code`, `close` | 保障 15:35 盘后严重异动 0.00% 误差 |
+| `schema_migrations` | `PK (version)` | `src/migrations.py` (`run_duckdb_migrations`) | DuckDB Schema 版本留痕：`version`, `name`, `applied_at`, `notes` | 配合 `ensure_duckdb_columns()` 实现 Class A 幂等加列升级，零丢失存量日线与 `CUSTOM_*` 题材 |
+
+### 2.1 双库 Schema 演进兼容性分级红线（强制执行）
+- **Class A（安全增量 · 默认唯一允许）**：新增表 (`CREATE TABLE IF NOT EXISTS`)、新增带默认值/可空列 (`ALTER TABLE ... ADD COLUMN`)、新增索引、扩展 JSON 键（`extra_json`）。老库零成本原地升级，100% 向前/向后兼容。
+- **Class B（衍生分析表重算）**：调整 `hist_market_daily`、`hist_industry_daily`、`concept_daily`、`theme_waves`、`dragon_candidates` 等可重算表的口径或字段，严禁触碰原始行情表与用户个人资产表。
+- **Class C（破坏性变更 · 默认禁止）**：修改主键、删除已有列或改变字段单位。必须在 `DECISIONS.md` 登记 ADR 并经人工确认，升级前强制备份并提供幂等数据搬迁脚本。
 
 ---
 
@@ -108,6 +115,9 @@
 | `PipelineReport` | `src/pipeline.py` | `steps`, `warnings`, `errors`, `@property all_ok` |
 | `SyncJobSnapshot` | `src/sync_jobs.py` | `job_id`, `title`, `status`, `stage`, `progress`, `detail`, `logs`, `started_at`, `finished_at`, `elapsed_sec`, `report`, `error`, `job_type`, `trigger_source`, `params`, `updates_summary`, `db_delta`, `extra` |
 | `JobLogRecord` | `src/job_logger.py` | `job_id`, `title`, `status`, `started_at`, `schema_version`, `job_type`, `trigger_source`, `finished_at`, `elapsed_sec`, `params`, `steps`, `updates_summary`, `db_delta`, `logs`, `warnings`, `errors`, `extra` |
+| `MigrationStep` | `src/migrations.py` | `version`, `name`, `compat_class` (`A`/`B`/`C`), `notes`, `apply_fn`（版本化幂等迁移步骤） |
+| `SchemaStatus` | `src/migrations.py` | `engine`, `db_path`, `exists`, `current_version`, `target_version`, `table_count`, `migrations_applied`, `is_up_to_date` |
+| `DiagnosticReport` | `src/diagnostics.py` | `generated_at`, `sqlite_schema`, `duckdb_schema`, `sqlite_counts`, `duckdb_counts`, `latest_eod`, `kline_fingerprints`, `anomaly_fingerprints`, `dragon_fingerprint`, `warnings` |
 
 ---
 
@@ -128,6 +138,7 @@
 - **异动监管扫描**：`src/anomaly_monitor.py::scan_market_severe_anomalies(...)` → `ui/common.py::cached_scan_severe_anomalies(..., db_fp)`（高标/连板页共享指纹缓存）
 - **后台异步任务与审计日志**：`ui/common.py::get_sync_job_manager()` → `SyncJobManager.submit_pipeline(...)` / `submit_task(...)` → `src/job_logger.py::persist_job_log(...)`（SQLite + JSONL）
 - **UI 导航单一事实来源**：`ui/common.py::WORKSPACE_NAV`、`VIEW_LABELS`、`PAGE_TOC_MAP` 与 `app.py` 路由、`ui/tab_*.py` 签名由 `tests/test_ui_navigation.py` 强校验。
+- **版本化 Schema 迁移与只读体检**：`src/migrations.py::run_sqlite_migrations` / `run_duckdb_migrations` / `get_*_schema_status`（由 `tests/test_migrations.py` 守护 3 代历史老库升级）；`src/diagnostics.py::collect_readonly_diagnostics` / `compare_diagnostic_fingerprints`（严格只读，零写库零联网，用于重构前后指纹对比）。
 
 ---
 
@@ -135,6 +146,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.11.0` | 2026-12-11 | Migrations / Diagnostics / Regression Net | **新增** SQLite 与 DuckDB `schema_migrations` 版本留痕表（同步维护 SQLite `PRAGMA user_version` 与升级前 `<data_dir>/backups/` 原子滚动备份）；**新增** `src/migrations.py`（`MigrationStep`、`SchemaStatus`、Class A/B/C 兼容性分级规范）与严格只读体检工具 `src/diagnostics.py`（`DiagnosticReport`、`collect_readonly_diagnostics`、`compare_diagnostic_fingerprints`）；**新增** 4 套防回归测试（`test_migrations.py`、`test_ui_smoke.py`、`test_e2e_pipeline.py`、`test_golden_regression.py`）。 |
 | `v1.10.0` | 2026-12-10 | SQLite / Config / Models / Perf APIs | **新增** SQLite 表 `sync_job_logs` 及按月文件契约 `data/logs/sync_jobs_YYYYMM.jsonl` (`schema_version=1`)；**新增** `JobLogRecord` 模型与 `src/job_logger.py`；**扩展** `LocalConfig.log_dir`、`PipelineStepResult(metrics, elapsed_sec)`、`SyncJobSnapshot(job_type, trigger_source, params, updates_summary, db_delta, extra)`；**新增**单连接批量读接口 `load_stock_kline_duckdb_payload()`、`load_stocks_preclose_on_date()` 与 `ui/common.py` WAL 指纹缓存层；**建立**本文档及 `tests/test_contracts.py` 自动化防漂移守卫。 |
 | `v1.9.0` | 2026-12-10 | Models / K-Line APIs | **新增** `src/kline_engine.py`（`StockKlineBundle`、`compute_qfq_bars_and_mas`、`sync_single_stock_recent_bars`、`load_stock_kline_bundle`）与 `ui/stock_viewer.py`；**新增** `load_stock_search_catalog`、`load_stock_meta_one`、`load_stock_dragon_waves`、`load_recent_market_trade_dates`；**扩展** `load_stock_kline()` 返回 `tradestatus`。 |
 | `v1.8.0` | 2026-12-10 | UI Navigation Contract | **确立** `ui/common.py::WORKSPACE_NAV`（4 工作区 × 11 子视图）与 `PAGE_TOC_MAP` 契约，引入 `tests/test_ui_navigation.py` 入口签名与锚点守卫。 |

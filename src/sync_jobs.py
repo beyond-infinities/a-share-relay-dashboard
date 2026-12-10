@@ -229,7 +229,6 @@ class SyncJobManager:
             if self._active_job is None or self._active_job.job_id != job_id:
                 return
             snap = self._active_job
-            snap.status = status
             snap.progress = 1.0 if status == "completed" else snap.progress
             snap.finished_at = now_str
             snap.elapsed_sec = round(max(0.0, time.perf_counter() - self._active_start_ts), 1)
@@ -247,12 +246,6 @@ class SyncJobManager:
                 f"[{now_str[11:]}] 结束({status}) · 耗时 {snap.elapsed_sec:.1f}s"
                 + (f" · {updates_summary}" if updates_summary else "")
             )
-            cloned = self._clone(snap)
-            self._history.insert(0, cloned)
-            self._history = self._history[: self._max_history]
-            self._active_job = None
-            self._active_start_ts = 0.0
-
             if self._persist:
                 steps_serialized = [
                     {
@@ -266,24 +259,25 @@ class SyncJobManager:
                     for s in (report.steps if report else [])
                 ]
                 record_to_persist = JobLogRecord(
-                    job_id=cloned.job_id,
-                    title=cloned.title,
-                    status=cloned.status,
-                    started_at=cloned.started_at,
-                    job_type=cloned.job_type,
-                    trigger_source=cloned.trigger_source,
-                    finished_at=cloned.finished_at,
-                    elapsed_sec=cloned.elapsed_sec,
-                    params=dict(cloned.params),
+                    job_id=snap.job_id,
+                    title=snap.title,
+                    status=status,
+                    started_at=snap.started_at,
+                    job_type=snap.job_type,
+                    trigger_source=snap.trigger_source,
+                    finished_at=snap.finished_at,
+                    elapsed_sec=snap.elapsed_sec,
+                    params=dict(snap.params),
                     steps=steps_serialized,
-                    updates_summary=cloned.updates_summary,
-                    db_delta=dict(cloned.db_delta),
-                    logs=list(cloned.logs),
+                    updates_summary=snap.updates_summary,
+                    db_delta=dict(snap.db_delta),
+                    logs=list(snap.logs),
                     warnings=list(report.warnings) if report else [],
                     errors=list(report.errors) if report else ([error] if error else []),
-                    extra=dict(cloned.extra),
+                    extra=dict(snap.extra),
                 )
 
+        # Persist audit record BEFORE flipping in-memory status to completed/failed so UI/restart hydration never races
         if record_to_persist is not None:
             try:
                 persist_job_log(
@@ -293,6 +287,16 @@ class SyncJobManager:
                 )
             except Exception:
                 pass
+
+        with self._lock:
+            if self._active_job is None or self._active_job.job_id != job_id:
+                return
+            self._active_job.status = status
+            cloned = self._clone(self._active_job)
+            self._history.insert(0, cloned)
+            self._history = self._history[: self._max_history]
+            self._active_job = None
+            self._active_start_ts = 0.0
 
     def submit_task(
         self,
@@ -375,25 +379,27 @@ class SyncJobManager:
         options: PipelineOptions,
         *,
         bypass_proxy: bool = True,
-        db_path: Path | str = DEFAULT_DB_PATH,
-        history_db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+        db_path: Path | str | None = None,
+        history_db_path: Path | str | None = None,
         job_type: str = "pipeline",
         trigger_source: str = "ui",
     ) -> tuple[bool, SyncJobSnapshot | str]:
         """Submit a PipelineOptions execution asynchronously on the background thread."""
+        eff_db = db_path if db_path is not None else self._db_path
+        eff_hist = history_db_path if history_db_path is not None else self._history_db_path
         params_dict = {**asdict(options), "bypass_proxy": bool(bypass_proxy)}
         return self.submit_task(
             title,
             lambda cb: run_unified_sync_pipeline(
                 options,
                 bypass_proxy=bypass_proxy,
-                db_path=db_path,
-                history_db_path=history_db_path,
+                db_path=eff_db,
+                history_db_path=eff_hist,
                 status_cb=cb,
             ),
             job_type=job_type,
             trigger_source=trigger_source,
             params=params_dict,
-            db_path=db_path,
-            history_db_path=history_db_path,
+            db_path=eff_db,
+            history_db_path=eff_hist,
         )

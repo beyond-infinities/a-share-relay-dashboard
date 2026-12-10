@@ -55,6 +55,8 @@
 - **用户使用手册（各按钮与页面详解）**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **开发与迭代上下文（PRD、技术架构、版本与接口细节）**：[docs/DEVELOPER_CONTEXT.md](docs/DEVELOPER_CONTEXT.md)
 - **中长期演进路线图（数据驱动优化与架构规划）**：[docs/ROADMAP.md](docs/ROADMAP.md)
+- **下一阶段分阶段执行手册 (`v1.11`–`v1.14`)**：[docs/NEXT_STAGE_PLAN.md](docs/NEXT_STAGE_PLAN.md)
+- **本机只读体检与回归核验**：终端运行 `.\.venv\Scripts\python.exe -m src.diagnostics`（严格只读，零写入零联网）
 - **Phase 2 统一平台蓝图（交割单分析 + 历史行情底座 + 策略回测/探测）**：[docs/PHASE2_BLUEPRINT.md](docs/PHASE2_BLUEPRINT.md)
 - **Phase 3 主线龙头引擎设计（概念波段 + 涨幅前3剪枝 + 5m VWAP）**：[docs/PHASE3_DRAGON_ENGINE.md](docs/PHASE3_DRAGON_ENGINE.md)
 

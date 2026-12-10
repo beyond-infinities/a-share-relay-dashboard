@@ -105,3 +105,8 @@
 ### 19. Windows 代理、PowerShell 5.1 引号与 Git 所有权/推送重置
 - **现象**：本机代理导致国内行情 SSL 超时（需直连），而推送 `github.com` 直连又易出现 `Recv failure: Connection was reset`（需走系统代理）；PowerShell 5.1 不支持 `&&`/`||` 且内联双引号转义易吞引号；跨盘目录执行 Git 偶发 `dubious ownership`。
 - **解法**：行情默认直连模式（可在 `config.local.toml` 的 `[network].bypass_proxy` 定制）；推送 GitHub 遇重置时优先读取 `config.local.toml` 的 `[network].git_push_proxy` 或 Windows 注册表 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyServer` 并单次传入 `-c http.proxy=...`；跨盘 Git 命令按 `[git].safe_directory` 传入 `-c safe.directory=<REPO_ROOT>`。
+
+### 20. 类方法默认参数在定义时绑定 `DEFAULT_DB_PATH` 绕过实例隔离（`SyncJobManager.submit_pipeline`）
+- **现象**：测试中构造 `SyncJobManager(db_path=tmp_sql, history_db_path=tmp_duck)` 后调用 `mgr.submit_pipeline(...)`（未显式重传路径），由于方法签名写死 `db_path=DEFAULT_DB_PATH` 而非 `None`，导致实例配置的临时路径被忽略并误写了真实生产库。
+- **根因**：Python 函数默认参数在定义期即求值固定；当实例类已保存 `self._db_path` 时，对外方法若再用模块常量作默认值，调用方省略参数就会静默覆盖实例属性。
+- **解法**：`SyncJobManager.submit_pipeline()` 签名改为 `db_path: Path | str | None = None, history_db_path: Path | str | None = None`，内部回退至 `self._db_path` / `self._history_db_path`；所有端到端与 UI 冒烟测试增加生产双库 `(mtime_ns, size)` 前后一致性断言强制拦截越界写入。

@@ -12,6 +12,7 @@ import duckdb
 import pandas as pd
 
 from src.config import get_default_history_db_path
+from src.migrations import run_duckdb_migrations
 
 DEFAULT_HISTORY_DB_PATH = get_default_history_db_path()
 
@@ -45,6 +46,16 @@ def get_history_connection(
             yield conn
         finally:
             conn.close()
+
+
+def reset_history_db_init_cache(db_path: Path | str | None = None) -> None:
+    """Clear cached initialization keys (primarily for tests replacing DB files at the same path)."""
+    with _LOCKS_GUARD:
+        if db_path is None:
+            _INITIALIZED_DB_KEYS.clear()
+        else:
+            target = str(Path(db_path).resolve())
+            _INITIALIZED_DB_KEYS.difference_update({k for k in _INITIALIZED_DB_KEYS if k[0] == target})
 
 
 def init_history_db(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> None:
@@ -241,8 +252,16 @@ def init_history_db(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> None:
                 close DOUBLE NOT NULL,
                 PRIMARY KEY (trade_date, code)
             );
+
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name VARCHAR NOT NULL,
+                applied_at VARCHAR NOT NULL,
+                notes VARCHAR NOT NULL DEFAULT ''
+            );
             """
         )
+        run_duckdb_migrations(conn)
     try:
         cache_key = (str(path.resolve()), path.stat().st_ctime_ns)
         with _LOCKS_GUARD:

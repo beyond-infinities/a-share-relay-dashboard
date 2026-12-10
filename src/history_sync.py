@@ -309,9 +309,9 @@ def sync_baostock_history(
     init_history_db(db_path)
     report = HistorySyncReport()
 
-    target_end_dt = pd.to_datetime(end_date) if end_date else pd.Timestamp.now()
+    target_end_dt = pd.to_datetime(end_date).to_pydatetime() if end_date else datetime.now()
     if not end_date and (target_end_dt.hour < 15):
-        target_end_dt = target_end_dt - pd.Timedelta(days=1)
+        target_end_dt = target_end_dt - timedelta(days=1)
     end_dash = target_end_dt.strftime("%Y-%m-%d")
     end_ymd = target_end_dt.strftime("%Y%m%d")
     start_dash = (target_end_dt - timedelta(days=int(years * 366))).strftime("%Y-%m-%d")
@@ -386,7 +386,7 @@ def sync_baostock_history(
 
             # Fetch with 15-day overlap so lianban streaks stay continuous across incremental syncs
             if last_done:
-                inc_start = (pd.to_datetime(last_done) - pd.Timedelta(days=20)).strftime("%Y-%m-%d")
+                inc_start = (datetime.strptime(last_done, "%Y%m%d") - timedelta(days=20)).strftime("%Y-%m-%d")
             else:
                 inc_start = start_dash
 

@@ -197,3 +197,33 @@ def test_sync_job_manager_async_lifecycle_and_concurrency_guard():
     assert err_snap.status == "failed"
     assert "boom" in (err_snap.error or "")
 
+
+def test_sync_job_manager_submit_pipeline_uses_instance_db_paths(tmp_path):
+    """Ensure submit_pipeline defaults to the manager's configured db_path/history_db_path, not global defaults."""
+    import time
+
+    from src.pipeline import PipelineReport, PipelineStepResult
+    from src.sync_jobs import SyncJobManager
+
+    sql_db = tmp_path / "isolated_market.db"
+    duck_db = tmp_path / "isolated_history.duckdb"
+    captured: dict = {}
+
+    def _fake_pipeline(opts, *, bypass_proxy=True, db_path=None, history_db_path=None, status_cb=None):
+        captured["db_path"] = db_path
+        captured["history_db_path"] = history_db_path
+        return PipelineReport(steps=[PipelineStepResult("stub", True, "ok")])
+
+    mgr = SyncJobManager(max_history=3, db_path=sql_db, history_db_path=duck_db, persist=False)
+    with patch("src.sync_jobs.run_unified_sync_pipeline", side_effect=_fake_pipeline):
+        ok, _ = mgr.submit_pipeline("隔离测试", PipelineOptions(sync_eod=False, sync_concepts=False, refresh_trades=False))
+        assert ok is True
+        for _ in range(100):
+            cur = mgr.get_latest_snapshot()
+            if cur and cur.status != "running":
+                break
+            time.sleep(0.02)
+
+    assert captured["db_path"] == sql_db
+    assert captured["history_db_path"] == duck_db
+

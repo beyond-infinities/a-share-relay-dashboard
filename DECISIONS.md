@@ -85,3 +85,10 @@
   2. **SQLite + 按月 JSONL 双落盘任务日志 (`src/job_logger.py`)**：每次任务执行前后自动抓双库轻量快照算 `db_delta`（Before → After），同时写入 `sync_job_logs`（供前端重启恢复与筛选）与 `<log_dir>/sync_jobs_YYYYMM.jsonl`（带 `schema_version=1` 与 `extra` 扩展区，敏感字段自动脱敏）；
   3. **单一事实来源契约 + 自动规则 + 测试拦截**：新增 [docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md)、`.agents/rules/dev-standards-and-contracts.md` (`trigger: always_on`) 与 `tests/test_contracts.py`，确保所有真实数据表与核心 Dataclass 100% 留痕同步；
   4. **UI 开源框架分阶段演进（体验优化、暂不重写）**：近期首选在现有 Streamlit 架构内嵌入 **TradingView Lightweight Charts (Apache 2.0)**（Canvas 金融级 K 线）配合轻量组件美化（`streamlit-shadcn-ui` / `streamlit-aggrid`）；若后续 Streamlit 重跑模型确成核心瓶颈，再按顺序评估纯 Python **NiceGUI (MIT)** 或 **FastAPI + React + shadcn/ui**。
+
+## ADR-015：双库版本化 Schema 迁移引擎 + 四层防回归测试安全网 (`v1.11.0`)
+- **背景**：在进入大规模代码瘦身（Phase 2）、当日全市场增量日K与 N 天回溯（Phase 3）及新用户引导（Phase 4）前，原代码库存在两项结构性风险：(1) `history.duckdb` 仅有 `CREATE TABLE IF NOT EXISTS` 而无版本留痕或老表加列机制，`market.db` 也仅有零散 `ALTER TABLE` 且无升级前备份；(2) 原 49 个离线测试覆盖了算法公式，但未真实执行 11 个 UI 子页渲染逻辑、未演练历史老库原地升级，且流水线测试过度 Mock，无法向用户强证明“重构或迭代不改变老功能”。
+- **决策**：
+  1. **统一版本化迁移引擎 (`src/migrations.py`)**：双库新增 `schema_migrations` 版本表（SQLite 同步维护 `PRAGMA user_version`），确立 **Class A（安全增量）/ Class B（衍生重算）/ Class C（破坏性变更禁令）** 三级红线；老 SQLite 库跨版本升级前自动使用 `sqlite3.Connection.backup()` 创建 WAL-safe 原子备份至 `<data_dir>/backups/`（滚动保留 3 份）；
+  2. **四层防回归安全网**：新增 `tests/test_migrations.py`（3 代老库原地升级与零丢个人资产验证）、`tests/test_ui_smoke.py`（`DummyStreamlit` 驱动 11 个子页 + KPI 头 + K 线面板在空库/满库 26 组真实渲染路径冒烟，绕开 Windows 沙盒 `AppTest` 阻塞）、`tests/test_e2e_pipeline.py`（仅 Mock 外网边界的真实双库 5 阶段串联，并校验绝不触碰生产库）、`tests/test_golden_regression.py`（6 大量化引擎数值黄金快照锁）；
+  3. **严格只读本机实库体检 CLI (`src/diagnostics.py`)**：通过 SQLite `?mode=ro` 与 DuckDB `read_only=True` 计算情绪、K 线前复权 MA、异动偏离与龙头波段的确定性指纹，支持 `--save-baseline` / `--compare` 在重构前后做零写入、零误差实盘级核验。

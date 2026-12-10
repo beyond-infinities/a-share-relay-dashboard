@@ -44,7 +44,7 @@ def test_every_sqlite_and_duckdb_table_is_documented_in_data_contracts(tmp_path:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-    assert len(sqlite_tables) >= 12
+    assert len(sqlite_tables) >= 13
     for tbl in sorted(sqlite_tables):
         assert f"`{tbl}`" in contracts_text, (
             f"SQLite table '{tbl}' is missing from docs/DATA_CONTRACTS.md — update the contract registry & changelog!"
@@ -60,7 +60,7 @@ def test_every_sqlite_and_duckdb_table_is_documented_in_data_contracts(tmp_path:
                 "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
             ).fetchall()
         }
-    assert len(duck_tables) >= 14
+    assert len(duck_tables) >= 15
     for tbl in sorted(duck_tables):
         assert f"`{tbl}`" in contracts_text, (
             f"DuckDB table '{tbl}' is missing from docs/DATA_CONTRACTS.md — update the contract registry & changelog!"
@@ -81,7 +81,8 @@ def test_every_src_dataclass_is_documented_in_data_contracts():
 def test_data_contracts_changelog_and_governance_rule_links():
     contracts_text = (REPO_ROOT / "docs" / "DATA_CONTRACTS.md").read_text(encoding="utf-8")
     assert "Contract Changelog" in contracts_text
-    assert "`v1.10.0`" in contracts_text
+    assert "`v1.11.0`" in contracts_text
+    assert "schema_migrations" in contracts_text
     assert "sync_jobs_YYYYMM.jsonl" in contracts_text
 
     rule_path = REPO_ROOT / ".agents" / "rules" / "dev-standards-and-contracts.md"

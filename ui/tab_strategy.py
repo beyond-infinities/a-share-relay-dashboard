@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -86,7 +87,7 @@ def render_strategy_tab() -> None:
     st.markdown("**2️⃣ A股交易约束与回测区间**")
     min_d_dt = pd.to_datetime(hist_stats["min_date"]).date()
     max_d_dt = pd.to_datetime(hist_stats["max_date"]).date()
-    default_start_dt = max(min_d_dt, (pd.Timestamp(max_d_dt) - pd.Timedelta(days=365)).date())
+    default_start_dt = max(min_d_dt, max_d_dt - timedelta(days=365))
 
     e1, e2, e3, e4 = st.columns(4)
     bt_start = e1.date_input("回测开始日期", value=default_start_dt, min_value=min_d_dt, max_value=max_d_dt, key="bt_start")
