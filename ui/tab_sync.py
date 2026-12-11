@@ -9,8 +9,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.config import load_local_config
-from src.db import clear_usage_events, list_synced_dates, load_usage_summary
-from src.history_store import get_dragon_stats, get_history_stats, load_f10_stats
+from src.data_readiness import DataReadinessReport, get_starter_packs
+from src.db import clear_usage_events, load_usage_summary
 from src.history_sync import rebuild_historical_emotion
 from src.job_logger import JOB_TYPE_LABELS, load_persisted_job_logs
 from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult
@@ -19,8 +19,9 @@ from src.trade_analytics import refresh_trade_round_trips
 from ui.common import (
     CYAN,
     ORANGE,
+    VIEW_LABELS,
     apply_chart_layout,
-    cached_daily_bars_gap,
+    cached_data_readiness,
     fmt_date,
     get_db_cache_fingerprint,
     get_sync_job_manager,
@@ -264,8 +265,87 @@ def _render_live_job_history() -> None:
         )
 
 
-def _submit_async_feedback(ok: bool, info, action_tag: str) -> None:
-    submit_async_feedback(ok, info, page_name="🔄 数据同步与任务", action_tag=action_tag)
+def _submit_async_feedback(ok: bool, info, action_tag: str, detail: str | None = None) -> None:
+    submit_async_feedback(ok, info, page_name="🔄 数据同步与任务", action_tag=action_tag, detail=detail)
+
+
+def _render_cold_start_wizard(
+    readiness: DataReadinessReport,
+    *,
+    mgr,
+    is_busy: bool,
+    bypass_proxy: bool,
+) -> None:
+    """Render the 3-tier cold-start onboarding wizard (auto-expanded on cold start, collapsed when ready)."""
+    render_section_anchor("sync-wizard")
+    m = readiness.metrics
+    stage_notes = {
+        "empty": "检测到本地数据库尚未初始化 · 推荐先跑档位 1（1–2 分钟立即可用）",
+        "bootstrap": "基础底座尚未补齐 · 推荐按下方档位一键初始化",
+        "starter_ready": "已完成极速上手 · 展开可一键升级标准实战包 / 3 年量化包",
+        "short_term_ready": "短线实战已就绪 · 展开可一键升级 3 年完整量化回测包",
+        "quant_ready": "3 年完整量化底座已就绪 · 已自动折叠，展开可随时按档补齐",
+    }
+    stage_note = stage_notes.get(readiness.overall_stage, "按需选择初始化档位")
+    exp_title = (
+        f"🧭 新手 3 档冷启动向导（{stage_note} · "
+        f"{readiness.ready_view_count}/{readiness.total_view_count} 个视图就绪）"
+    )
+
+    with st.expander(exp_title, expanded=bool(readiness.is_cold_start)):
+        st.caption(
+            f"📌 3 个档位均采用**后台异步 + 断点续传**执行，永不覆盖你的复盘笔记、交割单与 `CUSTOM_*` 精选题材。"
+            f" | 当前监管基准指数：**{m.index_codes_count}/4 条**（{m.index_days} 天）"
+            f" | 全市场日线深度：**{m.daily_bars_bulk_days} 天**"
+        )
+        packs = get_starter_packs()
+        cols = st.columns(len(packs))
+        for col, pack in zip(cols, packs):
+            is_rec = pack.pack_id == readiness.recommended_pack_id
+            with col:
+                with st.container(border=True):
+                    st.markdown(f"#### {pack.title}")
+                    if is_rec:
+                        st.caption(f"⭐ **当前推荐** · {pack.badge} · 预计耗时：`{pack.eta_label}`")
+                    else:
+                        st.caption(f"{pack.badge} · 预计耗时：`{pack.eta_label}`")
+                    st.markdown(pack.summary)
+                    st.markdown("\n".join(f"- {item}" for item in pack.includes))
+
+                    if len(pack.unlocks_views) >= readiness.total_view_count:
+                        unlock_txt = "全部 11 个子视图（含 3 年策略回测与 5m VWAP）"
+                    else:
+                        unlock_txt = "、".join(VIEW_LABELS.get(v, v) for v in pack.unlocks_views)
+                    st.caption(f"🔓 解锁视图：{unlock_txt}")
+
+                    btn_label = (
+                        "⏳ 后台同步中..."
+                        if is_busy
+                        else f"🚀 一键启动档位 {pack.tier_num}（{pack.eta_label.split(' · ')[0]}）"
+                    )
+                    if st.button(
+                        btn_label,
+                        type="primary" if is_rec else "secondary",
+                        use_container_width=True,
+                        disabled=is_busy,
+                        key=f"sc_wizard_run_{pack.pack_id}",
+                    ):
+                        ok, info = mgr.submit_pipeline(
+                            pack.job_title,
+                            pack.options,
+                            bypass_proxy=bypass_proxy,
+                            job_type="pipeline",
+                            trigger_source=f"sync_center_wizard_{pack.pack_id}",
+                        )
+                        _submit_async_feedback(
+                            ok,
+                            info,
+                            action_tag=f"wizard_{pack.pack_id}",
+                            detail=(
+                                f"tier={pack.tier_num},eod={pack.options.eod_days},"
+                                f"hist={pack.options.history_mode}"
+                            ),
+                        )
 
 
 def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> None:
@@ -278,54 +358,52 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     mgr = get_sync_job_manager()
     is_busy = mgr.is_running()
 
-    # 1. Local database health dashboard
+    # 1. Local database health dashboard (single WAL-cached read-only dual-DB probe)
     render_section_anchor("sync-health")
-    synced_dates = list_synced_dates()
-    hist_stats = get_history_stats()
-    d_stats = get_dragon_stats()
-    f10_stats = load_f10_stats()
-    gap_status = cached_daily_bars_gap(get_db_cache_fingerprint())
+    readiness = cached_data_readiness(get_db_cache_fingerprint())
+    m = readiness.metrics
+    gap_status = readiness.gap_status
 
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric(
         "盘后复盘库",
-        f"{len(synced_dates)} 天",
-        delta=f"最新 {fmt_date(synced_dates[0])}" if synced_dates else "待初始化",
+        f"{m.eod_days} 天",
+        delta=f"最新 {fmt_date(m.eod_max_date)}" if m.eod_max_date else "待初始化",
         delta_color="off",
     )
     m2_delta = (
-        f"全市场至 {fmt_date(gap_status.bulk_max_date)} · {hist_stats['bar_count']:,}条"
+        f"全市场至 {fmt_date(gap_status.bulk_max_date)} · {m.daily_bars_count:,}条"
         if gap_status.bulk_max_date
-        else (f"{hist_stats['bar_count']:,} 条日线" if hist_stats["bar_count"] else "待拉取")
+        else (f"{m.daily_bars_count:,} 条日线" if m.daily_bars_count else "待拉取")
     )
     m2.metric(
         "历史日线底座",
-        f"{hist_stats['stock_count']} 股",
+        f"{m.daily_bar_stock_count} 股",
         delta=m2_delta,
         delta_color="off",
     )
     m3.metric(
         "大盘情绪历史",
-        f"{hist_stats['rebuilt_days']} 天",
-        delta=f"至 {fmt_date(hist_stats['max_date'])}" if hist_stats["max_date"] else "-",
+        f"{m.rebuilt_emotion_days} 天",
+        delta=f"至 {fmt_date(m.daily_bars_max_date)}" if m.daily_bars_max_date else "-",
         delta_color="off",
     )
     m4.metric(
         "F10 多标签覆盖",
-        f"{f10_stats['f10_stocks']} 股",
-        delta=f"有效概念 {d_stats['active_concepts']} 个",
+        f"{m.f10_stocks} 股",
+        delta=f"有效概念 {m.active_concepts} 个",
         delta_color="off",
     )
     m5.metric(
         "自定义精选题材",
-        f"{f10_stats['custom_themes']} 个",
-        delta=f"3日确认波段 {d_stats['sustained_waves']} 个",
+        f"{m.custom_themes} 个",
+        delta=f"3日确认波段 {m.sustained_waves_count} 个",
         delta_color="off",
     )
     m6.metric(
         "剪枝5m分歧日",
-        f"{d_stats['bars_5m_pairs']} 组",
-        delta=f"龙头记录 {d_stats['candidates']:,} 条",
+        f"{m.bars_5m_pairs} 组",
+        delta=f"龙头记录 {m.dragon_candidates_count:,} 条",
         delta_color="off",
     )
 
@@ -334,6 +412,11 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
             st.caption(
                 f"✅ 日线全市场覆盖已最新：至 `{fmt_date(gap_status.bulk_max_date)}`"
                 f"（最新日覆盖 **{gap_status.latest_day_coverage:,}** / {gap_status.stock_meta_count or gap_status.daily_bar_stock_count:,} 股，快同步 0 冗余调用）。"
+            )
+        elif m.daily_bars_bulk_days < 30 and gap_status.today_covered:
+            st.caption(
+                f"ℹ️ 当前已有 **{m.daily_bars_bulk_days}** 天全市场日线（已含最新日 `{fmt_date(gap_status.bulk_max_date)}`）；"
+                "可在下方冷启动向导一键升级「档位 2 · 短线实战标准包」或在②卡片回溯近 30~60 天解锁 30 日异动与主线波段。"
             )
         elif not gap_status.needs_manual_backfill:
             st.caption(
@@ -359,6 +442,11 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         f"SQLite: `{cfg.market_db_path}` | DuckDB: `{cfg.history_db_path}` | "
         f"默认代理：**{'直连' if cfg.bypass_proxy else '系统代理'}**"
     )
+
+    st.divider()
+
+    # 1.5 Cold-start 3-tier onboarding wizard (auto-collapsed once data is ready)
+    _render_cold_start_wizard(readiness, mgr=mgr, is_busy=is_busy, bypass_proxy=bypass_proxy)
 
     st.divider()
 
@@ -542,7 +630,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         if st.button(
             "⚡ 独立异步：近30天波段增量重算",
             use_container_width=True,
-            disabled=is_busy or (d_stats["active_concepts"] == 0),
+            disabled=is_busy or (m.active_concepts == 0),
             help="仅重算最近30天活跃主线波段与龙头评分，历史波段完整保留，不跑全量3年",
         ):
             ok, info = mgr.submit_pipeline(
@@ -568,7 +656,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         if p5_a.button(
             f"⏱️ 独立异步：剪枝5m同步(近{int(standalone_5m_days)}天)",
             use_container_width=True,
-            disabled=is_busy or (d_stats["active_concepts"] == 0),
+            disabled=is_busy or (m.active_concepts == 0),
             help="仅拉取近 N 天主线分歧日缺失的 5 分钟 K 线并增量重算龙头分",
         ):
             ok, info = mgr.submit_pipeline(
@@ -593,7 +681,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         if st.button(
             "🧱 独立异步：全量3年波段重建",
             use_container_width=True,
-            disabled=is_busy or (d_stats["active_concepts"] == 0),
+            disabled=is_busy or (m.active_concepts == 0),
             help="完整重算 3 年全历史概念波段（仅大批量新增概念或首次初始化时需要）",
         ):
             ok, info = mgr.submit_pipeline(
@@ -643,7 +731,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         if st.button(
             "📐 异步重算全量3年情绪",
             use_container_width=True,
-            disabled=is_busy or (hist_stats["bar_count"] == 0),
+            disabled=is_busy or (m.daily_bars_count == 0),
             help="显式全量重算 3 年历史大盘情绪与行业热度（日常近 N 天回溯已自动走 <1s 增量重算）",
         ):
             def _run_emo(cb):

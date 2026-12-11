@@ -14,6 +14,7 @@ from datetime import date
 import functools
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
@@ -55,6 +56,7 @@ class _DummyStreamlit:
         self.figures: list[Any] = []
         self.dataframes: list[Any] = []
         self.messages: list[tuple[str, str]] = []
+        self.expanders: list[tuple[str, bool]] = []
 
     def __enter__(self):
         return self
@@ -69,7 +71,8 @@ class _DummyStreamlit:
     def tabs(self, labels, **kwargs):
         return [self for _ in range(len(labels))]
 
-    def expander(self, *args, **kwargs):
+    def expander(self, label="", expanded=False, *args, **kwargs):
+        self.expanders.append((str(label), bool(expanded)))
         return self
 
     def container(self, *args, **kwargs):
@@ -290,6 +293,7 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
 
     # Redirect ui.common fingerprint & cached_* helpers directly to tmp DBs (bypassing Streamlit's cache_data)
     from src.anomaly_monitor import scan_market_severe_anomalies
+    from src.data_readiness import evaluate_data_readiness
     from src.history_store import (
         get_dragon_stats,
         get_history_stats,
@@ -313,6 +317,16 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
             db_path=duck_db,
             market_db_path=sql_db,
             allow_network_calendar=False,
+        ),
+    )
+    monkeypatch.setattr(
+        ui_common,
+        "cached_data_readiness",
+        lambda _fp, max_auto_gap_days=7, default_backfill_days=30: evaluate_data_readiness(
+            db_path=sql_db,
+            history_db_path=duck_db,
+            max_auto_gap_days=max_auto_gap_days,
+            default_backfill_days=default_backfill_days,
         ),
     )
     monkeypatch.setattr(
@@ -350,7 +364,7 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     monkeypatch.setattr(ui_tab_dragon, "cached_dragon_stats", ui_common.cached_dragon_stats)
     monkeypatch.setattr(ui_tab_trades, "cached_history_stats", ui_common.cached_history_stats)
     monkeypatch.setattr(ui_tab_strategy, "cached_history_stats", ui_common.cached_history_stats)
-    monkeypatch.setattr(ui_tab_sync, "cached_daily_bars_gap", ui_common.cached_daily_bars_gap)
+    monkeypatch.setattr(ui_tab_sync, "cached_data_readiness", ui_common.cached_data_readiness)
     monkeypatch.setattr(ui_stock_viewer, "cached_stock_kline_bundle", ui_common.cached_stock_kline_bundle)
 
     # Redirect direct DB helper imports inside each UI module
@@ -637,6 +651,101 @@ def test_sync_center_presets_and_card2_history_modes(tmp_path: Path, monkeypatch
         dummy_st.session_state["sc_preset"] = "custom"
         dummy_st.session_state["sc_history_mode"] = mode
         ui_tab_sync.render_sync_center_tab(latest_td, bypass_proxy=True)
+
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_sync_center_cold_start_wizard_auto_collapse_and_submission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cold-start 3-tier wizard auto-expands on empty DB, auto-collapses when ready, and submits exact options."""
+    from src.data_readiness import DataHealthMetrics, DataReadinessReport, get_starter_pack
+    from src.history_sync import DailyBarsGapStatus
+
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    sql_db = tmp_path / "wiz_market.db"
+    duck_db = tmp_path / "wiz_history.duckdb"
+    log_dir = tmp_path / "logs"
+    init_db(sql_db)
+    init_history_db(duck_db)
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    # 1. Empty DB -> wizard expander auto-expanded
+    ui_tab_sync.render_sync_center_tab(None, bypass_proxy=True)
+    wiz_exp = [e for e in dummy_st.expanders if "新手 3 档冷启动向导" in e[0]]
+    assert len(wiz_exp) == 1
+    assert wiz_exp[0][1] is True
+
+    # 2. Clicking each of the 3 tier buttons submits the matching StarterPackSpec options
+    submitted: list[tuple[str, Any, dict[str, Any]]] = []
+    fake_mgr = ui_tab_sync.get_sync_job_manager()
+
+    def _capture_submit(title, options, **kwargs):
+        submitted.append((title, options, kwargs))
+        return True, SimpleNamespace(title=title)
+
+    monkeypatch.setattr(fake_mgr, "submit_pipeline", _capture_submit)
+    click_target = {"key": ""}
+    monkeypatch.setattr(dummy_st, "button", lambda *a, key=None, **kw: key == click_target["key"])
+
+    for pack_id in ("quick_start", "short_term_standard", "full_quant_3y"):
+        click_target["key"] = f"sc_wizard_run_{pack_id}"
+        ui_tab_sync.render_sync_center_tab(None, bypass_proxy=True)
+        expected = get_starter_pack(pack_id)
+        title, opts, kwargs = submitted[-1]
+        assert title == expected.job_title
+        assert opts == expected.options
+        assert kwargs["bypass_proxy"] is True
+        assert kwargs["job_type"] == "pipeline"
+        assert kwargs["trigger_source"] == f"sync_center_wizard_{pack_id}"
+
+    # 3. Ready DB -> wizard expander auto-collapsed
+    click_target["key"] = ""
+    dummy_st.expanders.clear()
+    ready_report = DataReadinessReport(
+        overall_stage="quant_ready",
+        is_cold_start=False,
+        recommended_pack_id="",
+        ready_view_count=11,
+        total_view_count=11,
+        metrics=DataHealthMetrics(
+            market_db_exists=True,
+            eod_days=20,
+            eod_max_date="20261210",
+            history_db_exists=True,
+            daily_bar_stock_count=5200,
+            daily_bars_count=3_700_000,
+            daily_bars_bulk_days=730,
+            daily_bars_max_date="20261210",
+            rebuilt_emotion_days=730,
+            f10_stocks=1700,
+            active_concepts=450,
+            theme_waves_count=6000,
+            sustained_waves_count=4000,
+            index_days=140,
+            index_codes_count=4,
+        ),
+        gap_status=DailyBarsGapStatus(
+            target_date="20261210",
+            duckdb_max_date="20261210",
+            bulk_max_date="20261210",
+            gap_trading_days=0,
+            stock_meta_count=5200,
+            daily_bar_stock_count=5200,
+            latest_day_coverage=5200,
+            today_covered=True,
+            needs_manual_backfill=False,
+            strategy_tier="up_to_date",
+        ),
+    )
+    monkeypatch.setattr(ui_tab_sync, "cached_data_readiness", lambda _fp: ready_report)
+    ui_tab_sync.render_sync_center_tab("20261210", bypass_proxy=True)
+    wiz_exp_ready = [e for e in dummy_st.expanders if "新手 3 档冷启动向导" in e[0]]
+    assert len(wiz_exp_ready) == 1
+    assert wiz_exp_ready[0][1] is False
 
     assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
     assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before

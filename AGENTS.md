@@ -11,6 +11,7 @@
 - **历史踩坑与排雷百科**：[docs/PITFALLS.md](docs/PITFALLS.md)（改动爬虫、并发、DuckDB、Plotly、Streamlit 或 PowerShell 命令前必查）
 - **中长期演进规划**：[docs/ROADMAP.md](docs/ROADMAP.md)
 - **详细技术架构与版本日志**：[docs/DEVELOPER_CONTEXT.md](docs/DEVELOPER_CONTEXT.md)
+- **Gemini 与 Codex 协作约定**：[docs/AI_COLLABORATION.md](docs/AI_COLLABORATION.md)（多模型任务的主写分工、独立复核、验收与交接入口；满足本约定的一次跨模型复核计入现有 `diff-review-workflow`）
 - **专题规则与工作流技能**：`.agents/rules/*.md`（Antigravity 通过 `trigger: always_on` 自动注入；其他不支持自动发现的 Agent 应主动阅读）与 `.agents/skills/*/SKILL.md`
 
 ## 2. 本机配置与状态消费协议（Agent / Gemini / 脚本必读）

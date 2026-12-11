@@ -10,6 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.anomaly_monitor import AnomalyScanResult, scan_market_severe_anomalies
+from src.data_readiness import DataReadinessReport, evaluate_data_readiness
 from src.db import DEFAULT_DB_PATH, record_usage_event
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
@@ -107,6 +108,7 @@ PAGE_TOC_MAP: dict[str, list[tuple[str, str]]] = {
     ],
     "sync_center": [
         ("sync-health", "🩺 本地数据健康总览"),
+        ("sync-wizard", "🧭 新手 3 档冷启动向导"),
         ("sync-pipeline", "1️⃣ 统一异步流水线"),
         ("sync-stage4", "2️⃣ 第四步独立异步专区"),
         ("sync-logs", "3️⃣ 后台任务实时日志"),
@@ -190,6 +192,17 @@ def _file_sig(path: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+def _wal_sig(path: Path) -> tuple[int, int]:
+    """Ignore empty 0-byte WAL placeholders created by SQLite `?mode=ro` readers."""
+    try:
+        st_res = path.stat()
+        if st_res.st_size == 0:
+            return (0, 0)
+        return int(st_res.st_mtime_ns), int(st_res.st_size)
+    except OSError:
+        return (0, 0)
+
+
 def get_db_cache_fingerprint() -> tuple[tuple[int, int], ...]:
     """Return lightweight (<0.05ms) SQLite/DuckDB + WAL fingerprint for automatic cache invalidation."""
     m_path = Path(DEFAULT_DB_PATH)
@@ -197,9 +210,9 @@ def get_db_cache_fingerprint() -> tuple[tuple[int, int], ...]:
     ver = int(st.session_state.get("_data_cache_ver", 0))
     return (
         _file_sig(m_path),
-        _file_sig(Path(f"{m_path}-wal")),
+        _wal_sig(Path(f"{m_path}-wal")),
         _file_sig(h_path),
-        _file_sig(Path(f"{h_path}.wal")),
+        _wal_sig(Path(f"{h_path}.wal")),
         (ver, 0),
     )
 
@@ -241,6 +254,22 @@ def cached_daily_bars_gap(
         db_path=DEFAULT_HISTORY_DB_PATH,
         market_db_path=DEFAULT_DB_PATH,
         allow_network_calendar=False,
+    )
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_data_readiness(
+    db_fp: tuple[tuple[int, int], ...],
+    max_auto_gap_days: int = 7,
+    default_backfill_days: int = 30,
+) -> DataReadinessReport:
+    """Offline-first WAL-cached dual-DB readiness report (zero network calls, zero DB writes)."""
+    _ = db_fp
+    return evaluate_data_readiness(
+        db_path=DEFAULT_DB_PATH,
+        history_db_path=DEFAULT_HISTORY_DB_PATH,
+        max_auto_gap_days=max_auto_gap_days,
+        default_backfill_days=default_backfill_days,
     )
 
 

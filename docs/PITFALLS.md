@@ -130,3 +130,13 @@
 - **现象**：前端或只读诊断函数（如 `detect_daily_bars_gap()`）读取 `market.db` 的 `daily_summary` 日期时，如果顺手调用 `init_db(market_db_path)`，会导致每次只读探测都触发 SQLite 写事务。
 - **根因**：`init_db()` 会打开读写连接并执行迁移检测与 `PRAGMA user_version`，即使表结构无变化也可能更新 `market.db-wal` 的 `mtime_ns/size`，从而破坏 `ui/common.py::get_db_cache_fingerprint()` 缓存命中率并在并发写时争抢写锁。
 - **解法**：所有纯只读 SQLite 辅助查询统一通过 URI 只读模式（`file:<abs_uri>?mode=ro`）连接并捕获 `sqlite3.OperationalError` 兼容空库/未建表态，在 `tests/test_history_sync.py` 与本机只读抽检中强制断言 `market.db` `(mtime_ns, size)` 前后零变动。
+
+### 25. SQLite WAL 模式 `?mode=ro` 首次读物化 0 字节 `-wal` 文件导致缓存首读误失效
+- **现象**：SQLite WAL 模式数据库在最后一次读写连接正常关闭并清理 `-wal` 后，首次以 URI 只读模式（`?mode=ro`）打开查询时，虽然不写入任何 WAL 帧且主库零变动，但 SQLite 会生成一个 0 字节的 `market.db-wal` 占位文件（并在只读连接关闭时保留）；若缓存指纹直接取 `-wal` 的 `(mtime_ns, size)`，会导致首次只读后指纹从 `(0, 0)` 跳变为 `(mtime_ns, 0)` 触发多余缓存穿透。
+- **根因**：WAL 读协议需要建立共享内存与 `-wal` 句柄，只读连接无权在关闭时删除空 `-wal`；0 字节 `-wal` 不包含任何未提交帧。
+- **解法**：在 `ui/common.py` 中对 `-wal`/`.wal` 使用 `_wal_sig()`，当 `st_size == 0` 时归一化为 `(0, 0)`（真实写盘或 checkpoint 均会改变非零 WAL 大小或主库 `mtime_ns/size`，零漏失）；只读单元测试校验主库 `(mtime_ns, size)` 零变动且 `-wal` 体积为 0，并验证连续第二次只读所有文件签名完全不变。
+
+### 26. 日线历史深度升级（如 1 日/60 天 → 3 年）受 `sync_checkpoint` 跳过保护导致零写入
+- **现象**：用户先执行档位 1（当日快照）或档位 2（近 60 天日线）后，`sync_checkpoint.last_synced_date` 已推进到最新交易日；随后在冷启动向导或就绪度引导条中点击升级更深历史窗口（如 60 天或 3 年回测包）时，若 `PipelineOptions.history_repair_gaps=False`，`sync_baostock_history` 会按 `last_done >= end_ymd` 跳过全部股票（或次日仅向前回看 20 天），导致历史深度扩充沦为空跑。
+- **根因**：`sync_checkpoint` 仅记录已同步到的**最晚日期**，不记录每只股票的**最早覆盖日期**；纯尾端增量补齐应走断点跳过，而历史深度扩充必须重扫目标起始日期。
+- **解法**：在 `src/data_readiness.py` 中明确区分**尾端断档恢复**（`history_repair_gaps=False`，跳过最新股）与**历史深度扩充/档位升级**（`short_term_standard`、`full_quant_3y`、龙头 60 天引导及浅历史 `<31d`/`<60d` 扩深动作强制 `history_repair_gaps=True`），并在 `tests/test_data_readiness.py` 锁定该契约。

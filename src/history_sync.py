@@ -624,6 +624,97 @@ def _load_local_trade_dates_union(
     return sorted(d for d in dates if len(d) == 8 and d.isdigit())
 
 
+def compute_daily_bars_gap_from_coverage(
+    cov: dict[str, Any],
+    *,
+    cal_dates: list[str] | None = None,
+    target_date: str | None = None,
+    lookback_window: int = 35,
+    max_auto_gap_days: int = 7,
+    default_backfill_days: int = 30,
+) -> DailyBarsGapStatus:
+    """Pure offline computation of `DailyBarsGapStatus` from a pre-fetched DuckDB coverage summary."""
+    win = max(10, int(lookback_window))
+    target_ymd = _norm_ymd(target_date)
+    clean_cal = sorted({_norm_ymd(d) for d in (cal_dates or []) if _norm_ymd(d)})
+
+    if target_ymd:
+        clean_cal = [d for d in clean_cal if d <= target_ymd]
+        if target_ymd not in clean_cal:
+            clean_cal = sorted(set(clean_cal) | {target_ymd})
+    else:
+        target_ymd = clean_cal[-1] if clean_cal else datetime.now().strftime("%Y%m%d")
+        if target_ymd not in clean_cal:
+            clean_cal = sorted(set(clean_cal) | {target_ymd})
+
+    eval_cal = clean_cal[-win:]
+    day_counts: dict[str, int] = cov.get("day_counts", {}) or {}
+    threshold = max(1, int(cov.get("bulk_threshold", 1) or 1))
+    bulk_min = str(cov.get("bulk_min_date") or "")
+    bulk_max = str(cov.get("bulk_max_date") or "")
+    bar_stock_cnt = int(cov.get("daily_bar_stock_count", 0) or 0)
+    latest_cov = int(day_counts.get(target_ymd, 0))
+    today_covered = bool(bar_stock_cnt > 0 and latest_cov >= threshold)
+
+    if not bulk_min:
+        missing_dates = [d for d in eval_cal if d <= target_ymd]
+        gap_n = len(missing_dates)
+        return DailyBarsGapStatus(
+            target_date=target_ymd,
+            duckdb_max_date=str(cov.get("duckdb_max_date") or ""),
+            bulk_max_date="",
+            gap_trading_days=gap_n,
+            missing_dates=missing_dates,
+            stock_meta_count=int(cov.get("stock_meta_count", 0) or 0),
+            daily_bar_stock_count=bar_stock_cnt,
+            latest_day_coverage=latest_cov,
+            today_covered=False,
+            needs_manual_backfill=True,
+            suggested_backfill_days=_suggest_backfill_days(gap_n, default_backfill_days),
+            strategy_tier="empty_init",
+        )
+
+    eval_dates = [d for d in eval_cal if bulk_min <= d <= target_ymd]
+    missing_dates = [d for d in eval_dates if int(day_counts.get(d, 0)) < threshold]
+
+    # Cold-start history-depth guard: if the database starts strictly after the calendar window
+    # with > max_auto_gap_days missing leading trading days (e.g. Day 1, Day 2, ... after TX-only sync),
+    # keep those leading dates in missing_dates so needs_manual_backfill remains True until backfilled.
+    prior_before_bulk = [d for d in eval_cal if d < bulk_min]
+    if len(prior_before_bulk) > int(max_auto_gap_days):
+        missing_dates = sorted(set(prior_before_bulk) | set(missing_dates))
+
+    gap_n = len(missing_dates)
+
+    if gap_n == 0:
+        tier = "up_to_date"
+        needs_manual = False
+    elif gap_n == 1 and not today_covered:
+        tier = "tx_only"
+        needs_manual = False
+    elif gap_n <= int(max_auto_gap_days):
+        tier = "up_to_date" if today_covered else "tx_plus_active_bs"
+        needs_manual = False
+    else:
+        tier = "tx_only_warn_backfill"
+        needs_manual = True
+
+    return DailyBarsGapStatus(
+        target_date=target_ymd,
+        duckdb_max_date=str(cov.get("duckdb_max_date") or ""),
+        bulk_max_date=bulk_max,
+        gap_trading_days=gap_n,
+        missing_dates=missing_dates,
+        stock_meta_count=int(cov.get("stock_meta_count", 0) or 0),
+        daily_bar_stock_count=bar_stock_cnt,
+        latest_day_coverage=latest_cov,
+        today_covered=today_covered,
+        needs_manual_backfill=needs_manual,
+        suggested_backfill_days=_suggest_backfill_days(gap_n, default_backfill_days),
+        strategy_tier=tier,
+    )
+
+
 def detect_daily_bars_gap(
     *,
     target_date: str | None = None,
@@ -662,79 +753,13 @@ def detect_daily_bars_gap(
                 lookback_window=win,
             )
 
-    if target_ymd:
-        cal_dates = [d for d in cal_dates if d <= target_ymd]
-        if target_ymd not in cal_dates:
-            cal_dates = sorted(set(cal_dates) | {target_ymd})
-    else:
-        target_ymd = cal_dates[-1] if cal_dates else datetime.now().strftime("%Y%m%d")
-        if target_ymd not in cal_dates:
-            cal_dates = sorted(set(cal_dates) | {target_ymd})
-
-    eval_cal = cal_dates[-win:]
-    day_counts: dict[str, int] = cov["day_counts"]
-    threshold = int(cov["bulk_threshold"])
-    bulk_min = str(cov["bulk_min_date"] or "")
-    bulk_max = str(cov["bulk_max_date"] or "")
-    latest_cov = int(day_counts.get(target_ymd, 0))
-    today_covered = bool(cov["daily_bar_stock_count"] > 0 and latest_cov >= threshold)
-
-    if not bulk_min:
-        missing_dates = [d for d in eval_cal if d <= target_ymd]
-        gap_n = len(missing_dates)
-        return DailyBarsGapStatus(
-            target_date=target_ymd,
-            duckdb_max_date=str(cov["duckdb_max_date"] or ""),
-            bulk_max_date="",
-            gap_trading_days=gap_n,
-            missing_dates=missing_dates,
-            stock_meta_count=int(cov["stock_meta_count"]),
-            daily_bar_stock_count=int(cov["daily_bar_stock_count"]),
-            latest_day_coverage=latest_cov,
-            today_covered=False,
-            needs_manual_backfill=True,
-            suggested_backfill_days=_suggest_backfill_days(gap_n, default_backfill_days),
-            strategy_tier="empty_init",
-        )
-
-    eval_dates = [d for d in eval_cal if bulk_min <= d <= target_ymd]
-    missing_dates = [d for d in eval_dates if int(day_counts.get(d, 0)) < threshold]
-
-    # Cold-start history-depth guard: if the database starts strictly after the calendar window
-    # with > max_auto_gap_days missing leading trading days (e.g. Day 1, Day 2, ... after TX-only sync),
-    # keep those leading dates in missing_dates so needs_manual_backfill remains True until backfilled.
-    prior_before_bulk = [d for d in eval_cal if d < bulk_min]
-    if len(prior_before_bulk) > int(max_auto_gap_days):
-        missing_dates = sorted(set(prior_before_bulk) | set(missing_dates))
-
-    gap_n = len(missing_dates)
-
-    if gap_n == 0:
-        tier = "up_to_date"
-        needs_manual = False
-    elif gap_n == 1 and not today_covered:
-        tier = "tx_only"
-        needs_manual = False
-    elif gap_n <= int(max_auto_gap_days):
-        tier = "up_to_date" if today_covered else "tx_plus_active_bs"
-        needs_manual = False
-    else:
-        tier = "tx_only_warn_backfill"
-        needs_manual = True
-
-    return DailyBarsGapStatus(
-        target_date=target_ymd,
-        duckdb_max_date=str(cov["duckdb_max_date"] or ""),
-        bulk_max_date=bulk_max,
-        gap_trading_days=gap_n,
-        missing_dates=missing_dates,
-        stock_meta_count=int(cov["stock_meta_count"]),
-        daily_bar_stock_count=int(cov["daily_bar_stock_count"]),
-        latest_day_coverage=latest_cov,
-        today_covered=today_covered,
-        needs_manual_backfill=needs_manual,
-        suggested_backfill_days=_suggest_backfill_days(gap_n, default_backfill_days),
-        strategy_tier=tier,
+    return compute_daily_bars_gap_from_coverage(
+        cov,
+        cal_dates=cal_dates,
+        target_date=target_ymd or None,
+        lookback_window=win,
+        max_auto_gap_days=max_auto_gap_days,
+        default_backfill_days=default_backfill_days,
     )
 
 
