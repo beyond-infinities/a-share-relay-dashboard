@@ -121,6 +121,27 @@ def test_tx_quotes_batch_and_suspended_handling():
     assert parse_tx_spot_quote_line(blank_code_line) is None
     assert parse_tx_spot_quote_line(non_digit_line) is None
 
+    # Verify max_retries recovers transient error and errors_out records permanent batch failures
+    flaky_sess = MagicMock()
+    flaky_sess.get.side_effect = [RuntimeError("conn reset"), fake_resp]
+    errs_ok: list[str] = []
+    with patch("src.common.http_client.requests.Session", return_value=flaky_sess), patch(
+        "src.common.tx_quotes.time.sleep"
+    ):
+        recovered = fetch_tx_spot_bars_batch(["000158"], max_retries=2, errors_out=errs_ok)
+    assert len(recovered) == 1
+    assert errs_ok == []
+
+    fail_sess = MagicMock()
+    fail_sess.get.return_value = MagicMock(status_code=503, text="")
+    errs_fail: list[str] = []
+    with patch("src.common.http_client.requests.Session", return_value=fail_sess), patch(
+        "src.common.tx_quotes.time.sleep"
+    ):
+        failed = fetch_tx_spot_bars_batch(["000158"], max_retries=2, errors_out=errs_fail)
+    assert failed == []
+    assert len(errs_fail) == 1 and "HTTP 503" in errs_fail[0]
+
 
 def test_baostock_session_restores_socket_timeout_and_logs_out(monkeypatch):
     fake_bs = MagicMock()
@@ -156,7 +177,7 @@ def test_phase2_facades_export_all_expected_symbols(tmp_path):
     assert db_facade.DEFAULT_DB_PATH == sqlite_core.DEFAULT_DB_PATH
     assert db_facade.get_connection is sqlite_core.get_connection
 
-    assert len(hist_facade.__all__) == 40
+    assert len(hist_facade.__all__) == 43
     for sym in hist_facade.__all__:
         assert hasattr(hist_facade, sym), f"src.history_store missing exported symbol {sym}"
     assert hist_facade.DEFAULT_HISTORY_DB_PATH == duckdb_core.DEFAULT_HISTORY_DB_PATH

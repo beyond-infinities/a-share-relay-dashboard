@@ -352,3 +352,144 @@ def load_recent_qfq_bars(
             """,
             params,
         ).df()
+
+
+def load_stock_meta_codes(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> list[str]:
+    """Return sorted 6-digit stock codes stored in `stock_meta`."""
+    if not Path(db_path).exists():
+        return []
+    duckdb_core.init_history_db(db_path)
+    with duckdb_core.get_history_connection(db_path, read_only=True) as conn:
+        rows = conn.execute("SELECT code FROM stock_meta ORDER BY code ASC").fetchall()
+    return [str(r[0]).zfill(6) for r in rows if r[0]]
+
+
+def _is_consecutive_trading_cal_gap(prev_ymd: str, curr_ymd: str) -> bool:
+    """Return True if `prev_ymd` is strictly the immediately preceding non-holiday weekday of `curr_ymd`."""
+    try:
+        prev_dt = datetime.strptime(prev_ymd, "%Y%m%d")
+        curr_dt = datetime.strptime(curr_ymd, "%Y%m%d")
+    except ValueError:
+        return False
+    diff = (curr_dt - prev_dt).days
+    if diff <= 0:
+        return False
+    if curr_dt.weekday() == 0:
+        return diff <= 3
+    return diff == 1
+
+
+def load_prev_lianban_map(
+    before_date: str,
+    *,
+    prev_trade_date: str | None = None,
+    strict_consecutive: bool = False,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> dict[str, int]:
+    """Return `{code: lianban_count}` for limit-up stocks on the trading day strictly before `before_date`.
+
+    When `prev_trade_date` is provided (from an authoritative trading calendar), only reads that exact date
+    so multi-day gaps never carry over stale streaks. Otherwise falls back to the latest date `< before_date`
+    present in `daily_bars` (optionally guarded by `strict_consecutive=True` for non-holiday weekday adjacency).
+    """
+    if not Path(db_path).exists() or not before_date:
+        return {}
+    duckdb_core.init_history_db(db_path)
+    before_ymd = str(before_date).replace("-", "")
+    with duckdb_core.get_history_connection(db_path, read_only=True) as conn:
+        if prev_trade_date:
+            ref_td = str(prev_trade_date).replace("-", "")
+            if ref_td >= before_ymd:
+                return {}
+        else:
+            row = conn.execute(
+                "SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < ?",
+                [before_ymd],
+            ).fetchone()
+            ref_td = str(row[0] or "") if row else ""
+            if not ref_td:
+                return {}
+            if strict_consecutive and not _is_consecutive_trading_cal_gap(ref_td, before_ymd):
+                return {}
+        rows = conn.execute(
+            """
+            SELECT code, lianban_count
+            FROM daily_bars
+            WHERE trade_date = ? AND tradestatus = 1 AND is_zt = 1 AND lianban_count > 0
+            """,
+            [ref_td],
+        ).fetchall()
+    return {str(r[0]).zfill(6): int(r[1]) for r in rows if r[0] and int(r[1] or 0) > 0}
+
+
+def load_daily_bars_coverage_summary(
+    *,
+    recent_limit: int = 60,
+    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> dict[str, Any]:
+    """Single-connection DuckDB coverage summary for gap detection and readiness checks.
+
+    Uses a single `GROUP BY trade_date` scan to derive min/max dates, bulk coverage bounds, and recent counts.
+    """
+    empty: dict[str, Any] = {
+        "exists": False,
+        "stock_meta_count": 0,
+        "daily_bar_stock_count": 0,
+        "bulk_threshold": 1,
+        "duckdb_min_date": "",
+        "duckdb_max_date": "",
+        "bulk_min_date": "",
+        "bulk_max_date": "",
+        "day_counts": {},
+        "recent_index_dates": [],
+    }
+    if not Path(db_path).exists():
+        return empty
+    duckdb_core.init_history_db(db_path)
+    lim = max(10, int(recent_limit))
+    with duckdb_core.get_history_connection(db_path, read_only=True) as conn:
+        meta_row = conn.execute("SELECT COUNT(*) FROM stock_meta").fetchone()
+        bar_stock_row = conn.execute("SELECT COUNT(DISTINCT code) FROM daily_bars").fetchone()
+        all_day_rows = conn.execute(
+            """
+            SELECT trade_date, COUNT(*) AS cnt
+            FROM daily_bars
+            GROUP BY trade_date
+            ORDER BY trade_date DESC
+            """
+        ).fetchall()
+        idx_rows = conn.execute(
+            """
+            SELECT DISTINCT trade_date
+            FROM index_daily_bars
+            ORDER BY trade_date DESC
+            LIMIT ?
+            """,
+            [lim],
+        ).fetchall()
+
+    meta_cnt = int(meta_row[0] or 0) if meta_row else 0
+    bar_stock_cnt = int(bar_stock_row[0] or 0) if bar_stock_row else 0
+    universe = max(bar_stock_cnt, meta_cnt)
+    threshold = max(1, int(universe * 0.5))
+
+    clean_days = [(str(r[0]), int(r[1] or 0)) for r in all_day_rows if r[0]]
+    duckdb_max = clean_days[0][0] if clean_days else ""
+    duckdb_min = clean_days[-1][0] if clean_days else ""
+    bulk_dates = [td for td, cnt in clean_days if cnt >= threshold]
+    bulk_max = bulk_dates[0] if bulk_dates else ""
+    bulk_min = bulk_dates[-1] if bulk_dates else ""
+    recent_day_counts = {td: cnt for td, cnt in clean_days[:lim]}
+
+    return {
+        "exists": True,
+        "stock_meta_count": meta_cnt,
+        "daily_bar_stock_count": bar_stock_cnt,
+        "bulk_threshold": threshold,
+        "duckdb_min_date": duckdb_min,
+        "duckdb_max_date": duckdb_max,
+        "bulk_min_date": bulk_min,
+        "bulk_max_date": bulk_max,
+        "day_counts": recent_day_counts,
+        "recent_index_dates": sorted(str(r[0]) for r in idx_rows if r[0]),
+    }

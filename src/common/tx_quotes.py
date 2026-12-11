@@ -85,7 +85,7 @@ def parse_tx_spot_quote_line(
         return None
 
     is_st = 1 if ("ST" in name_s.upper()) else 0
-    is_suspended = (open_v <= 0) or (high_v <= 0) or (low_v <= 0) or (close_v <= 0)
+    is_suspended = (open_v <= 0) or (high_v <= 0) or (low_v <= 0) or (close_v <= 0) or (vol_hands <= 0)
 
     if is_suspended:
         if not include_suspended:
@@ -144,6 +144,8 @@ def fetch_tx_spot_bars_batch(
     chunk_size: int = 60,
     timeout: float | tuple[float, float] = (3.0, 8.0),
     include_suspended: bool = False,
+    max_retries: int = 2,
+    errors_out: list[str] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch same-day OHLCV spot bars in HTTP Keep-Alive batches via `qt.gtimg.cn` (zero WAF)."""
@@ -153,21 +155,31 @@ def fetch_tx_spot_bars_batch(
 
     out: list[dict[str, Any]] = []
     step = max(1, int(chunk_size))
+    attempts = max(1, int(max_retries))
     total = len(clean_codes)
 
     with http_session(bypass_proxy=bypass_proxy) as sess:
         for start in range(0, total, step):
             batch = clean_codes[start : start + step]
             q_str = ",".join(to_tx_symbol(c) for c in batch)
-            try:
-                resp = sess.get(f"https://qt.gtimg.cn/q={q_str}", timeout=timeout)
-                if resp.status_code == 200 and resp.text:
-                    for line in resp.text.strip().splitlines():
-                        parsed = parse_tx_spot_quote_line(line, include_suspended=include_suspended)
-                        if parsed is not None:
-                            out.append(parsed)
-            except Exception:
-                pass
+            last_err: str | None = None
+            for attempt in range(attempts):
+                try:
+                    resp = sess.get(f"https://qt.gtimg.cn/q={q_str}", timeout=timeout)
+                    if resp.status_code == 200 and resp.text:
+                        for line in resp.text.strip().splitlines():
+                            parsed = parse_tx_spot_quote_line(line, include_suspended=include_suspended)
+                            if parsed is not None:
+                                out.append(parsed)
+                        last_err = None
+                        break
+                    last_err = f"HTTP {resp.status_code}"
+                except Exception as exc:
+                    last_err = str(exc)
+                if attempt < attempts - 1:
+                    time.sleep(0.3 * (attempt + 1))
+            if last_err is not None and errors_out is not None:
+                errors_out.append(f"batch[{start}:{start + len(batch)}]: {last_err}")
             if progress_cb is not None:
                 done = min(total, start + len(batch))
                 progress_cb(done, total, f"腾讯批量行情 {done}/{total}")

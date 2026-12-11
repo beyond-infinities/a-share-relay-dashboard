@@ -120,3 +120,13 @@
 - **现象**：在单个 AI 会话中连续执行大规模多文件重构或跨阶段迭代（如单会话串联 Phase 1 + Phase 2，或一次改动 20+ 核心文件、数千行 Diff 并叠加完整测试与活文档更新），会在末期触发上下文压缩甚至直接耗尽上下文窗口；压缩后容易出现遗留死导入/残留局部变量、UI 复用组件收口不彻底、部分边界情况漏检，往往还需另开独立审查会话善后。
 - **根因**：大文件读取、长 `git diff`、全量测试输出与多轮排查日志会迅速填满上下文窗口；一旦发生摘要压缩，跨文件隐式约定与边角细节的保真度会显著下降。
 - **解法**：在**制定迭代或大功能计划阶段强制评估工作量并给出建议的会话拆分方案**——按改动核心文件数、预估 Diff 规模与独立验收闭环切分会话（经验舒适区：单会话聚焦单一清晰阶段/子目标，控制核心代码改动在约 ≤ 10–15 个文件或可一次性完整自审的体量内，并具备独立 `pytest -v` 绿灯与可提交检查点）；若某阶段同时包含底层引擎改造、多页 UI 接线与实盘校对，优先拆为「会话 A（核心引擎 + 离线单测）→ 会话 B（UI 集成 + 冒烟 + 文档收口）」，交接时将明确进展与复核清单落盘至 `STATUS.md` / `STATUS.local.md` 或阶段计划文档，绝不在已很重的会话里强开下一阶段。
+
+### 23. Baostock `10002007` 断流不抛异常且 17:30 前空返误推 `sync_checkpoint`
+- **现象**：Baostock 批量拉取日线遇 TCP 断流或超时时，若仅 `except Exception` 重连，后续股票仍会全部失败；同时在 17:30 前日线未出时若将空返或旧数据仍写入 `max(max_td, end_ymd)` 到 `sync_checkpoint`，下次同步会永久跳过当日并制造隐蔽断档。
+- **根因**：`baostock.util.socketutil.send_msg` 内部吞掉 socket 异常并改为返回 `rs.error_code = '10002007'`（甚至在 `rs.next()` 分页中途变非 `"0"`），不会触发 Python 异常分支；原断点逻辑又用目标日期 `end_ymd` 覆盖了实际拿到的 `max_td`。
+- **解法**：查询后与 `_fetch_bs_table(rs)` 分页完成后**双重检查 `rs.error_code != "0"`** 并抛出 `RuntimeError` 走 `reconnect_baostock(bs)` 重试一次；`sync_checkpoint` 严格仅在拿到非空数据时推进至 `max(last_done, max_td)`，空返绝不推进，并在 `tests/test_history_sync.py` 锁定 `10002007` 与 17:30 前空返/滞后回归用例。
+
+### 24. 只读 SQLite 路径误调 `init_db()` 触发写锁并击穿 UI WAL 指纹缓存
+- **现象**：前端或只读诊断函数（如 `detect_daily_bars_gap()`）读取 `market.db` 的 `daily_summary` 日期时，如果顺手调用 `init_db(market_db_path)`，会导致每次只读探测都触发 SQLite 写事务。
+- **根因**：`init_db()` 会打开读写连接并执行迁移检测与 `PRAGMA user_version`，即使表结构无变化也可能更新 `market.db-wal` 的 `mtime_ns/size`，从而破坏 `ui/common.py::get_db_cache_fingerprint()` 缓存命中率并在并发写时争抢写锁。
+- **解法**：所有纯只读 SQLite 辅助查询统一通过 URI 只读模式（`file:<abs_uri>?mode=ro`）连接并捕获 `sqlite3.OperationalError` 兼容空库/未建表态，在 `tests/test_history_sync.py` 与本机只读抽检中强制断言 `market.db` `(mtime_ns, size)` 前后零变动。
