@@ -363,3 +363,176 @@ def test_real_dual_db_e2e_pipeline_preserves_user_assets_and_feeds_downstream_vi
         assert (Path(DEFAULT_DB_PATH).stat().st_mtime_ns, Path(DEFAULT_DB_PATH).stat().st_size) == real_sql_sig
     if real_duck_sig is not None:
         assert (Path(DEFAULT_HISTORY_DB_PATH).stat().st_mtime_ns, Path(DEFAULT_HISTORY_DB_PATH).stat().st_size) == real_duck_sig
+
+
+def test_e2e_daily_fast_sync_smart_gap_writes_tx_bars_and_job_log(tmp_path: Path):
+    """End-to-end daily fast sync with history_mode='smart_gap' (1-day trailing gap -> TX batch, 0 Baostock)."""
+    from datetime import datetime as _dt
+
+    from src.history_store import (
+        get_history_connection,
+        load_sync_checkpoints,
+        update_sync_checkpoints,
+        upsert_daily_bars,
+        upsert_stock_meta,
+    )
+    from src.history_sync import annotate_bars_limit_and_lianban
+
+    real_sql_sig = (
+        (Path(DEFAULT_DB_PATH).stat().st_mtime_ns, Path(DEFAULT_DB_PATH).stat().st_size)
+        if Path(DEFAULT_DB_PATH).exists()
+        else None
+    )
+    real_duck_sig = (
+        (Path(DEFAULT_HISTORY_DB_PATH).stat().st_mtime_ns, Path(DEFAULT_HISTORY_DB_PATH).stat().st_size)
+        if Path(DEFAULT_HISTORY_DB_PATH).exists()
+        else None
+    )
+
+    sql_db = tmp_path / "e2e_smart_market.db"
+    duck_db = tmp_path / "e2e_smart_history.duckdb"
+    log_dir = tmp_path / "logs"
+
+    # Seed DuckDB up to 20261209 with 600410 on a 1-board limit-up streak
+    meta = pd.DataFrame(
+        [
+            {"code": "600410", "bs_code": "sh.600410", "name": "华胜天成", "industry": "软件开发", "board": "MAIN", "limit_pct": 10.0},
+            {"code": "000158", "bs_code": "sz.000158", "name": "常山北明", "industry": "软件开发", "board": "MAIN", "limit_pct": 10.0},
+        ]
+    )
+    upsert_stock_meta(meta, db_path=duck_db)
+    prior_bars = annotate_bars_limit_and_lianban(
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": "20261209",
+                    "code": "600410",
+                    "open": 10.2,
+                    "high": 11.0,
+                    "low": 10.1,
+                    "close": 11.0,
+                    "preclose": 10.0,
+                    "volume": 1000000.0,
+                    "amount": 10500000.0,
+                    "turnover": 3.0,
+                    "pct_chg": 10.0,
+                    "is_st": 0,
+                    "tradestatus": 1,
+                },
+                {
+                    "trade_date": "20261209",
+                    "code": "000158",
+                    "open": 20.0,
+                    "high": 20.5,
+                    "low": 19.8,
+                    "close": 20.0,
+                    "preclose": 20.0,
+                    "volume": 800000.0,
+                    "amount": 16000000.0,
+                    "turnover": 2.0,
+                    "pct_chg": 0.0,
+                    "is_st": 0,
+                    "tradestatus": 1,
+                },
+            ]
+        )
+    )
+    upsert_daily_bars(prior_bars, db_path=duck_db)
+    update_sync_checkpoints([("600410", "20261209", 1), ("000158", "20261209", 1)], db_path=duck_db)
+
+    # Mock qt.gtimg.cn batch response on 20261210 post-close (600410 hits 2nd ZT, 000158 suspended)
+    fake_tx_rows = [
+        {
+            "code": "600410",
+            "trade_date": "20261210",
+            "quote_hms": "150003",
+            "open": 11.10,
+            "high": 12.10,
+            "low": 11.00,
+            "close": 12.10,
+            "preclose": 11.00,
+            "volume": 1200000.0,
+            "amount": 14000000.0,
+            "turnover": 4.2,
+            "pct_chg": 10.0,
+            "is_st": 0,
+            "tradestatus": 1,
+        },
+        {
+            "code": "000158",
+            "trade_date": "20261210",
+            "quote_hms": "150003",
+            "open": 20.00,
+            "high": 20.00,
+            "low": 20.00,
+            "close": 20.00,
+            "preclose": 20.00,
+            "volume": 0.0,
+            "amount": 0.0,
+            "turnover": 0.0,
+            "pct_chg": 0.0,
+            "is_st": 0,
+            "tradestatus": 0,
+        },
+    ]
+
+    class _PostCloseDatetime(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 10, 15, 36, 0)
+
+    mgr = SyncJobManager(max_history=5, db_path=sql_db, history_db_path=duck_db, log_dir=log_dir, persist=True)
+    opts = PipelineOptions(
+        sync_eod=False,
+        history_mode="smart_gap",
+        history_lookback_days=30,
+        history_max_auto_gap_days=7,
+        sync_concepts=False,
+        rebuild_waves=False,
+        sync_5m=False,
+        refresh_trades=False,
+    )
+
+    with (
+        patch("src.history_sync.datetime", _PostCloseDatetime),
+        patch("src.history_sync.get_recent_trade_dates", return_value=["20261209", "20261210"]),
+        patch("src.history_sync.fetch_tx_spot_bars_batch", return_value=fake_tx_rows),
+        patch("src.history_sync.sync_baostock_history", side_effect=AssertionError("Must not call Baostock on 1d gap")),
+    ):
+        ok, _ = mgr.submit_pipeline("⚡ 盘后快同步E2E", opts, bypass_proxy=True, trigger_source="e2e_smart_gap")
+        assert ok is True
+        for _ in range(300):
+            cur = mgr.get_latest_snapshot()
+            if cur and cur.status != "running":
+                break
+            time.sleep(0.02)
+
+    final = mgr.get_latest_snapshot()
+    assert final is not None and final.status == "completed", f"failed: {final.error if final else None}"
+    assert final.report is not None and final.report.all_ok is True
+    assert final.report.steps[0].metrics["strategy_tier"] == "tx_only"
+    assert final.report.steps[0].metrics["tx_bars_written"] == 2
+
+    # Verify lianban continuation (1 -> 2), suspended tradestatus=0, and checkpoints advanced to 20261210
+    with get_history_connection(duck_db, read_only=True) as conn:
+        rows = conn.execute(
+            "SELECT code, close, lianban_count, is_zt, tradestatus FROM daily_bars WHERE trade_date = '20261210' ORDER BY code"
+        ).fetchall()
+    by_code = {r[0]: r for r in rows}
+    assert by_code["600410"] == ("600410", 12.10, 2, 1, 1)
+    assert by_code["000158"] == ("000158", 20.00, 0, 0, 0)
+    cps = load_sync_checkpoints(db_path=duck_db)
+    assert cps["600410"] == "20261210"
+    assert cps["000158"] == "20261210"
+
+    # Verify persisted job log recorded daily_bars delta and step metrics
+    persisted = load_persisted_job_logs(limit=5, db_path=sql_db)
+    assert len(persisted) == 1
+    assert persisted[0].db_delta["changes"]["daily_bars_count"]["after"] == 4
+    assert persisted[0].db_delta["changes"]["daily_bars_max_date"]["after"] == "20261210"
+    assert persisted[0].db_delta["step_metrics"]["strategy_tier"] == "tx_only"
+
+    if real_sql_sig is not None:
+        assert (Path(DEFAULT_DB_PATH).stat().st_mtime_ns, Path(DEFAULT_DB_PATH).stat().st_size) == real_sql_sig
+    if real_duck_sig is not None:
+        assert (Path(DEFAULT_HISTORY_DB_PATH).stat().st_mtime_ns, Path(DEFAULT_HISTORY_DB_PATH).stat().st_size) == real_duck_sig

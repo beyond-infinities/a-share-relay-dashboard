@@ -7,7 +7,7 @@ import pandas as pd
 from src.concept_sync import ConceptSyncReport
 from src.db import insert_trade_executions, save_day_snapshot
 from src.history_store import save_custom_theme, upsert_stock_meta
-from src.history_sync import HistorySyncReport
+from src.history_sync import DailyTxSyncReport, HistorySyncReport, SmartGapSyncReport
 from src.pipeline import PipelineOptions, collect_recent_active_codes, run_unified_sync_pipeline
 from src.sync import SyncResult
 from src.theme_engine import Sync5mReport
@@ -226,4 +226,220 @@ def test_sync_job_manager_submit_pipeline_uses_instance_db_paths(tmp_path):
 
     assert captured["db_path"] == sql_db
     assert captured["history_db_path"] == duck_db
+
+
+def test_pipeline_stage2_smart_gap_tiers_and_intraday_guard(tmp_path):
+    sql_db = tmp_path / "market.db"
+    duck_db = tmp_path / "history.duckdb"
+    opts = PipelineOptions(
+        sync_eod=False,
+        history_mode="smart_gap",
+        history_lookback_days=30,
+        history_max_auto_gap_days=7,
+        sync_concepts=False,
+        rebuild_waves=False,
+        sync_5m=False,
+        refresh_trades=False,
+    )
+
+    # 1. Up-to-date -> 0 calls, ok=True, no updated tables
+    with patch(
+        "src.pipeline.sync_recent_gap_smart",
+        return_value=SmartGapSyncReport(target_date="20261210", strategy_tier="up_to_date"),
+    ) as m_smart:
+        rep = run_unified_sync_pipeline(opts, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep.all_ok is True
+    assert len(rep.steps) == 1
+    assert rep.steps[0].metrics["strategy_tier"] == "up_to_date"
+    assert rep.steps[0].metrics["updated_tables"] == []
+    assert m_smart.call_args.kwargs["max_auto_gap_days"] == 7
+    assert m_smart.call_args.kwargs["default_backfill_days"] == 30
+
+    # 2. Pre-15:00 intraday skip -> non-fatal ok=True with surfaced warning
+    with patch(
+        "src.pipeline.sync_recent_gap_smart",
+        return_value=SmartGapSyncReport(
+            target_date="20261211",
+            strategy_tier="skipped_intraday",
+            warnings=["当前时间 11:05 尚未收盘，已跳过当日日K同步。"],
+        ),
+    ):
+        rep_intra = run_unified_sync_pipeline(opts, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_intra.all_ok is True
+    assert rep_intra.steps[0].ok is True
+    assert any("尚未收盘" in w for w in rep_intra.warnings)
+
+    # 3. 2..7d gap -> tx_plus_active_bs metrics and summary
+    with patch(
+        "src.pipeline.sync_recent_gap_smart",
+        return_value=SmartGapSyncReport(
+            target_date="20261210",
+            strategy_tier="tx_plus_active_bs",
+            gap_before=3,
+            gap_after=0,
+            tx_bars_written=4800,
+            bs_active_stocks_synced=320,
+            bs_bars_written=960,
+            rebuilt_days=10,
+        ),
+    ):
+        rep_tier2 = run_unified_sync_pipeline(opts, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_tier2.all_ok is True
+    assert rep_tier2.steps[0].metrics["bars_written"] == 5760
+    assert "hist_market_daily" in rep_tier2.steps[0].metrics["updated_tables"]
+    assert "核心活跃股补齐 320 股" in rep_tier2.steps[0].summary
+
+    # 4. >7d long gap -> tx_only_warn_backfill sets needs_manual_backfill + warning
+    with patch(
+        "src.pipeline.sync_recent_gap_smart",
+        return_value=SmartGapSyncReport(
+            target_date="20261210",
+            strategy_tier="tx_only_warn_backfill",
+            gap_before=12,
+            gap_after=11,
+            tx_bars_written=5200,
+            rebuilt_days=5,
+            needs_manual_backfill=True,
+            suggested_backfill_days=30,
+            warnings=["历史日线底座存在 11 个交易日断档"],
+        ),
+    ):
+        rep_long = run_unified_sync_pipeline(opts, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_long.all_ok is True
+    assert rep_long.steps[0].metrics["needs_manual_backfill"] is True
+    assert "建议一键补近 30 天" in rep_long.steps[0].summary
+
+    # 5. Total batch failure with 0 bars written -> ok=False
+    with patch(
+        "src.pipeline.sync_recent_gap_smart",
+        return_value=SmartGapSyncReport(
+            target_date="20261210",
+            strategy_tier="tx_only",
+            tx_bars_written=0,
+            bs_bars_written=0,
+            errors=["qt.gtimg.cn timeout"],
+        ),
+    ):
+        rep_fail = run_unified_sync_pipeline(opts, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_fail.all_ok is False
+    assert rep_fail.steps[0].ok is False
+    assert any("timeout" in e for e in rep_fail.errors)
+
+
+def test_pipeline_stage2_today_tx_recent_n_days_active_core_and_invalid_mode(tmp_path):
+    sql_db = tmp_path / "market.db"
+    duck_db = tmp_path / "history.duckdb"
+
+    # today_tx: normal, intraday skip, partial_batch_failure
+    opts_tx = PipelineOptions(
+        sync_eod=False, history_mode="today_tx", sync_concepts=False, rebuild_waves=False, sync_5m=False, refresh_trades=False
+    )
+    with patch(
+        "src.pipeline.sync_daily_bars_today_tx",
+        return_value=DailyTxSyncReport(
+            target_date="20261210",
+            quote_date="20261210",
+            active_written=5100,
+            suspended_written=123,
+            bars_written=5223,
+            checkpoints_advanced=5000,
+            checkpoints_held_due_to_gap=223,
+            rebuilt_days=5,
+        ),
+    ):
+        rep_tx = run_unified_sync_pipeline(opts_tx, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_tx.all_ok is True
+    assert rep_tx.steps[0].metrics["bars_written"] == 5223
+    assert "停牌 123" in rep_tx.steps[0].summary
+
+    with patch(
+        "src.pipeline.sync_daily_bars_today_tx",
+        return_value=DailyTxSyncReport(target_date="20261211", skipped_reason="intraday_clock_before_15:00"),
+    ):
+        rep_tx_intra = run_unified_sync_pipeline(opts_tx, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_tx_intra.all_ok is True
+    assert any("尚未收盘" in w for w in rep_tx_intra.warnings)
+
+    with patch(
+        "src.pipeline.sync_daily_bars_today_tx",
+        return_value=DailyTxSyncReport(target_date="20261210", skipped_reason="partial_batch_failure", errors=["batch 1 failed"]),
+    ):
+        rep_tx_fail = run_unified_sync_pipeline(opts_tx, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_tx_fail.all_ok is False
+    assert rep_tx_fail.steps[0].ok is False
+
+    # recent_n_days & active_core pass exact lookback_days / scope / repair_gaps / market_db_path
+    opts_n = PipelineOptions(
+        sync_eod=False,
+        history_mode="recent_n_days",
+        history_lookback_days=30,
+        history_repair_gaps=True,
+        sync_concepts=False,
+        rebuild_waves=False,
+        sync_5m=False,
+        refresh_trades=False,
+    )
+    with patch(
+        "src.pipeline.sync_baostock_history",
+        return_value=HistorySyncReport(total_stocks=100, synced_stocks=40, skipped_stocks=60, bars_written=1200, rebuilt_days=31),
+    ) as m_bs:
+        rep_n = run_unified_sync_pipeline(opts_n, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_n.all_ok is True
+    assert m_bs.call_args.kwargs["lookback_days"] == 30
+    assert m_bs.call_args.kwargs["scope"] == "full_market"
+    assert m_bs.call_args.kwargs["repair_gaps"] is True
+    assert m_bs.call_args.kwargs["market_db_path"] == sql_db
+    assert m_bs.call_args.kwargs["rebuild"] is True
+
+    opts_core = PipelineOptions(
+        sync_eod=False,
+        history_mode="active_core",
+        history_lookback_days=15,
+        history_repair_gaps=False,
+        sync_concepts=False,
+        rebuild_waves=False,
+        sync_5m=False,
+        refresh_trades=False,
+    )
+    with patch(
+        "src.pipeline.sync_baostock_history",
+        return_value=HistorySyncReport(total_stocks=250, synced_stocks=200, skipped_stocks=50, bars_written=3000, rebuilt_days=0),
+    ) as m_core:
+        rep_core = run_unified_sync_pipeline(opts_core, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_core.all_ok is True
+    assert m_core.call_args.kwargs["lookback_days"] == 15
+    assert m_core.call_args.kwargs["scope"] == "active_core"
+    assert m_core.call_args.kwargs["repair_gaps"] is False
+    # active_core must NOT overwrite full-market hist_market_daily from a partial stock subset
+    assert m_core.call_args.kwargs["rebuild"] is False
+    assert "hist_market_daily" not in rep_core.steps[0].metrics["updated_tables"]
+
+    # Zero bars written -> updated_tables stays empty (no false delta)
+    with patch(
+        "src.pipeline.sync_baostock_history",
+        return_value=HistorySyncReport(total_stocks=100, synced_stocks=0, skipped_stocks=100, bars_written=0, rebuilt_days=0),
+    ):
+        rep_noop = run_unified_sync_pipeline(opts_n, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_noop.all_ok is True
+    assert rep_noop.steps[0].metrics["updated_tables"] == []
+
+    # Total Baostock failure (0 synced, 0 bars written, non-empty errors) -> ok=False & error recorded
+    with patch(
+        "src.pipeline.sync_baostock_history",
+        return_value=HistorySyncReport(total_stocks=10, synced_stocks=0, skipped_stocks=0, bars_written=0, errors=["bs timeout"]),
+    ):
+        rep_bs_fail = run_unified_sync_pipeline(opts_n, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert rep_bs_fail.all_ok is False
+    assert rep_bs_fail.steps[0].ok is False
+    assert any("bs timeout" in e for e in rep_bs_fail.errors)
+    assert rep_bs_fail.steps[0].metrics["updated_tables"] == []
+
+    # Invalid history_mode fails gracefully without crashing
+    opts_bad = PipelineOptions(
+        sync_eod=False, history_mode="invalid_mode", sync_concepts=False, rebuild_waves=False, sync_5m=False, refresh_trades=False
+    )
+    rep_bad = run_unified_sync_pipeline(opts_bad, db_path=sql_db, history_db_path=duck_db)
+    assert rep_bad.all_ok is False
+    assert rep_bad.steps[0].ok is False
+    assert "invalid_mode" in rep_bad.steps[0].summary
 

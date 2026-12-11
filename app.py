@@ -16,6 +16,7 @@ from src.pipeline import PipelineOptions
 from ui.common import (
     VIEW_LABELS,
     WORKSPACE_NAV,
+    cached_daily_bars_gap,
     cached_f10_stats,
     cached_history_stats,
     fmt_date,
@@ -25,7 +26,7 @@ from ui.common import (
     render_section_anchor,
     render_sidebar_toc,
 )
-from ui.components.sync_actions import submit_async_feedback
+from ui.components.sync_actions import render_daily_bars_gap_banner, submit_async_feedback
 from ui.stock_viewer import render_active_kline_dialog, request_stock_kline_dialog
 from ui.tab_dragon import render_custom_themes_tab, render_dragon_radar_tab
 from ui.tab_market import (
@@ -197,13 +198,18 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
             use_container_width=True,
             type="primary",
             disabled=is_busy,
-            help="15:35后异步执行：今日涨跌停池+指数、近15天增量F10多标签、交割单归因（已拆出耗时第四步，秒级完成，不阻塞浏览）",
+            help=(
+                "15:35后异步执行：今日涨跌停池+指数、当日全市场增量日K（断档≤7天自动分层快补，>7天仅补当日并黄条提醒）、"
+                "近15天增量F10多标签、交割单归因（耗时第四步已拆出，不阻塞浏览）"
+            ),
         ):
             opts = PipelineOptions(
                 sync_eod=True,
                 eod_days=1,
                 eod_force=True,
-                history_mode="none",
+                history_mode="smart_gap",
+                history_lookback_days=30,
+                history_max_auto_gap_days=7,
                 sync_concepts=True,
                 concept_lookback_days=15,
                 rebuild_waves=False,
@@ -222,8 +228,8 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
                 info,
                 page_name="侧边栏",
                 action_tag="quick_sync_async",
-                detail="1d_eod+15d_f10",
-                toast_message="🚀 已提交后台快同步，可继续浏览；完成后右上角将提示刷新！",
+                detail="1d_eod+smart_gap+15d_f10",
+                toast_message="🚀 已提交后台快同步（含当日全市场增量日K），可继续浏览；完成后右上角将提示刷新！",
             )
 
         cat_codes, cat_labels = _get_cached_stock_catalog()
@@ -263,10 +269,15 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
             db_fp = get_db_cache_fingerprint()
             hist_stats = cached_history_stats(db_fp)
             f10_stats = cached_f10_stats(db_fp)
+            gap_status = cached_daily_bars_gap(db_fp)
             if hist_stats["bar_count"] > 0:
-                st.caption(
-                    f"历史日线底座：**{hist_stats['rebuilt_days']}** 天（至 {fmt_date(hist_stats['max_date'])}）"
+                cov_date = gap_status.bulk_max_date or hist_stats["max_date"]
+                gap_txt = (
+                    f"（全市场至 {fmt_date(cov_date)} · 缺 {gap_status.gap_trading_days} 天）"
+                    if gap_status.gap_trading_days > 0
+                    else f"（全市场已最新至 {fmt_date(cov_date)}）"
                 )
+                st.caption(f"历史日线底座：**{hist_stats['rebuilt_days']}** 天{gap_txt}")
             st.caption(
                 f"多标签概念库：**{f10_stats['f10_stocks']}** 股 / **{f10_stats['custom_themes']}** 个精选题材"
             )
@@ -298,6 +309,15 @@ def main() -> None:
 
     # Non-blocking background sync progress & completion notification banner (polls every 3s via fragment)
     render_async_sync_banner()
+
+    # Offline-first WAL-cached top yellow warning banner when daily_bars has a >7d gap
+    top_gap_status = cached_daily_bars_gap(get_db_cache_fingerprint())
+    render_daily_bars_gap_banner(
+        top_gap_status,
+        bypass_proxy=bypass_proxy,
+        has_market_data=bool(synced_dates),
+        key_prefix="top_gap",
+    )
 
     day_data: dict | None = None
     summary: dict | None = None

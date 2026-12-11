@@ -13,10 +13,25 @@ from src.common.stock_codes import is_a_share_equity_code as _is_equity_code
 from src.concept_sync import rebuild_concept_daily, sync_f10_incremental_concepts
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, load_trade_executions
 from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection, init_history_db
-from src.history_sync import sync_baostock_history
+from src.history_sync import (
+    sync_baostock_history,
+    sync_daily_bars_today_tx,
+    sync_recent_gap_smart,
+)
 from src.sync import sync_latest_n_days
 from src.theme_engine import build_theme_waves_and_dragons, sync_pruned_5m_bars
 from src.trade_analytics import refresh_trade_round_trips
+
+
+VALID_HISTORY_MODES: tuple[str, ...] = (
+    "none",
+    "smart_gap",
+    "today_tx",
+    "recent_n_days",
+    "active_core",
+    "trades_only",
+    "full_market",
+)
 
 
 @dataclass
@@ -28,10 +43,13 @@ class PipelineOptions:
     eod_days: int = 1
     eod_force: bool = False
 
-    # Stage 2: Baostock historical daily OHLCV + 3Y emotion rebuild (DuckDB history.duckdb)
-    # Valid values: "none" | "trades_only" | "full_market"
+    # Stage 2: Daily OHLCV history & emotion rebuild (DuckDB history.duckdb)
+    # Valid values: "none" | "smart_gap" | "today_tx" | "recent_n_days" | "active_core" | "trades_only" | "full_market"
     history_mode: str = "none"
     history_years: int = 3
+    history_lookback_days: int = 30
+    history_repair_gaps: bool = False
+    history_max_auto_gap_days: int = 7
 
     # Stage 3: Eastmoney F10 incremental modern multi-label concept tagging
     sync_concepts: bool = True
@@ -140,7 +158,7 @@ def run_unified_sync_pipeline(
     active_stages: list[str] = []
     if options.sync_eod:
         active_stages.append("eod")
-    if options.history_mode in ("trades_only", "full_market"):
+    if options.history_mode != "none":
         active_stages.append("history")
     if options.sync_concepts:
         active_stages.append("concepts")
@@ -217,56 +235,299 @@ def run_unified_sync_pipeline(
             report.errors.append(err)
         stage_idx += 1
 
-    # --- Stage 2: Baostock historical daily bars (DuckDB) ---
-    if options.history_mode in ("trades_only", "full_market"):
-        is_full = options.history_mode == "full_market"
-        stage_name = "2. Baostock 全市场历史日线底座" if is_full else "2. Baostock 交割单个股日线补齐"
+    # --- Stage 2: Daily OHLCV incremental sync / N-day lookback / full history (DuckDB) ---
+    if options.history_mode != "none":
+        mode = str(options.history_mode)
         t_st = time.perf_counter()
-        _emit(stage_name, _stage_pct(0.02), "连接 Baostock 历史行情服务...")
-        try:
-            target_codes: list[str] | None = None
-            skip_reason: str | None = None
-            if not is_full:
-                exec_df = load_trade_executions(db_path=db_path)
-                if exec_df.empty:
-                    skip_reason = "当前无交割单成交记录，已跳过个股日线补齐"
-                else:
-                    target_codes = sorted({str(c).zfill(6) for c in exec_df["code"].dropna().tolist() if c})
 
-            if skip_reason:
-                report.steps.append(PipelineStepResult(stage_name, True, skip_reason, elapsed_sec=round(time.perf_counter() - t_st, 2)))
-            else:
-                def _hist_cb(i: int, tot: int, msg: str) -> None:
-                    _emit(stage_name, _stage_pct(i / max(tot, 1)), f"{msg} ({i}/{tot})")
+        def _hist_cb(i: int, tot: int, msg: str) -> None:
+            _emit(stage_name, _stage_pct(i / max(tot, 1)), f"{msg} ({i}/{tot})")
 
-                rep = sync_baostock_history(
-                    years=max(1, int(options.history_years)),
-                    codes=target_codes,
+        if mode == "smart_gap":
+            stage_name = "2. 当日全市场增量日K与智能断档补齐"
+            _emit(stage_name, _stage_pct(0.02), "检测 DuckDB 日线覆盖缺口并选择最少接口策略...")
+            try:
+                rep = sync_recent_gap_smart(
+                    max_auto_gap_days=max(1, int(options.history_max_auto_gap_days)),
+                    default_backfill_days=max(5, int(options.history_lookback_days)),
+                    bypass_proxy=bypass_proxy,
                     db_path=history_db_path,
-                    rebuild=is_full,
+                    market_db_path=db_path,
+                    rebuild_emotion=True,
                     progress_cb=_hist_cb,
                 )
-                summary = (
-                    f"更新 {rep.synced_stocks} 只 / 跳过最新 {rep.skipped_stocks} 只 / "
-                    f"写入 {rep.bars_written:,} 条日线"
-                    + (f" / 重建大盘情绪 {rep.rebuilt_days} 天" if is_full else "")
-                )
-                warns = rep.errors[:5]
+                total_bars = int(rep.tx_bars_written) + int(rep.bs_bars_written)
+                warns = [*rep.warnings, *rep.errors[:5]]
+                tier_labels = {
+                    "up_to_date": "已最新（0 次接口调用）",
+                    "skipped_intraday": "盘中未收盘跳过（15:00 后开放写入）",
+                    "tx_only": "1日增量 · 腾讯批量全市场",
+                    "tx_plus_active_bs": "2–7日断档 · 核心活跃股快补 + 全市场快照",
+                    "tx_only_warn_backfill": "长断档 · 仅补当日快照（需一键回溯）",
+                    "empty_init": "冷启动 · 当日快照（建议一键回溯近 N 天）",
+                }
+                tier_desc = tier_labels.get(rep.strategy_tier, rep.strategy_tier)
+                if rep.strategy_tier == "up_to_date":
+                    summary = f"日线底座{tier_desc}（目标 {rep.target_date or '-'}）"
+                elif rep.strategy_tier == "skipped_intraday":
+                    summary = f"{tier_desc}"
+                else:
+                    parts = [tier_desc]
+                    if rep.tx_bars_written > 0:
+                        parts.append(f"腾讯当日写入 {rep.tx_bars_written:,} 股")
+                    if rep.bs_active_stocks_synced > 0 or rep.bs_bars_written > 0:
+                        parts.append(f"核心活跃股补齐 {rep.bs_active_stocks_synced} 股 / {rep.bs_bars_written:,} 条")
+                    if rep.rebuilt_days > 0:
+                        parts.append(f"增量情绪 {rep.rebuilt_days} 天")
+                    if rep.needs_manual_backfill:
+                        parts.append(f"仍缺 {rep.gap_after} 天（建议一键补近 {rep.suggested_backfill_days} 天）")
+                    summary = " | ".join(parts)
+
+                updated_tables: list[str] = []
+                if total_bars > 0:
+                    updated_tables.extend(["daily_bars", "sync_checkpoint"])
+                if rep.rebuilt_days > 0:
+                    updated_tables.extend(["hist_market_daily", "hist_industry_daily"])
+
+                step_ok = True
+                if (
+                    rep.strategy_tier not in ("up_to_date", "skipped_intraday")
+                    and total_bars == 0
+                    and rep.errors
+                ):
+                    step_ok = False
+                    report.errors.append(f"{stage_name}失败: {rep.errors[0]}")
+
                 step_metrics = {
+                    "history_mode": mode,
+                    "strategy_tier": rep.strategy_tier,
+                    "gap_before": int(rep.gap_before),
+                    "gap_after": int(rep.gap_after),
+                    "tx_bars_written": int(rep.tx_bars_written),
+                    "bs_active_stocks_synced": int(rep.bs_active_stocks_synced),
+                    "bs_bars_written": int(rep.bs_bars_written),
+                    "bars_written": total_bars,
+                    "rebuilt_days": int(rep.rebuilt_days),
+                    "needs_manual_backfill": bool(rep.needs_manual_backfill),
+                    "suggested_backfill_days": int(rep.suggested_backfill_days),
+                    "updated_tables": updated_tables,
+                }
+                report.steps.append(
+                    PipelineStepResult(
+                        stage_name,
+                        step_ok,
+                        summary,
+                        warns,
+                        metrics=step_metrics,
+                        elapsed_sec=round(time.perf_counter() - t_st, 2),
+                    )
+                )
+                report.warnings.extend(warns)
+            except Exception as exc:
+                err = f"{stage_name}失败: {exc}"
+                report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
+                report.errors.append(err)
+
+        elif mode == "today_tx":
+            stage_name = "2. 当日全市场日K快照 (腾讯批量)"
+            _emit(stage_name, _stage_pct(0.02), "批量拉取 qt.gtimg.cn 全市场当日收盘日K...")
+            try:
+                rep = sync_daily_bars_today_tx(
+                    bypass_proxy=bypass_proxy,
+                    db_path=history_db_path,
+                    rebuild_emotion=True,
+                    progress_cb=_hist_cb,
+                )
+                warns = list(rep.errors[:5])
+                step_ok = True
+                if rep.skipped_reason.startswith("intraday"):
+                    msg = f"当前尚未收盘（{rep.skipped_reason}），已拒绝写入未收盘日K"
+                    warns.insert(0, msg)
+                    summary = msg
+                elif rep.skipped_reason == "partial_batch_failure" or (rep.bars_written == 0 and rep.errors):
+                    step_ok = False
+                    summary = f"当日全市场快照批量失败（{rep.skipped_reason or rep.errors[0]}），已中止写入防脏数据"
+                    report.errors.append(f"{stage_name}: {summary}")
+                elif rep.skipped_reason:
+                    msg = f"当日快照已跳过：{rep.skipped_reason}"
+                    warns.insert(0, msg)
+                    summary = msg
+                else:
+                    summary = (
+                        f"写入 {rep.bars_written:,} 股（交易 {rep.active_written:,} / 停牌 {rep.suspended_written:,}）"
+                        f" | 断点推进 {rep.checkpoints_advanced:,} / 断档暂留 {rep.checkpoints_held_due_to_gap:,}"
+                        + (f" | 增量情绪 {rep.rebuilt_days} 天" if rep.rebuilt_days > 0 else "")
+                    )
+                updated_tables = []
+                if rep.bars_written > 0:
+                    updated_tables.extend(["daily_bars", "sync_checkpoint"])
+                if rep.meta_bootstrapped > 0:
+                    updated_tables.append("stock_meta")
+                if rep.rebuilt_days > 0:
+                    updated_tables.extend(["hist_market_daily", "hist_industry_daily"])
+                step_metrics = {
+                    "history_mode": mode,
+                    "bars_written": int(rep.bars_written),
+                    "active_written": int(rep.active_written),
+                    "suspended_written": int(rep.suspended_written),
+                    "checkpoints_advanced": int(rep.checkpoints_advanced),
+                    "checkpoints_held_due_to_gap": int(rep.checkpoints_held_due_to_gap),
+                    "rebuilt_days": int(rep.rebuilt_days),
+                    "updated_tables": updated_tables,
+                }
+                report.steps.append(
+                    PipelineStepResult(
+                        stage_name,
+                        step_ok,
+                        summary,
+                        warns,
+                        metrics=step_metrics,
+                        elapsed_sec=round(time.perf_counter() - t_st, 2),
+                    )
+                )
+                report.warnings.extend(warns)
+            except Exception as exc:
+                err = f"{stage_name}失败: {exc}"
+                report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
+                report.errors.append(err)
+
+        elif mode in ("recent_n_days", "active_core"):
+            scope = "full_market" if mode == "recent_n_days" else "active_core"
+            lb = max(1, int(options.history_lookback_days))
+            stage_name = (
+                f"2. Baostock 近{lb}天全市场日线回溯"
+                if scope == "full_market"
+                else f"2. Baostock 核心活跃股近{lb}天快补"
+            )
+            _emit(stage_name, _stage_pct(0.02), f"连接 Baostock 按近 {lb} 个交易日窗口增量同步...")
+            try:
+                should_rebuild = scope == "full_market"
+                rep = sync_baostock_history(
+                    lookback_days=lb,
+                    scope=scope,
+                    repair_gaps=bool(options.history_repair_gaps),
+                    db_path=history_db_path,
+                    market_db_path=db_path,
+                    rebuild=should_rebuild,
+                    progress_cb=_hist_cb,
+                )
+                step_ok = not (rep.synced_stocks == 0 and rep.bars_written == 0 and bool(rep.errors))
+                if not step_ok:
+                    summary = f"{stage_name}失败: {rep.errors[0]}"
+                    report.errors.append(summary)
+                elif scope == "active_core" and rep.total_stocks == 0 and rep.synced_stocks == 0 and rep.skipped_stocks == 0:
+                    summary = "当前暂无核心活跃股待补齐（请先同步盘后涨停池或导入交割单）"
+                else:
+                    summary = (
+                        f"更新 {rep.synced_stocks} 只 / 跳过最新 {rep.skipped_stocks} 只 / "
+                        f"写入 {rep.bars_written:,} 条日线"
+                        + (f" / 增量情绪 {rep.rebuilt_days} 天" if rep.rebuilt_days > 0 else "")
+                    )
+                warns = rep.errors[:5]
+                updated_tables: list[str] = []
+                if rep.bars_written > 0:
+                    updated_tables.extend(["stock_meta", "daily_bars", "sync_checkpoint"])
+                if rep.rebuilt_days > 0:
+                    updated_tables.extend(["hist_market_daily", "hist_industry_daily"])
+                step_metrics = {
+                    "history_mode": mode,
+                    "scope": scope,
+                    "lookback_days": lb,
+                    "repair_gaps": bool(options.history_repair_gaps),
                     "synced_stocks": int(rep.synced_stocks),
                     "skipped_stocks": int(rep.skipped_stocks),
                     "bars_written": int(rep.bars_written),
                     "rebuilt_days": int(rep.rebuilt_days),
-                    "updated_tables": ["stock_meta", "daily_bars", "sync_checkpoint"] + (["hist_market_daily", "hist_industry_daily"] if is_full else []),
+                    "updated_tables": updated_tables,
                 }
                 report.steps.append(
-                    PipelineStepResult(stage_name, True, summary, warns, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+                    PipelineStepResult(
+                        stage_name,
+                        step_ok,
+                        summary,
+                        warns,
+                        metrics=step_metrics,
+                        elapsed_sec=round(time.perf_counter() - t_st, 2),
+                    )
                 )
                 report.warnings.extend(warns)
-        except Exception as exc:
-            err = f"{stage_name}失败: {exc}"
+            except Exception as exc:
+                err = f"{stage_name}失败: {exc}"
+                report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
+                report.errors.append(err)
+
+        elif mode in ("trades_only", "full_market"):
+            is_full = mode == "full_market"
+            stage_name = "2. Baostock 全市场历史日线底座" if is_full else "2. Baostock 交割单个股日线补齐"
+            _emit(stage_name, _stage_pct(0.02), "连接 Baostock 历史行情服务...")
+            try:
+                target_codes: list[str] | None = None
+                skip_reason: str | None = None
+                if not is_full:
+                    exec_df = load_trade_executions(db_path=db_path)
+                    if exec_df.empty:
+                        skip_reason = "当前无交割单成交记录，已跳过个股日线补齐"
+                    else:
+                        target_codes = sorted({str(c).zfill(6) for c in exec_df["code"].dropna().tolist() if c})
+
+                if skip_reason:
+                    report.steps.append(PipelineStepResult(stage_name, True, skip_reason, elapsed_sec=round(time.perf_counter() - t_st, 2)))
+                else:
+                    rep = sync_baostock_history(
+                        years=max(1, int(options.history_years)),
+                        codes=target_codes,
+                        repair_gaps=bool(options.history_repair_gaps),
+                        db_path=history_db_path,
+                        market_db_path=db_path,
+                        rebuild=is_full,
+                        progress_cb=_hist_cb,
+                    )
+                    step_ok = not (rep.synced_stocks == 0 and rep.bars_written == 0 and bool(rep.errors))
+                    if not step_ok:
+                        summary = f"{stage_name}失败: {rep.errors[0]}"
+                        report.errors.append(summary)
+                    else:
+                        summary = (
+                            f"更新 {rep.synced_stocks} 只 / 跳过最新 {rep.skipped_stocks} 只 / "
+                            f"写入 {rep.bars_written:,} 条日线"
+                            + (f" / 重建大盘情绪 {rep.rebuilt_days} 天" if is_full else "")
+                        )
+                    warns = rep.errors[:5]
+                    updated_tables_hist: list[str] = []
+                    if rep.bars_written > 0:
+                        updated_tables_hist.extend(["stock_meta", "daily_bars", "sync_checkpoint"])
+                    if rep.rebuilt_days > 0:
+                        updated_tables_hist.extend(["hist_market_daily", "hist_industry_daily"])
+                    step_metrics = {
+                        "history_mode": mode,
+                        "synced_stocks": int(rep.synced_stocks),
+                        "skipped_stocks": int(rep.skipped_stocks),
+                        "bars_written": int(rep.bars_written),
+                        "rebuilt_days": int(rep.rebuilt_days),
+                        "updated_tables": updated_tables_hist,
+                    }
+                    report.steps.append(
+                        PipelineStepResult(
+                            stage_name,
+                            step_ok,
+                            summary,
+                            warns,
+                            metrics=step_metrics,
+                            elapsed_sec=round(time.perf_counter() - t_st, 2),
+                        )
+                    )
+                    report.warnings.extend(warns)
+            except Exception as exc:
+                err = f"{stage_name}失败: {exc}"
+                report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
+                report.errors.append(err)
+
+        else:
+            stage_name = "2. 历史日线同步"
+            err = f"{stage_name}失败: 不支持的 history_mode={mode!r}（有效值: {', '.join(VALID_HISTORY_MODES)}）"
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
+
         stage_idx += 1
 
     # --- Stage 3: Eastmoney F10 incremental modern multi-label concept tagging ---

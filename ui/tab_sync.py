@@ -20,21 +20,35 @@ from ui.common import (
     CYAN,
     ORANGE,
     apply_chart_layout,
+    cached_daily_bars_gap,
     fmt_date,
+    get_db_cache_fingerprint,
     get_sync_job_manager,
     render_section_anchor,
 )
-from ui.components.sync_actions import submit_async_feedback
+from ui.components.sync_actions import BACKFILL_LOOKBACK_OPTIONS, submit_async_feedback
+
+_HISTORY_MODE_LABELS: dict[str, str] = {
+    "smart_gap": "⚡ 智能增量日K（当日全市场 + ≤7天自动快补 · 推荐）",
+    "today_tx": "📡 仅当日全市场日K（腾讯批量 · ~10秒）",
+    "recent_n_days": "📅 近 N 天全市场断档回溯（Baostock · 断点续传）",
+    "active_core": "🎯 核心活跃股近 N 天快补（~200-500股 · 秒级）",
+    "trades_only": "💼 仅补齐交割单个股 K 线（快 · 几秒）",
+    "full_market": "🏛️ 1–3 年全市场完整回测底座 + 全量情绪（17:30后）",
+    "none": "跳过（不拉取日线）",
+}
 
 _SYNC_PRESETS: dict[str, dict] = {
     "daily_eod": {
-        "label": "⚡ 每日盘后快同步 (15:35后 · 秒级 · 不含第四步)",
-        "desc": "仅执行轻快步骤：拉取今日涨跌停池+指数、给近15天新涨停/交割单股增量打 F10 多标签、刷新交割单归因（耗时第四步已拆出独立执行）。",
+        "label": "⚡ 每日盘后快同步 (15:35后 · 含当日日K)",
+        "desc": "15:35后首选：今日涨跌停池+指数、当日全市场增量日K（断档≤7天自动分层快补，>7天仅补当日并顶部黄条提醒）、近15天增量F10多标签、交割单归因（耗时第四步已拆出）。",
         "sync_eod": True,
         "eod_days": 1,
         "eod_force": True,
-        "history_mode": "none",
+        "history_mode": "smart_gap",
         "history_years": 3,
+        "history_lookback_days": 30,
+        "history_repair_gaps": False,
         "sync_concepts": True,
         "concept_lookback_days": 15,
         "concept_force": False,
@@ -46,13 +60,15 @@ _SYNC_PRESETS: dict[str, dict] = {
         "refresh_trades": True,
     },
     "evening_full": {
-        "label": "🌙 晚间全量增量同步 (17:30后 · 断点续传)",
-        "desc": "Baostock 收盘日线就绪后，补齐近3天盘后池、全市场日线断点增量+3年情绪、近30天 F10 多标签、近30天波段增量+剪枝5m 与交割单归因。",
+        "label": "🌙 晚间近N天回溯同步 (17:30后 · 断点续传)",
+        "desc": "Baostock 收盘日线就绪后，补齐近3天盘后池、全市场近30天断点回溯+增量情绪(<1s)、近30天 F10 多标签、近30天波段增量+剪枝5m 与交割单归因。",
         "sync_eod": True,
         "eod_days": 3,
         "eod_force": False,
-        "history_mode": "full_market",
+        "history_mode": "recent_n_days",
         "history_years": 3,
+        "history_lookback_days": 30,
+        "history_repair_gaps": False,
         "sync_concepts": True,
         "concept_lookback_days": 30,
         "concept_force": False,
@@ -64,13 +80,15 @@ _SYNC_PRESETS: dict[str, dict] = {
         "refresh_trades": True,
     },
     "backfill_deep": {
-        "label": "📥 深度回溯 / 补全历史 (含交割单K线与90天剪枝5m)",
-        "desc": "回溯近10天盘后池、补齐交割单个股3年K线、近90天活跃股 F10 多标签、近30天波段增量与近90天分歧日剪枝5分钟VWAP。",
+        "label": "📥 深度回溯 / 3年完整底座 (全市场1-3年 + 90天5m)",
+        "desc": "回溯近10天盘后池、全市场1–3年完整历史日线与全量情绪重建、近90天活跃股 F10 多标签、近30天波段增量与近90天分歧日剪枝5分钟VWAP。",
         "sync_eod": True,
         "eod_days": 10,
         "eod_force": False,
-        "history_mode": "trades_only",
+        "history_mode": "full_market",
         "history_years": 3,
+        "history_lookback_days": 30,
+        "history_repair_gaps": False,
         "sync_concepts": True,
         "concept_lookback_days": 90,
         "concept_force": False,
@@ -99,6 +117,8 @@ def _apply_sync_preset() -> None:
         "eod_force",
         "history_mode",
         "history_years",
+        "history_lookback_days",
+        "history_repair_gaps",
         "sync_concepts",
         "concept_lookback_days",
         "concept_force",
@@ -264,6 +284,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     hist_stats = get_history_stats()
     d_stats = get_dragon_stats()
     f10_stats = load_f10_stats()
+    gap_status = cached_daily_bars_gap(get_db_cache_fingerprint())
 
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric(
@@ -272,14 +293,19 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         delta=f"最新 {fmt_date(synced_dates[0])}" if synced_dates else "待初始化",
         delta_color="off",
     )
+    m2_delta = (
+        f"全市场至 {fmt_date(gap_status.bulk_max_date)} · {hist_stats['bar_count']:,}条"
+        if gap_status.bulk_max_date
+        else (f"{hist_stats['bar_count']:,} 条日线" if hist_stats["bar_count"] else "待拉取")
+    )
     m2.metric(
         "历史日线底座",
         f"{hist_stats['stock_count']} 股",
-        delta=f"{hist_stats['bar_count']:,} 条日线" if hist_stats["bar_count"] else "待拉取",
+        delta=m2_delta,
         delta_color="off",
     )
     m3.metric(
-        "3年大盘情绪",
+        "大盘情绪历史",
         f"{hist_stats['rebuilt_days']} 天",
         delta=f"至 {fmt_date(hist_stats['max_date'])}" if hist_stats["max_date"] else "-",
         delta_color="off",
@@ -303,6 +329,25 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         delta_color="off",
     )
 
+    if gap_status.daily_bar_stock_count > 0:
+        if gap_status.gap_trading_days == 0:
+            st.caption(
+                f"✅ 日线全市场覆盖已最新：至 `{fmt_date(gap_status.bulk_max_date)}`"
+                f"（最新日覆盖 **{gap_status.latest_day_coverage:,}** / {gap_status.stock_meta_count or gap_status.daily_bar_stock_count:,} 股，快同步 0 冗余调用）。"
+            )
+        elif not gap_status.needs_manual_backfill:
+            st.caption(
+                f"ℹ️ 日线全市场覆盖滞后 **{gap_status.gap_trading_days}** 个交易日"
+                f"（全市场至 `{fmt_date(gap_status.bulk_max_date)}`，目标 `{fmt_date(gap_status.target_date)}`）；"
+                "执行「⚡ 每日盘后快同步」将自动分层快补（1天仅腾讯批量，2–7天核心活跃股+全市场快照）。"
+            )
+        else:
+            st.caption(
+                f"⚠️ 日线全市场覆盖存在 **{gap_status.gap_trading_days}** 个交易日断档"
+                f"（全市场至 `{fmt_date(gap_status.bulk_max_date)}`，目标 `{fmt_date(gap_status.target_date)}`）；"
+                f"可在顶部黄条或下方②卡片选择「近 {gap_status.suggested_backfill_days} 天全市场断档回溯」一键后台补齐。"
+            )
+
     cfg = load_local_config()
     cfg_badge = (
         f"已加载 `{cfg.config_file.name}`"
@@ -317,11 +362,16 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
 
     st.divider()
 
-    # Initialize preset state once
+    # Initialize preset state once (and safely backfill new Phase 3B keys on existing sessions)
     if "sc_initialized" not in st.session_state:
         st.session_state["sc_preset"] = "daily_eod"
         _apply_sync_preset()
         st.session_state["sc_initialized"] = True
+    st.session_state.setdefault("sc_history_lookback_days", 30)
+    st.session_state.setdefault("sc_history_repair_gaps", False)
+    st.session_state.setdefault("sc_history_years", 3)
+    if st.session_state.get("sc_history_mode") not in _HISTORY_MODE_LABELS:
+        st.session_state["sc_history_mode"] = "smart_gap"
 
     render_section_anchor("sync-pipeline")
     st.markdown("### 1️⃣ 统一异步流水线编排")
@@ -347,23 +397,49 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     with r1_c2:
         with st.container(border=True):
             history_mode = st.selectbox(
-                "② Baostock 历史日线底座 (DuckDB)",
-                options=["none", "trades_only", "full_market"],
-                format_func=lambda m: {
-                    "none": "跳过（不拉取日线）",
-                    "trades_only": "仅补齐交割单个股K线 (快·几秒)",
-                    "full_market": "全市场断点增量 + 3年情绪重建 (17:30后)",
-                }[m],
+                "② 历史日线底座 (DuckDB)",
+                options=list(_HISTORY_MODE_LABELS.keys()),
+                format_func=lambda m: _HISTORY_MODE_LABELS[m],
                 key="sc_history_mode",
             )
-            history_years = st.number_input(
-                "历史回溯年数",
-                min_value=1,
-                max_value=5,
-                step=1,
-                key="sc_history_years",
-                disabled=(history_mode == "none"),
-            )
+            if history_mode in ("recent_n_days", "active_core"):
+                history_lookback_days = st.selectbox(
+                    "回溯交易日窗口",
+                    options=list(BACKFILL_LOOKBACK_OPTIONS),
+                    format_func=lambda d: f"近 {d} 个交易日" + (" (默认)" if d == 30 else ""),
+                    key="sc_history_lookback_days",
+                )
+                history_repair_gaps = st.checkbox(
+                    "强力修补窗口内缺口 (忽略断点)",
+                    key="sc_history_repair_gaps",
+                    help="默认断点续传跳过已最新股票；仅在需要修补中间断层或向更早扩展历史深度时勾选。",
+                )
+                history_years = int(st.session_state.get("sc_history_years", 3))
+            elif history_mode in ("trades_only", "full_market"):
+                history_years = st.number_input(
+                    "历史回溯年数",
+                    min_value=1,
+                    max_value=5,
+                    step=1,
+                    key="sc_history_years",
+                )
+                if history_mode == "full_market":
+                    history_repair_gaps = st.checkbox(
+                        "强力修补全窗口缺口 (忽略断点)",
+                        key="sc_history_repair_gaps",
+                        help="默认断点续传跳过已最新股票；勾选后将强制重拉窗口内全部股票。",
+                    )
+                else:
+                    history_repair_gaps = bool(st.session_state.get("sc_history_repair_gaps", False))
+                history_lookback_days = int(st.session_state.get("sc_history_lookback_days", 30))
+            else:
+                history_years = int(st.session_state.get("sc_history_years", 3))
+                history_lookback_days = int(st.session_state.get("sc_history_lookback_days", 30))
+                history_repair_gaps = bool(st.session_state.get("sc_history_repair_gaps", False))
+                if history_mode == "smart_gap":
+                    st.caption("gap=0 零调用 · gap=1 腾讯批量(~10s) · 2–7天核心股快补+全市场快照 · >7天仅补当日并顶部黄条提醒。")
+                elif history_mode == "today_tx":
+                    st.caption("仅走 qt.gtimg.cn 批量拉取当日收盘日K（15:00前自动拒写，停牌股自动防零价，增量重算情绪 <1s）。")
 
     with r1_c3:
         with st.container(border=True):
@@ -434,6 +510,8 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
             eod_force=bool(eod_force),
             history_mode=str(history_mode),
             history_years=int(history_years),
+            history_lookback_days=int(history_lookback_days),
+            history_repair_gaps=bool(history_repair_gaps),
             sync_concepts=bool(sync_concepts),
             concept_lookback_days=int(concept_lookback_days),
             concept_force=bool(concept_force),
@@ -563,9 +641,10 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
 
     with b2:
         if st.button(
-            "📐 异步重算3年大盘情绪",
+            "📐 异步重算全量3年情绪",
             use_container_width=True,
             disabled=is_busy or (hist_stats["bar_count"] == 0),
+            help="显式全量重算 3 年历史大盘情绪与行业热度（日常近 N 天回溯已自动走 <1s 增量重算）",
         ):
             def _run_emo(cb):
                 cb("重算3年情绪", 0.3, "正在基于 DuckDB 日线重建全市场情绪与行业热度...")

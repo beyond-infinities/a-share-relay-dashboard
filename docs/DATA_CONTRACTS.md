@@ -1,6 +1,6 @@
 # 数据结构、模型与接口契约手册 (DATA CONTRACTS)
 
-> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.13.0-phase3a`**（2026-12-11）  
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.13.0`**（2026-12-11）  
 > **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
 
 ---
@@ -71,7 +71,7 @@
   "schema_version": 1,
   "job_id": "a1b2c3d4e5",
   "job_type": "pipeline | stage4 | single_stock_kline | custom_theme | maintenance",
-  "trigger_source": "sidebar_quick_sync | sync_center_* | kline_viewer | custom_themes | cli",
+  "trigger_source": "sidebar_quick_sync | sync_center_* | top_gap_backfill | kline_viewer | custom_themes | cli",
   "title": "⚡ 每日盘后快同步",
   "status": "completed | failed",
   "started_at": "YYYY-MM-DD HH:MM:SS",
@@ -113,7 +113,7 @@
 | `ParamSpec` | `src/strategy_engine.py` | `name`, `label`, `kind`, `default`, `min_val`, `max_val`, `step`, `help_text` |
 | `BacktestConfig` | `src/strategy_engine.py` | `start_date`, `end_date`, `initial_capital`, `max_positions`, `entry_mode`, `exit_mode`, `hold_days`, `keep_holding_if_zt`, `max_open_gap_pct`, `commission_rate`, `min_commission`, `stamp_duty_rate`, `slippage_bps` |
 | `BacktestResult` | `src/strategy_engine.py` | `strategy_name`, `strategy_title`, `params`, `config`, `metrics`, `equity_curve`, `trades`, `skipped_signals` |
-| `PipelineOptions` | `src/pipeline.py` | `sync_eod`, `eod_days`, `eod_force`, `history_mode`, `history_years`, `sync_concepts`, `concept_lookback_days`, `concept_force`, `concept_workers`, `rebuild_waves`, `wave_mode`, `wave_incremental_days`, `sync_5m`, `days_5m`, `refresh_trades` |
+| `PipelineOptions` | `src/pipeline.py` | `sync_eod`, `eod_days`, `eod_force`, `history_mode` (`none`/`smart_gap`/`today_tx`/`recent_n_days`/`active_core`/`trades_only`/`full_market`), `history_years`, `history_lookback_days`, `history_repair_gaps`, `history_max_auto_gap_days`, `sync_concepts`, `concept_lookback_days`, `concept_force`, `concept_workers`, `rebuild_waves`, `wave_mode`, `wave_incremental_days`, `sync_5m`, `days_5m`, `refresh_trades` |
 | `PipelineStepResult` | `src/pipeline.py` | `stage`, `ok`, `summary`, `warnings`, `metrics`, `elapsed_sec` |
 | `PipelineReport` | `src/pipeline.py` | `steps`, `warnings`, `errors`, `@property all_ok` |
 | `SyncJobSnapshot` | `src/sync_jobs.py` | `job_id`, `title`, `status`, `stage`, `progress`, `detail`, `logs`, `started_at`, `finished_at`, `elapsed_sec`, `report`, `error`, `job_type`, `trigger_source`, `params`, `updates_summary`, `db_delta`, `extra` |
@@ -143,7 +143,7 @@
 - **UI 导航单一事实来源**：`ui/common.py::WORKSPACE_NAV`、`VIEW_LABELS`、`PAGE_TOC_MAP` 与 `app.py` 路由、`ui/tab_*.py` 签名由 `tests/test_ui_navigation.py` 强校验。
 - **版本化 Schema 迁移与只读体检**：`src/migrations.py::run_sqlite_migrations` / `run_duckdb_migrations` / `get_*_schema_status`（由 `tests/test_migrations.py` 守护 3 代历史老库升级）；`src/diagnostics.py::collect_readonly_diagnostics` / `compare_diagnostic_fingerprints`（严格只读，零写库零联网，用于重构前后指纹对比）。
 - **共享公共底座 (`src/common/*`) 与存储/界面门面兼容**：`src/common/stock_codes.py`（板块/涨跌幅/基准/ETF/符号转换）、`src/common/http_client.py`（线程安全 `http_session`）、`src/common/tx_quotes.py`（统一 `qt.gtimg.cn` 单股与批量行情客户端）、`src/common/baostock_client.py`（统一 `baostock_session` 超时保护与登出）；`src/db.py`、`src/history_store.py`、`ui/tab_market.py` 作为 100% 向后兼容的薄门面分别转发至 `src/storage/sqlite_*.py`、`src/storage/duckdb_*.py` 与 `ui/tab_{relay,anomaly,emotion,theme,journal}.py`。
-- **当日增量日K与分层断档回溯引擎 (`src/history_sync.py`)**：`detect_daily_bars_gap()`（离线优先 50% 覆盖口径检测尾端与内部断档）、`sync_daily_bars_today_tx()`（双层 15:00 收盘守卫 + 停牌 `tradestatus=0` 防零价 + `load_prev_lianban_map` 单 SQL 连板接续 + 断档感知 checkpoint 推进）、`sync_recent_gap_smart()`（`gap=0/1/2..7/>7` 最少接口分层同步）、`sync_baostock_history(lookback_days, start_date, scope, repair_gaps)`（仅按实际 `max_td` 推进 checkpoint，彻底消除 17:30 前误推进缺陷）与 `rebuild_historical_emotion(incremental_days=...)`（15 日预热窗口原子增量重算，结果与全量重建逐列等价）。
+- **当日增量日K与分层断档回溯引擎 (`src/history_sync.py` → `src/pipeline.py` → `ui/`)**：`detect_daily_bars_gap()`（离线优先 50% 覆盖口径检测尾端与内部断档）→ `ui/common.py::cached_daily_bars_gap(db_fp)`（WAL 指纹缓存，零写库零联网）→ `ui/components/sync_actions.py::render_daily_bars_gap_banner()`（`>7d` 顶部断档黄条一键回溯近 N 天）；`sync_daily_bars_today_tx()`（双层 15:00 收盘守卫 + 停牌 `tradestatus=0` 防零价 + `load_prev_lianban_map` 单 SQL 连板接续 + 断档感知 checkpoint 推进）、`sync_recent_gap_smart()`（`gap=0/1/2..7/>7` 最少接口分层同步）、`sync_baostock_history(lookback_days, start_date, scope, repair_gaps)`（仅按实际 `max_td` 推进 checkpoint，消除 17:30 前误推进缺陷）与 `rebuild_historical_emotion(incremental_days=...)`（15 日预热窗口原子增量重算），已全面接入 `src/pipeline.py::run_unified_sync_pipeline` 7 种 `history_mode`、侧边栏一键盘后快同步及 `ui/tab_sync.py` 同步中心②卡片。
 
 ---
 
@@ -151,6 +151,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.13.0` | 2026-12-11 | Pipeline / UI Gap Banner / Sync Center (Phase 3B, Zero Schema Change) | **扩展** `src/pipeline.py::PipelineOptions`（新增 `history_lookback_days=30`、`history_repair_gaps=False`、`history_max_auto_gap_days=7`，支持 `none`/`smart_gap`/`today_tx`/`recent_n_days`/`active_core`/`trades_only`/`full_market` 7 种 `history_mode` 100% 向后兼容）与 Stage 2 分发（盘中跳过视作非致命告警，批全败才标失败）；**新增** `ui/common.py::cached_daily_bars_gap(db_fp)`（WAL 指纹缓存，严格只读离线优先）与 `ui/components/sync_actions.py::render_daily_bars_gap_banner()`（`>7` 天断档顶部黄条 + 可调 N 天一键后台回溯）；**升级** `app.py` 侧边栏一键盘后快同步与 `ui/tab_sync.py` `daily_eod` 预设默认开启 `history_mode="smart_gap"`，升级同步中心②卡片支持当日全市场 / 近 N 天回溯（5/7/15/30/60/90 天）/ 核心活跃股快补 / 1–3 年完整底座；**零表结构变更**。 |
 | `v1.13.0-phase3a` | 2026-12-11 | History Sync Engine / TX Quotes / DuckDB Read Helpers (Zero Schema Change) | **新增** `src/history_sync.py` 3 个结构化数据模型（`DailyBarsGapStatus`、`DailyTxSyncReport`、`SmartGapSyncReport`）及当日全市场增量日K与分层回溯引擎（`sync_stock_meta`、`collect_active_core_codes`、`detect_daily_bars_gap`、`sync_daily_bars_today_tx`、`sync_recent_gap_smart`）；**修复** `sync_baostock_history` 在 Baostock 空返或滞后时将 `sync_checkpoint` 误推进至 `end_ymd` 的缺陷，并扩展支持 `lookback_days`、`start_date`、`scope` (`full_market`/`active_core`/`trades_only`)、`repair_gaps` 及超时重连重试；**升级** `annotate_bars_limit_and_lianban(..., prev_lianban_map)` 与 `rebuild_historical_emotion(..., incremental_days)` 支持窗口预热原子增量重算；**加固** `src/common/tx_quotes.py` 拦截 `volume<=0` 停牌股零价污染并支持批量重试/错误收集；**新增** `src/storage/duckdb_bars.py` 单连接读接口（`load_stock_meta_codes`、`load_prev_lianban_map`、`load_daily_bars_coverage_summary`）并在 `src/history_store.py` 门面导出（40→43 符号）；**零表结构变更**。 |
 | `v1.12.0` | 2026-12-11 | Modular Slimming / Shared Base (Zero Schema Change) | **新增**公共底座 `src/common/`（`stock_codes.py`、`http_client.py`、`tx_quotes.py`、`baostock_client.py`）消除 4 处跨模块重复代码，并修复 `concept_sync.py` 并发线程代理竞态与 `history_sync.py` Baostock socket 超时保护；**拆分** `src/db.py` (1,074→63 行) 至 `src/storage/sqlite_*.py`、`src/history_store.py` (1,459→97 行) 至 `src/storage/duckdb_*.py`、`ui/tab_market.py` (1,163→18 行) 至 `ui/tab_{relay,anomaly,emotion,theme,journal}.py` + `ui/components/`（并将 `ui/tab_dragon.py`、`ui/tab_strategy.py`、`app.py` 一并收口至复用组件），全部保留薄门面 100% 向后兼容；归档低频 `.bat` 至 `scripts/`；**零表结构变更、零行为漂移**（黄金快照与本机实库只读指纹 0 差异）。 |
 | `v1.11.0` | 2026-12-11 | Migrations / Diagnostics / Regression Net | **新增** SQLite 与 DuckDB `schema_migrations` 版本留痕表（同步维护 SQLite `PRAGMA user_version` 与升级前 `<data_dir>/backups/` 原子滚动备份）；**新增** `src/migrations.py`（`MigrationStep`、`SchemaStatus`、Class A/B/C 兼容性分级规范）与严格只读体检工具 `src/diagnostics.py`（`DiagnosticReport`、`collect_readonly_diagnostics`、`compare_diagnostic_fingerprints`）；**新增** 4 套防回归测试（`test_migrations.py`、`test_ui_smoke.py`、`test_e2e_pipeline.py`、`test_golden_regression.py`）。 |

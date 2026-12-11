@@ -267,7 +267,7 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
 
     # Redirect SyncJobManager singleton to temp DBs
     tmp_mgr = SyncJobManager(max_history=5, db_path=sql_db, history_db_path=duck_db, log_dir=log_dir, persist=True)
-    for mod in (ui_common, ui_tab_dragon, ui_tab_sync):
+    for mod in (ui_common, ui_comp_sync, ui_tab_dragon, ui_tab_sync):
         monkeypatch.setattr(mod, "get_sync_job_manager", lambda: tmp_mgr)
 
     # Redirect local config overview strictly to tmp_path
@@ -296,6 +296,7 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         load_f10_stats,
         load_stock_concept_tags_map,
     )
+    from src.history_sync import detect_daily_bars_gap
     from src.kline_engine import load_stock_kline_bundle
 
     monkeypatch.setattr(ui_common, "DEFAULT_DB_PATH", sql_db)
@@ -303,6 +304,17 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     monkeypatch.setattr(ui_common, "cached_history_stats", lambda _fp: get_history_stats(db_path=duck_db))
     monkeypatch.setattr(ui_common, "cached_f10_stats", lambda _fp: load_f10_stats(db_path=duck_db))
     monkeypatch.setattr(ui_common, "cached_dragon_stats", lambda _fp: get_dragon_stats(db_path=duck_db))
+    monkeypatch.setattr(
+        ui_common,
+        "cached_daily_bars_gap",
+        lambda _fp, max_auto_gap_days=7, default_backfill_days=30: detect_daily_bars_gap(
+            max_auto_gap_days=max_auto_gap_days,
+            default_backfill_days=default_backfill_days,
+            db_path=duck_db,
+            market_db_path=sql_db,
+            allow_network_calendar=False,
+        ),
+    )
     monkeypatch.setattr(
         ui_common,
         "cached_stock_concept_tags_map",
@@ -338,6 +350,7 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     monkeypatch.setattr(ui_tab_dragon, "cached_dragon_stats", ui_common.cached_dragon_stats)
     monkeypatch.setattr(ui_tab_trades, "cached_history_stats", ui_common.cached_history_stats)
     monkeypatch.setattr(ui_tab_strategy, "cached_history_stats", ui_common.cached_history_stats)
+    monkeypatch.setattr(ui_tab_sync, "cached_daily_bars_gap", ui_common.cached_daily_bars_gap)
     monkeypatch.setattr(ui_stock_viewer, "cached_stock_kline_bundle", ui_common.cached_stock_kline_bundle)
 
     # Redirect direct DB helper imports inside each UI module
@@ -496,5 +509,134 @@ def test_all_11_subviews_and_kline_render_cleanly_on_populated_databases(tmp_pat
     assert len(dummy_st.dataframes) >= 6, f"Expected >= 6 DataFrames rendered, got {len(dummy_st.dataframes)}"
 
     # Confirm real user databases were never touched
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_render_daily_bars_gap_banner_visibility_and_submission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Top >7d gap yellow banner stays quiet for <=7d/empty workspaces and submits N-day backfill on click."""
+    from src.history_sync import DailyBarsGapStatus
+
+    sql_db = tmp_path / "gap_market.db"
+    duck_db = tmp_path / "gap_history.duckdb"
+    log_dir = tmp_path / "logs"
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    # 1. Suppressed when gap <= 7 (handled automatically by fast sync)
+    short_gap = DailyBarsGapStatus(
+        target_date="20261210",
+        bulk_max_date="20261207",
+        gap_trading_days=3,
+        daily_bar_stock_count=5200,
+        needs_manual_backfill=False,
+        suggested_backfill_days=30,
+        strategy_tier="tx_plus_active_bs",
+    )
+    assert ui_comp_sync.render_daily_bars_gap_banner(short_gap, bypass_proxy=True, has_market_data=True) is False
+
+    # 2. Suppressed on completely empty brand-new workspace
+    empty_status = DailyBarsGapStatus(
+        target_date="20261210",
+        bulk_max_date="",
+        gap_trading_days=1,
+        daily_bar_stock_count=0,
+        needs_manual_backfill=True,
+        suggested_backfill_days=30,
+        strategy_tier="empty_init",
+    )
+    assert ui_comp_sync.render_daily_bars_gap_banner(empty_status, bypass_proxy=True, has_market_data=False) is False
+
+    # 3. Rendered on >7d gap and submits recent_n_days(30) when submit button clicked
+    long_gap = DailyBarsGapStatus(
+        target_date="20261210",
+        bulk_max_date="20261120",
+        gap_trading_days=14,
+        daily_bar_stock_count=5200,
+        needs_manual_backfill=True,
+        suggested_backfill_days=30,
+        strategy_tier="tx_only_warn_backfill",
+    )
+    submitted: list[tuple[str, Any, dict]] = []
+
+    class _FakeMgr:
+        def is_running(self) -> bool:
+            return False
+
+        def submit_pipeline(self, title, options, **kwargs):
+            submitted.append((title, options, kwargs))
+            return True, type("Snap", (), {"title": title})()
+
+    monkeypatch.setattr(ui_comp_sync, "get_sync_job_manager", lambda: _FakeMgr())
+
+    click_target = {"key": "top_gap_submit"}
+    monkeypatch.setattr(dummy_st, "button", lambda *a, key=None, **kw: key == click_target["key"])
+
+    rendered = ui_comp_sync.render_daily_bars_gap_banner(long_gap, bypass_proxy=True, has_market_data=True)
+    assert rendered is True
+    assert any(kind == "warning" and "断档 14 个交易日" in msg for kind, msg in dummy_st.messages)
+    assert len(submitted) == 1
+    title, opts, kwargs = submitted[0]
+    assert "近30天" in title
+    assert opts.history_mode == "recent_n_days"
+    assert opts.history_lookback_days == 30
+    assert opts.history_repair_gaps is False
+    assert opts.sync_eod is False
+    assert kwargs["bypass_proxy"] is True
+
+    # 4. Dismiss hides banner for same gap signature, re-shows when gap signature changes
+    click_target["key"] = "top_gap_dismiss"
+    assert ui_comp_sync.render_daily_bars_gap_banner(long_gap, bypass_proxy=True, has_market_data=True) is True
+    click_target["key"] = ""
+    assert ui_comp_sync.render_daily_bars_gap_banner(long_gap, bypass_proxy=True, has_market_data=True) is False
+    newer_gap = DailyBarsGapStatus(
+        target_date="20261211",
+        bulk_max_date="20261120",
+        gap_trading_days=15,
+        daily_bar_stock_count=5200,
+        needs_manual_backfill=True,
+        suggested_backfill_days=30,
+        strategy_tier="tx_only_warn_backfill",
+    )
+    assert ui_comp_sync.render_daily_bars_gap_banner(newer_gap, bypass_proxy=True, has_market_data=True) is True
+
+
+def test_sync_center_presets_and_card2_history_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify Sync Center presets and all 7 Card ② daily-bars modes render cleanly without touching real DBs."""
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    sql_db = tmp_path / "sc_market.db"
+    duck_db = tmp_path / "sc_history.duckdb"
+    log_dir = tmp_path / "logs"
+    trade_dates = _seed_golden_market(sql_db, duck_db)
+    latest_td = trade_dates[-1]
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    # Default preset daily_eod enables smart_gap
+    ui_tab_sync.render_sync_center_tab(latest_td, bypass_proxy=True)
+    assert dummy_st.session_state["sc_preset"] == "daily_eod"
+    assert dummy_st.session_state["sc_history_mode"] == "smart_gap"
+
+    # Switching presets syncs sc_history_mode and sc_history_lookback_days cleanly
+    dummy_st.session_state["sc_preset"] = "evening_full"
+    ui_tab_sync._apply_sync_preset()
+    assert dummy_st.session_state["sc_history_mode"] == "recent_n_days"
+    assert dummy_st.session_state["sc_history_lookback_days"] == 30
+
+    dummy_st.session_state["sc_preset"] = "backfill_deep"
+    ui_tab_sync._apply_sync_preset()
+    assert dummy_st.session_state["sc_history_mode"] == "full_market"
+    assert dummy_st.session_state["sc_history_years"] == 3
+
+    # Every supported history_mode renders Card ② without errors
+    for mode in ("smart_gap", "today_tx", "recent_n_days", "active_core", "trades_only", "full_market", "none"):
+        dummy_st.session_state["sc_preset"] = "custom"
+        dummy_st.session_state["sc_history_mode"] = mode
+        ui_tab_sync.render_sync_center_tab(latest_td, bypass_proxy=True)
+
     assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
     assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before

@@ -1,10 +1,10 @@
 # 项目状态看板 (STATUS)
 
-- **当前版本**：`v1.12.0`（2026-12-11）
+- **当前版本**：`v1.13.0`（2026-12-11）
 - **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE)）
 - **默认分支**：`origin/main`
 - **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)，终端运行 `.\.venv\Scripts\python.exe -m src.config` 可一键核查生效态）
-- **自动化测试基线**：`pytest -v` **64/64 通过，0 警告**（含全量 SQLite 13 表 / DuckDB 15 表 / 19 个 Dataclass 契约防漂移守卫、`src/common/*` 与门面兼容单测、3 代历史老库原地升级与自动备份迁移测试、11 子页空/满双态无头 UI 冒烟测试、真实双库 5 阶段端到端串联测试、6 大量化引擎黄金快照回归锁、严格只读本机体检 CLI `python -m src.diagnostics`、配置/规则/许可证及导航锚点自检）
+- **自动化测试基线**：`pytest -v` **88/88 通过，0 警告**（含全量 SQLite 13 表 / DuckDB 15 表 / 22 个 Dataclass 契约防漂移守卫、Phase 3 当日全市场增量日K与分层回溯单测/端到端测试、`src/common/*` 与门面兼容单测、3 代历史老库原地升级与自动备份迁移测试、11 子页空/满双态与顶部黄条/同步中心 7 模式无头 UI 冒烟测试、真实双库端到端串联测试、6 大量化引擎黄金快照回归锁、严格只读本机体检 CLI `python -m src.diagnostics`、配置/规则/许可证及导航锚点自检）
 
 ---
 
@@ -21,7 +21,7 @@
 | | `📌 精选题材库` | `ui/tab_dragon.py` | 独立双栏管理页：粘贴导入开盘啦等 `CUSTOM_*` 自定义精选题材、列表维护与删除（置顶排序且永不被 F10 自动同步覆盖，保存后自动后台 60 天波段增量重算）。 |
 | **💼 实盘与策略** | `💼 交割单归因` | `ui/tab_trades.py` | 同花顺/东财/通用 CSV/Excel 哈希去重导入 + 手工录入、FIFO 回合撮合、情绪/量能比/板块排名/自动买点卖点画像/卖后 3 日最高涨幅、按概念标签筛选、B/S 复盘 K 线与主观打标。 |
 | | `🧪 策略实验室` | `ui/tab_strategy.py` | DuckDB 3 年全市场回测（T+1、一字涨跌停、涨停续持、佣金印花税滑点），内置 4 套策略（含 `DragonInitiativeStrategy`），盘后 EOD Probe 与飞书/企微/钉钉 Webhook 推送（支持 `config.local.toml` 默认值）。 |
-| **⚙️ 数据与系统** | `🔄 数据同步与任务` | `ui/tab_sync.py` | `SyncJobManager` 后台异步队列引擎（`@st.fragment` 3 秒进度 + 非打断 `st.toast` & 刷新横幅）、统一异步流水线、第四步独立异步专区、**SQLite (`sync_job_logs`) + 按月 JSONL (`data/logs/sync_jobs_YYYYMM.jsonl`) 双落盘审计日志**（重启不丢，记录每次任务前后 `Before → After` 数据更新 Diff 与分步指标，支持 JSON/Markdown 导出）。 |
+| **⚙️ 数据与系统** | `🔄 数据同步与任务` | `ui/tab_sync.py` | `SyncJobManager` 后台异步队列引擎（`@st.fragment` 3 秒进度 + 非打断 `st.toast` & 刷新横幅）、统一异步流水线（每日快同步默认接入**当日全市场增量日K `smart_gap` 分层最少接口策略**：`gap=0` 零请求、`gap=1` 腾讯批量 ~12 秒、`2–7d` 核心活跃股+全市场快照、`>7d` 顶部黄条一键补近 N 天）、②卡片支持 **当日全市场 / 近 N 天回溯（5/7/15/30/60/90 天）/ 核心活跃股快补 / 1–3 年完整底座** 与 `<1s` 增量情绪重算、第四步独立异步专区、**SQLite (`sync_job_logs`) + 按月 JSONL (`data/logs/sync_jobs_YYYYMM.jsonl`) 双落盘审计日志**。 |
 | | `📊 使用频次与设置` | `ui/tab_sync.py` | 纯本地页面/功能使用频次统计看板 + `config.local.toml` 脱敏配置、日志目录与当前网络代理状态只读概览。 |
 
 - **全局交互、性能架构、契约与治理**：左侧 4 大工作区纵向导航 + 顶部常驻当日 6 张大盘 KPI 卡片 + 单行短子视图懒加载切换 + **双库 WAL 文件指纹缓存 (`get_db_cache_fingerprint`) 与单连接 DuckDB K 线聚合读**（点击看图从 5–12 秒降至 `< 150–220 ms`，写库自动失效）+ **全站通用「前复权日 K 线查看器」**（`src/kline_engine.py` + `ui/stock_viewer.py`）+ **单一事实来源契约手册 [docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md)** + 自动生效规则 `.agents/rules/dev-standards-and-contracts.md`（与 `tests/test_contracts.py` 防漂移联动）+ 可选本机配置层 `src/config.py`。
@@ -36,7 +36,7 @@
   - 存放每日涨跌停/炸板/昨日涨停池、情绪汇总、复盘笔记、交割单流水与回合归因、策略运行记录及纯本地 `ui_usage_events` 使用频次埋点。
 - **`data/history.duckdb` (DuckDB)**（可通过 `config.local.toml` 的 `[paths].data_dir` / `history_db` 重定向）：
   - 存放 `stock_meta`（全 A 股行业元数据）、`daily_bars`（3 年不复权日线）、`stock_concepts`（东财 F10 多标签 + `CUSTOM_*` 自定义题材）、`theme_waves` / `dragon_candidates` / `bars_5m`（主线波段与分歧日剪枝 5m）、`index_daily_bars`（4 条交易所监管基准指数）与 `recent_qfq_bars`（高涨幅/连板候选前复权收盘缓存）。
-- **日常盘后自检**：15:35 后执行侧边栏 **「🚀 一键盘后快同步」**；17:30 Baostock 日线就绪后可按需在 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 执行全市场增量同步与 30 天波段增量重算。
+- **日常盘后自检**：15:35 后执行侧边栏 **「🚀 一键盘后快同步」** 即可同步当日涨跌停池 + 4 条监管基准指数 + 当日全市场增量日K（断档 ≤7 天自动分层快补，>7 天顶部弹出黄条一键回溯近 N 天）+ F10 多标签 + 交割单归因；17:30 Baostock 就绪后可按需在 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 执行近 N 天断点回溯或 30 天波段增量重算。
 
 ---
 
@@ -45,8 +45,8 @@
 ### 下一阶段已定稿主线（`v1.11` – `v1.14` · 详见 [docs/NEXT_STAGE_PLAN.md](docs/NEXT_STAGE_PLAN.md)）
 1. ~~**Phase 1 (`v1.11.0`) · 防回归测试安全网 & 双库 Schema 兼容性迁移**~~ ✅ **已完成**：已落地 `src/migrations.py`（SQLite/DuckDB `schema_migrations` + 升级前原子备份）、`src/diagnostics.py` 只读体检 CLI 及 4 套防回归测试。
 2. ~~**Phase 2 (`v1.12.0`) · 代码瘦身与公共底座抽象**~~ ✅ **已完成**：已抽出 `src/common/`（腾讯批量行情、Baostock 会话、代码板块、线程安全 HTTP）、`ui/components/` 与 `src/storage/`（门面兼容拆瘦 `history_store.py` / `db.py` / `tab_market.py`），归档低频 `.bat` 至 `scripts/`；黄金快照与本机实库只读指纹对比 **0 差异**。
-3. **Phase 3 (`v1.13.0`) · 全市场当日增量日K & 灵活 N 天回溯**（下一步）：将全市场当日增量日K纳入每日盘后快同步；断档 ≤ 7 天自动分层快补近 7 日（最少接口调用），断档 > 7 天黄条提示一键补充 N 天缺口（默认 `N=30` 天，可调）；Baostock 支持 5/7/15/30/60/90 天灵活窗口与增量情绪重算；修复 17:30 前 `sync_checkpoint` 误推进缺陷。
-4. **Phase 4 (`v1.14.0`) · 新用户初始化向导 & 全站数据就绪度引导**：新增 `src/data_readiness.py`、同步中心 3 档冷启动向导（1–2 分钟极速上手包起）及各功能页就地缺数据解释与一键补齐入口。
+3. ~~**Phase 3 (`v1.13.0`) · 全市场当日增量日K & 灵活 N 天回溯**~~ ✅ **已完成**：已落地 `sync_daily_bars_today_tx` / `sync_recent_gap_smart` / `detect_daily_bars_gap`、修复 17:30 前 `sync_checkpoint` 误推进与 `10002007` 断流重连、升级 `<1s` 窗口预热增量情绪重算，并接入每日盘后快同步默认模式、顶部 >7 天断档黄条一键补齐与同步中心②卡片 7 种日线模式（5/7/15/30/60/90 天灵活回溯）。
+4. **Phase 4 (`v1.14.0`) · 新用户初始化向导 & 全站数据就绪度引导**（下一步）：新增 `src/data_readiness.py`、同步中心 3 档冷启动向导（1–2 分钟极速上手包起）及各功能页就地缺数据解释与一键补齐入口。
 
 ### 正在进行
 - **2–4 周真实使用频次采集**：通过 **「⚙️ 数据与系统 → 📊 使用频次与设置」** 收集每日盘后高频子视图与按钮点击分布，作为中长期裁剪与架构演进依据（详见 [docs/ROADMAP.md](docs/ROADMAP.md)）。

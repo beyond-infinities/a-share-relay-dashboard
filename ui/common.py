@@ -18,6 +18,7 @@ from src.history_store import (
     load_f10_stats,
     load_stock_concept_tags_map,
 )
+from src.history_sync import DailyBarsGapStatus, detect_daily_bars_gap
 from src.kline_engine import StockKlineBundle, load_stock_kline_bundle
 from src.sync_jobs import SyncJobManager
 
@@ -224,6 +225,23 @@ def cached_f10_stats(db_fp: tuple[tuple[int, int], ...]) -> dict[str, int]:
 def cached_dragon_stats(db_fp: tuple[tuple[int, int], ...]) -> dict[str, int]:
     _ = db_fp
     return get_dragon_stats()
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_daily_bars_gap(
+    db_fp: tuple[tuple[int, int], ...],
+    max_auto_gap_days: int = 7,
+    default_backfill_days: int = 30,
+) -> DailyBarsGapStatus:
+    """Offline-first WAL-cached daily K-line gap status (zero network calls, zero DB writes)."""
+    _ = db_fp
+    return detect_daily_bars_gap(
+        max_auto_gap_days=max_auto_gap_days,
+        default_backfill_days=default_backfill_days,
+        db_path=DEFAULT_HISTORY_DB_PATH,
+        market_db_path=DEFAULT_DB_PATH,
+        allow_network_calendar=False,
+    )
 
 
 @st.cache_data(ttl=180, show_spinner=False)

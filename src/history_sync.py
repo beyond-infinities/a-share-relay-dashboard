@@ -1247,7 +1247,7 @@ def sync_baostock_history(
                 db_path=db_path,
             )
 
-    if rebuild:
+    if rebuild and (not is_windowed or report.bars_written > 0):
         inc_days = incremental_rebuild_days
         if inc_days is None and is_windowed and min_written_td:
             with get_history_connection(db_path, read_only=True) as conn:

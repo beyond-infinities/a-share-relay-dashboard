@@ -99,3 +99,14 @@
   1. **抽出统一公共底座 (`src/common/`)**：收口 `stock_codes.py`（板块/代码/基准指数，且北交所 `8/4/92` 前缀优先级高于沪市 `6/9`）、`http_client.py`（每请求 `sess.trust_env` 零线程竞争）、`tx_quotes.py`（统一批量快照与停牌/时间戳解析，直接服务 Phase 3）、`baostock_client.py`（统一超时保护与安全登出重连）；
   2. **门面 100% 向后兼容拆分**：将 `src/db.py` 拆为 `src/storage/sqlite_*.py`（5 个短模块）、`src/history_store.py` 拆为 `src/storage/duckdb_*.py`（5 个短模块）、`ui/tab_market.py` 拆为 5 个按子页独立的 `ui/tab_*.py` 模块，原入口文件均保留为 18–97 行薄 re-export 门面，且子模块统一经由 `sqlite_core` / `duckdb_core` 单点钩子调用，确保全部外部导入、测试与脚本 0 破坏；同时建立 `ui/components/` 统一收口全站表格选股联动（含 `tab_dragon.py` / `tab_strategy.py`）与异步提交反馈（含 `app.py` / `tab_sync.py`），低频 `.bat` 归档至 `scripts/`（根目录仅保留双击入口 `run.bat`）；
   3. **零漂移验证红线**：拆分完成后以 Phase 1 锁定的 6 引擎黄金快照、11 页空/满双态冒烟及本机实库 `diagnostics --compare` 证明对外计算与展示行为 100.00% 不变（0 差异）。
+
+## ADR-017：当日全市场增量日K分层最少接口同步 + 断档感知 Checkpoint + 灵活 N 天回溯 (`v1.13.0`)
+- **背景**：(1) 此前每日盘后快同步（15:35）不更新 DuckDB `daily_bars`，而 Baostock 日线在 17:30 后才就绪且单连接拉全市场 5,200+ 股耗时长，导致日线底座经常滞后数天；(2) 旧同步中心仅支持「1–5 年全市场」或「仅交割单」，缺乏 5/7/15/30/60/90 天灵活断档回溯与核心活跃股快补；(3) 原 `sync_baostock_history` 存在 17:30 前空返误推 `sync_checkpoint` 到 `end_ymd` 的隐蔽断档缺陷及 Baostock `10002007` 断流不抛异常问题。
+- **决策**：
+  1. **数据源分工经实测确立**：当日全市场增量日K采用 `src/common/tx_quotes.py` 批量请求 `qt.gtimg.cn`（每批 60–80 股，全市场约 70 次 HTTP / ~12 秒，含完整 OHLCV、`preclose`、换手与报价时间戳 `quote_hms`）；实测评估 `ak.stock_zh_a_spot_tx()` 虽可返回全市场列表但缺失 `open/high/low/preclose/quote_hms`，明确不用于日K入库、仅保留作未来新股列表发现备选；历史多日精确复权/补缺仍由 Baostock 承担。
+  2. **分层最少接口策略 (`sync_recent_gap_smart`) 默认接入每日快同步**：
+     - `gap == 0`：0 次网络调用直接跳过；
+     - `gap == 1`：仅走腾讯批量快照（0 次 Baostock）；
+     - `2 <= gap <= 7`：先对核心活跃股集合（近 7 日 DuckDB 涨停、近 5 个交易日盘后涨跌停/炸板池、异动候选、交割单与精选题材）执行 Baostock 近 7 日补齐，再以腾讯批量补齐当日全市场快照（较全市场减少 ~90% Baostock 请求）；
+     - `gap > 7` 或冷启动：仅补当日全市场快照保秒级体验，且顶部由 WAL 指纹缓存驱动的 `render_daily_bars_gap_banner()` 弹出黄条提示「一键补充近 N 天缺口（默认 30 天可调，断点自动跳过已最新股票）」。
+  3. **安全守卫与增量情绪重算**：强制双层收盘守卫（本地时钟 `< 15:00` + 报价时间戳 `< 150000` 均拒写日K）、停牌防零价守卫（`open <= 0` 或 `volume <= 0` 严格标记 `tradestatus=0`）、断档感知 `sync_checkpoint`（仅按实际 `max_td` 推进，跨断档暂留断点，空返绝不推进）、Baostock `10002007` 双重校验重连，以及 15 日预热窗口原子增量重算 `rebuild_historical_emotion(incremental_days=...)`（`<1s`，与全量重建逐列等价），全量 3 年重建保留为显式维护选项。

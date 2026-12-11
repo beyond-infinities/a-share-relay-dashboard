@@ -1126,3 +1126,34 @@ def test_empty_states_readonly_sqlite_and_invalid_scope_guard(tmp_path: Path):
     assert sig_after == sig_before
 
 
+def test_windowed_sync_skips_emotion_rebuild_when_zero_bars_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Windowed lookback_days sync with 0 bars written must NOT fall back to full 3Y emotion rebuild."""
+    duck_db = tmp_path / "noop_window.duckdb"
+    _seed_meta(duck_db, ["000001"])
+    update_sync_checkpoints([("000001", "20261210", 1)], db_path=duck_db)
+
+    fake_bs = MagicMock()
+    fake_bs.login.return_value = MagicMock(error_code="0", error_msg="ok")
+    monkeypatch.setitem(sys.modules, "baostock", fake_bs)
+    with (
+        patch(
+            "src.history_sync.sync_stock_meta",
+            return_value=pd.DataFrame(
+                [{"code": "000001", "bs_code": "sz.000001", "name": "股票000001", "industry": "测试行业", "board": "MAIN", "limit_pct": 10.0}]
+            ),
+        ),
+        patch("src.history_sync.rebuild_historical_emotion", side_effect=AssertionError("Must not rebuild on 0 bars")),
+    ):
+        rep = sync_baostock_history(
+            lookback_days=10,
+            end_date="20261210",
+            scope="full_market",
+            repair_gaps=False,
+            db_path=duck_db,
+            rebuild=True,
+        )
+    assert rep.skipped_stocks == 1
+    assert rep.bars_written == 0
+    assert rep.rebuilt_days == 0
+
+
