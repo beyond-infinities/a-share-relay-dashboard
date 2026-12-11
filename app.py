@@ -7,16 +7,22 @@ sync with non-disruptive toast/refresh banner, and local usage telemetry.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
+import pandas as pd
 import streamlit as st
 
 from src.config import get_default_bypass_proxy
+from src.data_readiness import ReadinessHint
 from src.db import DEFAULT_DB_PATH, list_synced_dates, load_daily_summaries, load_day_data, record_usage_event
 from src.history_store import load_stock_search_catalog
+from src.history_sync import DailyBarsGapStatus
 from src.pipeline import PipelineOptions
 from ui.common import (
     VIEW_LABELS,
     WORKSPACE_NAV,
     cached_daily_bars_gap,
+    cached_data_readiness,
     cached_f10_stats,
     cached_history_stats,
     fmt_date,
@@ -26,6 +32,7 @@ from ui.common import (
     render_section_anchor,
     render_sidebar_toc,
 )
+from ui.components.readiness_banner import bind_render_readiness_report
 from ui.components.sync_actions import render_daily_bars_gap_banner, submit_async_feedback
 from ui.stock_viewer import render_active_kline_dialog, request_stock_kline_dialog
 from ui.tab_dragon import render_custom_themes_tab, render_dragon_radar_tab
@@ -293,6 +300,53 @@ def _record_page_switch(active_view_label: str) -> None:
         st.session_state["_last_tracked_page"] = active_view_label
 
 
+_READINESS_WIRED_VIEWS: frozenset[str] = frozenset({"emotion", "theme_rotation", "dragon_radar"})
+
+
+def _empty_day_data() -> dict:
+    return {
+        "summary": None,
+        "zt_pool": pd.DataFrame(),
+        "prev_zt_pool": pd.DataFrame(),
+        "zb_pool": pd.DataFrame(),
+        "dt_pool": pd.DataFrame(),
+        "tier_promotions": pd.DataFrame(),
+    }
+
+
+def _hint_covers_top_daily_gap(
+    hint: ReadinessHint | None,
+    gap_status: DailyBarsGapStatus,
+) -> bool:
+    """Return True only when the in-page hint explicitly addresses the same daily-bars gap
+    with an equivalent adjustable full-market backfill range."""
+    if not gap_status.needs_manual_backfill:
+        return False
+    if hint is None or hint.status == "ready" or hint.action is None:
+        return False
+
+    act = hint.action
+    opts = act.options
+    if opts.history_mode != "recent_n_days":
+        return False
+    if act.adjustable_days_default is None:
+        return False
+
+    required_days = max(
+        int(gap_status.gap_trading_days),
+        int(gap_status.suggested_backfill_days),
+    )
+    if (
+        int(opts.history_lookback_days) < required_days
+        or int(act.adjustable_days_default) < required_days
+    ):
+        return False
+
+    if bool(gap_status.bulk_max_date):
+        return act.action_id.startswith("backfill_daily_")
+    return act.action_id.startswith("backfill_daily_") or act.action_id == "dragon_bootstrap_60d"
+
+
 def _render_need_eod_notice() -> None:
     st.info(
         "👋 本地盘后复盘库暂无已同步的交易日数据。请点击左侧边栏 **「🚀 一键盘后快同步」**，"
@@ -310,18 +364,13 @@ def main() -> None:
     # Non-blocking background sync progress & completion notification banner (polls every 3s via fragment)
     render_async_sync_banner()
 
-    # Offline-first WAL-cached top yellow warning banner when daily_bars has a >7d gap
-    top_gap_status = cached_daily_bars_gap(get_db_cache_fingerprint())
-    render_daily_bars_gap_banner(
-        top_gap_status,
-        bypass_proxy=bypass_proxy,
-        has_market_data=bool(synced_dates),
-        key_prefix="top_gap",
-    )
+    # Reserve top visual slots above KPI header / sub-view radio, filled once active_view_id is resolved
+    top_gap_slot = st.container()
 
     day_data: dict | None = None
     summary: dict | None = None
     history_df = None
+    welcome_slot = None
     if selected_date:
         day_data = load_day_data(selected_date)
         summary = day_data["summary"] if day_data else None
@@ -338,9 +387,7 @@ def main() -> None:
             st.warning("未找到该日期的汇总记录。")
     else:
         st.title("📈 A股短线连板接力复盘台")
-        st.info(
-            "👋 欢迎使用！你可以点击左侧边栏 **「🚀 一键盘后快同步」**，或在 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 一站式异步初始化数据。"
-        )
+        welcome_slot = st.container()
 
     # Level-2 single-row sub-view switcher (remembers last active sub-view per workspace)
     workspaces = list(WORKSPACE_NAV.keys())
@@ -356,8 +403,38 @@ def main() -> None:
         label_visibility="collapsed",
         key=f"nav_subview_{ws_idx}",
     )
+
     active_view_label = VIEW_LABELS[active_view_id]
     _record_page_switch(active_view_label)
+
+    # Read full readiness report ONLY for wired views (once, after page-switch telemetry settles),
+    # while unwired views keep the lightweight daily-bars gap probe.
+    if active_view_id in _READINESS_WIRED_VIEWS:
+        readiness_report = cached_data_readiness(get_db_cache_fingerprint())
+        active_hint = readiness_report.get_hint(active_view_id)
+        if not _hint_covers_top_daily_gap(active_hint, readiness_report.gap_status):
+            with top_gap_slot:
+                render_daily_bars_gap_banner(
+                    readiness_report.gap_status,
+                    bypass_proxy=bypass_proxy,
+                    has_market_data=bool(synced_dates),
+                    key_prefix="top_gap",
+                )
+    else:
+        readiness_report = None
+        top_gap_status = cached_daily_bars_gap(get_db_cache_fingerprint())
+        with top_gap_slot:
+            render_daily_bars_gap_banner(
+                top_gap_status,
+                bypass_proxy=bypass_proxy,
+                has_market_data=bool(synced_dates),
+                key_prefix="top_gap",
+            )
+        if welcome_slot is not None:
+            with welcome_slot:
+                st.info(
+                    "👋 欢迎使用！你可以点击左侧边栏 **「🚀 一键盘后快同步」**，或在 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 一站式异步初始化数据。"
+                )
 
     with st.sidebar:
         st.divider()
@@ -365,44 +442,50 @@ def main() -> None:
 
     st.divider()
 
-    # Lazy-rendered dispatch: ONLY the active sub-view runs its DB queries and Plotly charts
-    if active_view_id == "relay":
-        if not (selected_date and day_data and summary):
-            _render_need_eod_notice()
-        else:
-            render_relay_tab(day_data, trade_date=selected_date)
-    elif active_view_id == "anomaly":
-        if not (selected_date and day_data and summary):
-            _render_need_eod_notice()
-        else:
-            render_anomaly_tab(day_data, trade_date=selected_date, bypass_proxy=bypass_proxy)
-    elif active_view_id == "emotion":
-        if history_df is None or not summary:
-            _render_need_eod_notice()
-        else:
-            render_emotion_tab(history_df)
-    elif active_view_id == "journal":
-        if not (selected_date and day_data and summary):
-            _render_need_eod_notice()
-        else:
-            render_journal_tab(selected_date, day_data)
-    elif active_view_id == "dragon_radar":
-        render_dragon_radar_tab()
-    elif active_view_id == "theme_rotation":
-        if not (selected_date and day_data and summary):
-            _render_need_eod_notice()
-        else:
-            render_theme_tab(selected_date, day_data)
-    elif active_view_id == "custom_themes":
-        render_custom_themes_tab()
-    elif active_view_id == "trades":
-        render_trades_tab()
-    elif active_view_id == "strategy":
-        render_strategy_tab()
-    elif active_view_id == "sync_center":
-        render_sync_center_tab(selected_date, bypass_proxy)
-    elif active_view_id == "usage_settings":
-        render_usage_and_settings_tab(bypass_proxy)
+    # Lazy-rendered dispatch: ONLY the active sub-view runs its DB queries and Plotly charts;
+    # wired views reuse the single render-bound readiness snapshot without re-querying.
+    report_ctx = (
+        bind_render_readiness_report(readiness_report)
+        if readiness_report is not None
+        else nullcontext()
+    )
+    with report_ctx:
+        if active_view_id == "relay":
+            if not (selected_date and day_data and summary):
+                _render_need_eod_notice()
+            else:
+                render_relay_tab(day_data, trade_date=selected_date)
+        elif active_view_id == "anomaly":
+            if not (selected_date and day_data and summary):
+                _render_need_eod_notice()
+            else:
+                render_anomaly_tab(day_data, trade_date=selected_date, bypass_proxy=bypass_proxy)
+        elif active_view_id == "emotion":
+            if history_df is None and synced_dates:
+                history_df = load_daily_summaries(limit=60)
+            render_emotion_tab(history_df if history_df is not None else pd.DataFrame())
+        elif active_view_id == "journal":
+            if not (selected_date and day_data and summary):
+                _render_need_eod_notice()
+            else:
+                render_journal_tab(selected_date, day_data)
+        elif active_view_id == "dragon_radar":
+            render_dragon_radar_tab()
+        elif active_view_id == "theme_rotation":
+            render_theme_tab(
+                selected_date or "",
+                day_data if (selected_date and day_data and summary) else _empty_day_data(),
+            )
+        elif active_view_id == "custom_themes":
+            render_custom_themes_tab()
+        elif active_view_id == "trades":
+            render_trades_tab()
+        elif active_view_id == "strategy":
+            render_strategy_tab()
+        elif active_view_id == "sync_center":
+            render_sync_center_tab(selected_date, bypass_proxy)
+        elif active_view_id == "usage_settings":
+            render_usage_and_settings_tab(bypass_proxy)
 
     # Single global 1280px wide K-line modal mount (triggered by sidebar search or any stock table click)
     render_active_kline_dialog(as_of_date=selected_date, bypass_proxy=bypass_proxy)

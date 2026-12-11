@@ -17,6 +17,7 @@ from ui.common import (
     fmt_date,
     render_section_anchor,
 )
+from ui.components.readiness_banner import render_readiness_banner, resolve_view_readiness_report
 from ui.components.tables import render_selectable_stock_table
 
 
@@ -24,9 +25,16 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
     """Render Tab 3: Multi-label concept strength (overlapping tags) & industry rotation heatmap."""
     render_section_anchor("theme-charts")
     st.subheader("🧭 题材主线与行业轮动")
-    zt_df = attach_concept_tags(enrich_zt_pool(day_data["zt_pool"]), max_tags=6)
+    report = resolve_view_readiness_report()
+    hint = report.get_hint("theme_rotation")
+    banner_shown = render_readiness_banner("theme_rotation", report=report)
+
+    raw_zt = day_data.get("zt_pool") if isinstance(day_data, dict) else None
+    zt_pool_df = raw_zt if isinstance(raw_zt, pd.DataFrame) else pd.DataFrame()
+    zt_df = attach_concept_tags(enrich_zt_pool(zt_pool_df), max_tags=6)
     if zt_df.empty:
-        st.info("今日无涨停数据。")
+        if not (banner_shown and hint is not None and hint.status == "missing"):
+            st.info("今日无涨停数据。")
         return
 
     tagged_stock_cnt = int(zt_df["_concept_list"].apply(len).gt(0).sum())
@@ -45,9 +53,17 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
 
     if stat_mode == "concept_multi":
         if tagged_stock_cnt == 0:
-            st.info(
-                "当前涨停股尚未挂载现代概念多标签。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「F10 现代概念多标签增量打标」后一键同步，或切换到「东财所属行业」视图。"
+            hint_covers_untagged = bool(
+                banner_shown
+                and report.metrics.active_concepts == 0
+                and hint is not None
+                and hint.action is not None
+                and hint.action.options.sync_concepts
             )
+            if not hint_covers_untagged:
+                st.info(
+                    "当前涨停股尚未挂载现代概念多标签。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「F10 现代概念多标签增量打标」后一键同步，或切换到「东财所属行业」视图。"
+                )
             return
 
         st.caption(
@@ -80,41 +96,48 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
         concept_today["首板数"] = concept_today["涨停数"] - concept_today["连板数"]
         concept_today["封单亿"] = concept_today["封单亿"].round(2)
 
-        col_left, col_right = st.columns([1.0, 1.3])
-        with col_left:
-            top15 = concept_today.head(15).iloc[::-1]
-            fig_bar = go.Figure()
-            fig_bar.add_trace(
-                go.Bar(y=top15["concept_name"], x=top15["连板数"], name="连板数", orientation="h", marker_color=RED)
-            )
-            fig_bar.add_trace(
-                go.Bar(y=top15["concept_name"], x=top15["首板数"], name="首板数", orientation="h", marker_color=ORANGE)
-            )
-            apply_chart_layout(
-                fig_bar,
-                title=f"{fmt_date(trade_date)} 涨停现代概念 Top 15 (多标签可重叠)",
-                height=440,
-                barmode="stack",
-            )
-            st.plotly_chart(fig_bar, use_container_width=True)
+        top15 = concept_today.head(15).iloc[::-1]
+        fig_bar = go.Figure()
+        fig_bar.add_trace(
+            go.Bar(y=top15["concept_name"], x=top15["连板数"], name="连板数", orientation="h", marker_color=RED)
+        )
+        fig_bar.add_trace(
+            go.Bar(y=top15["concept_name"], x=top15["首板数"], name="首板数", orientation="h", marker_color=ORANGE)
+        )
+        apply_chart_layout(
+            fig_bar,
+            title=f"{fmt_date(trade_date)} 涨停现代概念 Top 15 (多标签可重叠)",
+            height=440,
+            barmode="stack",
+        )
 
-        with col_right:
-            recent_c = load_recent_concept_heat(end_date=trade_date, days=10)
-            if recent_c.empty or trade_date not in set(recent_c["trade_date"].astype(str).tolist()):
-                today_add = concept_today[["concept_name", "涨停数"]].rename(columns={"涨停数": "zt_count"}).copy()
-                today_add["trade_date"] = str(trade_date)
-                base_c = (
-                    recent_c[["trade_date", "concept_name", "zt_count"]].copy()
-                    if not recent_c.empty
-                    else pd.DataFrame(columns=["trade_date", "concept_name", "zt_count"])
-                )
-                recent_c = pd.concat([base_c, today_add], ignore_index=True)
-                keep_dates = sorted(recent_c["trade_date"].astype(str).unique())[-10:]
-                recent_c = recent_c[recent_c["trade_date"].astype(str).isin(keep_dates)]
+        recent_c = load_recent_concept_heat(end_date=trade_date, days=10)
+        if recent_c.empty or trade_date not in set(recent_c["trade_date"].astype(str).tolist()):
+            today_add = concept_today[["concept_name", "涨停数"]].rename(columns={"涨停数": "zt_count"}).copy()
+            today_add["trade_date"] = str(trade_date)
+            base_c = (
+                recent_c[["trade_date", "concept_name", "zt_count"]].copy()
+                if not recent_c.empty
+                else pd.DataFrame(columns=["trade_date", "concept_name", "zt_count"])
+            )
+            recent_c = pd.concat([base_c, today_add], ignore_index=True)
+            keep_dates = sorted(recent_c["trade_date"].astype(str).unique())[-10:]
+            recent_c = recent_c[recent_c["trade_date"].astype(str).isin(keep_dates)]
 
-            if recent_c.empty or recent_c["trade_date"].nunique() < 2:
-                st.info("同步更多历史交易日并重建概念热度后，此处将显示近 10 日现代概念持续性热力图。")
-            else:
+        has_concept_heatmap = not recent_c.empty and recent_c["trade_date"].nunique() >= 2
+        hint_covers_concept_hm = bool(
+            banner_shown
+            and report.metrics.active_concepts > 0
+            and report.metrics.concept_daily_days < 2
+            and hint is not None
+            and hint.action is not None
+            and hint.action.options.sync_concepts
+        )
+        if has_concept_heatmap:
+            col_left, col_right = st.columns([1.0, 1.3])
+            with col_left:
+                st.plotly_chart(fig_bar, use_container_width=True)
+            with col_right:
                 top_names = (
                     recent_c.groupby("concept_name")["zt_count"]
                     .sum()
@@ -152,6 +175,14 @@ def render_theme_tab(trade_date: str, day_data: dict) -> None:
                     yaxis=dict(type="category"),
                 )
                 st.plotly_chart(fig_hm, use_container_width=True)
+        elif hint_covers_concept_hm:
+            st.plotly_chart(fig_bar, use_container_width=True)
+        else:
+            col_left, col_right = st.columns([1.0, 1.3])
+            with col_left:
+                st.plotly_chart(fig_bar, use_container_width=True)
+            with col_right:
+                st.info("同步更多历史交易日并重建概念热度后，此处将显示近 10 日现代概念持续性热力图。")
 
         render_section_anchor("theme-drill")
         st.markdown("**按概念标签查看今日涨停个股（一只股票可同时出现在多个关联概念下）**")

@@ -34,6 +34,7 @@ from ui.common import (
     render_section_anchor,
     track_action,
 )
+from ui.components.readiness_banner import render_readiness_banner
 from ui.components.tables import render_selectable_stock_table
 from ui.stock_viewer import request_stock_kline_dialog
 
@@ -140,6 +141,7 @@ def render_custom_themes_tab() -> None:
 def render_dragon_radar_tab() -> None:
     """Render Dragon Radar sub-view: Theme Wave State Machine, Multi-Select / All-Themes Dragon Table & 5m VWAP."""
     st.subheader("🐉 主线概念波段与龙头辨识度雷达（支持多题材叠加 / 全选全部龙头）")
+    banner_shown = render_readiness_banner("dragon_radar")
     d_stats = cached_dragon_stats(get_db_cache_fingerprint())
     if d_stats["active_concepts"] > 0:
         st.caption(
@@ -149,7 +151,7 @@ def render_dragon_radar_tab() -> None:
             f"已缓存剪枝 5m 分歧日 **{d_stats['bars_5m_pairs']}** 组 · "
             "导入精选题材见上方 **「📌 精选题材库」**，异步重算/5m 位于 **「⚙️ 数据与系统 → 🔄 数据同步与任务」**"
         )
-    else:
+    elif not banner_shown:
         st.info(
             "尚未同步概念板块映射。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 启动 F10 现代概念多标签同步与概念波段异步重算。"
         )
