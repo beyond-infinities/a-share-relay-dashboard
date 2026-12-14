@@ -14,12 +14,13 @@ import pandas as pd
 import streamlit as st
 
 from src.config import get_default_bypass_proxy
-from src.data_readiness import ReadinessHint
+from src.data_readiness import ReadinessHint, get_starter_pack
 from src.db import DEFAULT_DB_PATH, list_synced_dates, load_daily_summaries, load_day_data, record_usage_event
 from src.history_store import load_stock_search_catalog
 from src.history_sync import DailyBarsGapStatus
 from src.pipeline import PipelineOptions
 from ui.common import (
+    PAGE_TOC_MAP,
     VIEW_LABELS,
     WORKSPACE_NAV,
     cached_daily_bars_gap,
@@ -33,7 +34,11 @@ from ui.common import (
     render_section_anchor,
     render_sidebar_toc,
 )
-from ui.components.readiness_banner import bind_render_readiness_report
+from ui.components.readiness_banner import (
+    bind_render_readiness_report,
+    render_readiness_banner,
+    resolve_view_readiness_report,
+)
 from ui.components.sync_actions import render_daily_bars_gap_banner, submit_async_feedback
 from ui.stock_viewer import render_active_kline_dialog, request_stock_kline_dialog
 from ui.tab_dragon import render_custom_themes_tab, render_dragon_radar_tab
@@ -198,8 +203,6 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
                 format_func=fmt_date,
                 index=0,
             )
-        else:
-            st.info("本地盘后库待初始化，可点击下方快同步或在「⚙️ 数据与系统」初始化。")
 
         if st.button(
             "🚀 一键盘后快同步 (后台异步)" if not is_busy else "⏳ 后台同步运行中...",
@@ -301,7 +304,8 @@ def _record_page_switch(active_view_label: str) -> None:
         st.session_state["_last_tracked_page"] = active_view_label
 
 
-_READINESS_WIRED_VIEWS: frozenset[str] = frozenset(
+_EOD_VIEWS = frozenset({"relay", "journal"})
+_READINESS_WIRED_VIEWS: frozenset[str] = _EOD_VIEWS | frozenset(
     {"anomaly", "emotion", "theme_rotation", "dragon_radar", "strategy"}
 )
 
@@ -359,10 +363,49 @@ def _hint_covers_top_daily_gap(
     return act.action_id.startswith("backfill_daily_") or act.action_id == "dragon_bootstrap_60d"
 
 
-def _render_need_eod_notice() -> None:
-    st.info(
-        "👋 本地盘后复盘库暂无已同步的交易日数据。请点击左侧边栏 **「🚀 一键盘后快同步」**，"
-        "或前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 一站式异步初始化。"
+def _render_need_eod_notice(view_id: str, selected_date: str | None) -> None:
+    """Keep the TOC usable without running a date-bound view on an absent snapshot."""
+    for anchor_id, _ in PAGE_TOC_MAP[view_id]:
+        render_section_anchor(anchor_id)
+    report = resolve_view_readiness_report()
+    hint = report.get_hint(view_id)
+    if not hint or hint.status != "missing" or not hint.action:
+        issue = f"{fmt_date(selected_date)} 缺少对应的盘后汇总" if selected_date else "当前没有可用的复盘日期"
+        st.warning(f"{issue}，暂无法使用{VIEW_LABELS[view_id]}。请切换复盘日期，或在数据同步与任务中补齐该日数据。")
+        return
+
+    if view_id == "relay":
+        days = 15
+        title = "盘后涨跌停池尚未初始化"
+        reason = "晋级漏斗、连板梯队墙和断板反馈需要盘后涨跌停池及晋级统计。"
+    else:
+        days = 1
+        title = "暂无盘后交易日快照"
+        reason = "缺少快照，无法生成盘后简报，也无法按日期编辑和保存笔记。"
+    period = f"近 {days} 个交易日"
+    action = replace(
+        hint.action,
+        action_id=f"{view_id}_eod_{days}d",
+        button_label=f"补齐{period}盘后数据",
+        job_title=f"{VIEW_LABELS[view_id]} · 补齐{period}盘后数据",
+        options=replace(
+            hint.action.options,
+            sync_eod=True, eod_days=days, eod_force=False, history_mode="none",
+            sync_concepts=False, rebuild_waves=False, sync_5m=False, refresh_trades=False,
+        ),
+        eta_label="",
+        adjustable_days_default=None,
+    )
+    hint = replace(
+        hint, title=title, missing_summary="", action=action,
+        reason=reason + "本页补齐盘后池和大盘指数，并尝试更新 4 条监管基准指数和异动候选股前复权缓存。"
+        "不会刷新交割单归因。完成后请刷新页面。",
+    )
+    render_readiness_banner(view_id, report=replace(report, view_hints={**report.view_hints, view_id: hint}))
+    pack = get_starter_pack("quick_start")
+    st.caption(
+        f"完整极速上手包（预计 {pack.eta_label}）请前往「数据与系统 → 数据同步与任务 → 新手 3 档冷启动向导 → 档位 1」。"
+        "包含近 15 个交易日盘后数据，还会执行全市场日线智能快补、近 15 天 F10 概念同步，并刷新个人交割单归因。"
     )
 
 
@@ -385,7 +428,9 @@ def main() -> None:
     welcome_slot = None
     if selected_date:
         day_data = load_day_data(selected_date)
-        summary = day_data["summary"] if day_data else None
+        summary = day_data.get("summary") if day_data else None
+        if summary and summary.get("trade_date") != selected_date:
+            summary = None
         if summary:
             history_df = load_daily_summaries(limit=60)
             prev_summary = None
@@ -395,8 +440,6 @@ def main() -> None:
                     prev_summary = earlier.iloc[-1].to_dict()
             # Persistent daily market KPI anchor across all views
             render_kpi_header(selected_date, summary, prev_summary, day_data["zt_pool"])
-        else:
-            st.warning("未找到该日期的汇总记录。")
     else:
         st.title("📈 A股短线连板接力复盘台")
         welcome_slot = st.container()
@@ -418,6 +461,8 @@ def main() -> None:
 
     active_view_label = VIEW_LABELS[active_view_id]
     _record_page_switch(active_view_label)
+    if selected_date and not summary and active_view_id not in _EOD_VIEWS:
+        st.warning("未找到该日期的汇总记录。")
 
     # Read full readiness report ONLY for wired views (once, after page-switch telemetry settles),
     # while unwired views keep the lightweight daily-bars gap probe.
@@ -427,7 +472,7 @@ def main() -> None:
         top_gap_status = readiness_report.gap_status
         if not _hint_covers_top_daily_gap(active_hint, top_gap_status):
             if (
-                active_view_id == "strategy"
+                (active_view_id == "strategy" or active_view_id in _EOD_VIEWS)
                 and not top_gap_status.bulk_max_date
                 and top_gap_status.daily_bar_stock_count
             ):
@@ -457,6 +502,8 @@ def main() -> None:
                 )
 
     with st.sidebar:
+        if not synced_dates and active_view_id not in _EOD_VIEWS:
+            st.info("本地盘后库待初始化，可点击上方快同步或在「⚙️ 数据与系统」初始化。")
         st.divider()
         render_sidebar_toc(active_view_id)
 
@@ -470,11 +517,10 @@ def main() -> None:
         else nullcontext()
     )
     with report_ctx:
-        if active_view_id == "relay":
-            if not (selected_date and day_data and summary):
-                _render_need_eod_notice()
-            else:
-                render_relay_tab(day_data, trade_date=selected_date)
+        if active_view_id in _EOD_VIEWS and not (selected_date and day_data and summary):
+            _render_need_eod_notice(active_view_id, selected_date)
+        elif active_view_id == "relay":
+            render_relay_tab(day_data, trade_date=selected_date)
         elif active_view_id == "anomaly":
             render_anomaly_tab(
                 day_data if (selected_date and day_data and summary) else _empty_day_data(),
@@ -486,10 +532,7 @@ def main() -> None:
                 history_df = load_daily_summaries(limit=60)
             render_emotion_tab(history_df if history_df is not None else pd.DataFrame())
         elif active_view_id == "journal":
-            if not (selected_date and day_data and summary):
-                _render_need_eod_notice()
-            else:
-                render_journal_tab(selected_date, day_data)
+            render_journal_tab(selected_date, day_data)
         elif active_view_id == "dragon_radar":
             render_dragon_radar_tab()
         elif active_view_id == "theme_rotation":

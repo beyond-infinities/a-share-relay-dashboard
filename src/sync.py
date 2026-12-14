@@ -29,6 +29,8 @@ def sync_trade_dates(
     force: bool = False,
     bypass_proxy: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    *,
+    refresh_trades: bool = True,
 ) -> SyncResult:
     """Fetch and store post-close snapshots for the specified trading dates (YYYYMMDD)."""
     result = SyncResult()
@@ -93,7 +95,7 @@ def sync_trade_dates(
         )
         result.synced_dates.append(td)
 
-    if result.synced_dates:
+    if result.synced_dates and refresh_trades:
         refresh_trade_round_trips(db_path=db_path)
 
     return result
@@ -105,6 +107,8 @@ def sync_latest_n_days(
     force: bool = False,
     bypass_proxy: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    *,
+    refresh_trades: bool = True,
 ) -> SyncResult:
     """Resolve the latest `days` trading dates and sync them into SQLite."""
     dates = get_recent_trade_dates(count=days, bypass_proxy=bypass_proxy)
@@ -114,4 +118,5 @@ def sync_latest_n_days(
         force=force,
         bypass_proxy=bypass_proxy,
         progress_cb=progress_cb,
+        refresh_trades=refresh_trades,
     )

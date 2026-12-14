@@ -1502,8 +1502,8 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
     # 1. Unwired pages (including 精选题材库 custom_themes) NEVER read the full readiness report
     for ws_name, sub_key, unwired_id in (
         ("🐉 题材与龙头", "nav_subview_1", "custom_themes"),
-        ("📊 每日盘后复盘", "nav_subview_0", "relay"),
         ("💼 实盘与策略", "nav_subview_2", "trades"),
+        ("⚙️ 数据与系统", "nav_subview_3", "usage_settings"),
     ):
         dummy_st.session_state["nav_workspace"] = ws_name
         dummy_st.session_state[sub_key] = unwired_id
@@ -1516,6 +1516,8 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
     # 2. Wired pages read the full readiness report EXACTLY ONCE per render
     # even when _record_page_switch mutates SQLite and shifts get_db_cache_fingerprint()
     for ws_name, sub_key, wired_id in (
+        ("📊 每日盘后复盘", "nav_subview_0", "relay"),
+        ("📊 每日盘后复盘", "nav_subview_0", "journal"),
         ("📊 每日盘后复盘", "nav_subview_0", "anomaly"),
         ("📊 每日盘后复盘", "nav_subview_0", "emotion"),
         ("🐉 题材与龙头", "nav_subview_1", "theme_rotation"),
@@ -1963,12 +1965,11 @@ def test_phase4b_batch2_kline_dialog_market_gap_single_stock_historical_and_zero
             [trade_dates[-15]],
         )
 
-    # Render from unwired `relay` page via `app.main()` with dialog requested:
+    # Render from unwired `custom_themes` via `app.main()` with dialog requested:
     # - Main page renders `top_gap_*` AND modal renders `dlg_gap_*` (independent widget keys, zero duplicate key collision);
     # - `600410` itself shows secondary `🔄 刷新该股最新日线` while modal shows full-market 14d gap banner;
     # - Zero full readiness report reads and zero network calls!
-    dummy_st.session_state["nav_workspace"] = "📊 每日盘后复盘"
-    dummy_st.session_state["nav_subview_0"] = "relay"
+    dummy_st.session_state.update(nav_workspace="🐉 题材与龙头", nav_subview_1="custom_themes")
     ui_stock_viewer.request_stock_kline_dialog("600410", source="测试弹窗")
     dummy_st.session_state["dlg_gap_days"] = 60
     dummy_st.clicked_keys = {"dlg_gap_submit"}
@@ -2001,6 +2002,25 @@ def test_phase4b_batch2_kline_dialog_market_gap_single_stock_historical_and_zero
     dummy_st.buttons.clear()
     app_mod.main()
     assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert readiness_calls == []
+
+    # A real ladder row selection opens the same modal without a second full report.
+    dummy_st.session_state.update(nav_workspace="📊 每日盘后复盘", nav_subview_0="relay")
+    dataframe = dummy_st.dataframe
+
+    def select_leader(data, **kwargs):
+        event = dataframe(data, **kwargs)
+        if kwargs.get("key") == "tbl_relay_tier_6":
+            return SimpleNamespace(selection={"rows": [0]})
+        return event
+
+    monkeypatch.setattr(dummy_st, "dataframe", select_leader)
+    dummy_st.buttons.clear()
+    app_mod.main()
+    assert len(readiness_calls) == 1
+    assert {"top_gap_submit", "dlg_gap_submit", "dlg_sync_btn_600410"} <= {b["key"] for b in dummy_st.buttons}
+    assert len(submitted_pipelines) == 1
+    readiness_calls.clear()
 
     # Busy-task lock disables modal full-market backfill widgets and prevents submission
     busy_state["running"] = True
@@ -2013,6 +2033,7 @@ def test_phase4b_batch2_kline_dialog_market_gap_single_stock_historical_and_zero
     assert any(sb["key"] == "dlg_gap_days" and sb["disabled"] is True for sb in dummy_st.selectboxes)
     assert any(b["key"] == "dlg_gap_submit" and b["disabled"] is True for b in dummy_st.buttons)
     assert submitted_pipelines == []
+    assert readiness_calls == []
     busy_state["running"] = False
     dummy_st.clicked_keys.clear()
 
@@ -2957,7 +2978,7 @@ def test_phase4b_batch2_p2_2_future_system_date_determinism(
 
 
 @pytest.fixture
-def strategy_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def readiness_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run app.main against local synthetic data, stopping sync at the queue boundary."""
     from copy import deepcopy
     from src import history_sync
@@ -2969,6 +2990,7 @@ def strategy_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             return cls(2026, 12, 10, 18, tzinfo=tz)
 
     monkeypatch.setattr(history_sync, "datetime", Clock)
+    monkeypatch.setattr(ui_stock_viewer, "datetime", Clock)
     days = _weekdays(70, end=Clock.now().date())
     sql, duck, logs = tmp_path / "market.db", tmp_path / "history.duckdb", tmp_path / "logs"
     init_db(sql)
@@ -2976,7 +2998,7 @@ def strategy_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ui = _DummyStreamlit()
     _wire_ui_to_temp_dbs(monkeypatch, ui, sql, duck, logs)
     app = _load_and_wire_app_module(monkeypatch, ui, sql, duck, logs)
-    ui.session_state.update(nav_workspace="💼 实盘与策略", nav_subview_2="strategy", cfg_bypass_proxy=False)
+    ui.session_state["cfg_bypass_proxy"] = False
     monkeypatch.setattr(ui_tab_strategy, "get_default_webhook_url", lambda: "")
     monkeypatch.setattr(ui_tab_strategy, "send_webhook_notification", lambda *a, **kw: pytest.fail("Unexpected push"))
     submitted = []
@@ -2999,20 +3021,32 @@ def strategy_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for module in (app, ui_common, ui_comp_readiness):
         monkeypatch.setattr(module, "cached_data_readiness", read_once)
 
-    def render(*clicks):
+    def render(view_id, *clicks):
+        workspace = "💼 实盘与策略" if view_id == "strategy" else "📊 每日盘后复盘"
+        ui.session_state["nav_workspace"] = workspace
+        ui.session_state[f"nav_subview_{list(ui_common.WORKSPACE_NAV).index(workspace)}"] = view_id
         reports.clear()
         ui.clicked_keys = set(clicks)
-        for items in (ui.messages, ui.buttons, ui.selectboxes, ui.expanders, ui.dataframes, ui.figures):
+        for items in (ui.messages, ui.buttons, ui.selectboxes, ui.expanders, ui.dataframes, ui.figures, ui.metrics):
             items.clear()
         app.main()
         (report, before), = reports
         assert report == before
         messages = "\n".join(msg for _, msg in ui.messages)
-        for anchor in ("st-config", "st-bt-report", "st-probe"):
-            assert f"id='{anchor}'" in messages
-        return messages, report.get_hint("strategy")
+        for anchor, _ in ui_common.PAGE_TOC_MAP[view_id]:
+            assert f"href='#{anchor}'" in messages and messages.count(f"id='{anchor}'") == 1
+        return messages, report.get_hint(view_id)
 
-    return ui, render, submitted, functools.partial(_seed_duckdb, duck), days
+    return SimpleNamespace(
+        ui=ui, app=app, sql=sql, duck=duck, days=days, render=render,
+        submitted=submitted, seed=functools.partial(_seed_duckdb, duck),
+    )
+
+
+@pytest.fixture
+def strategy_page(readiness_page):
+    page = readiness_page
+    return page.ui, functools.partial(page.render, "strategy"), page.submitted, page.seed, page.days
 
 
 def test_strategy_empty_adjustable_backfill_and_busy_rerun(strategy_page):
@@ -3136,3 +3170,199 @@ def test_strategy_short_sample_repair_keeps_separate_top_gap(strategy_page):
     assert ui.session_state["top_gap_days"] == 30
     (_, opts, _), = submitted
     assert opts.history_lookback_days == 60 and opts.history_repair_gaps and not opts.refresh_trades
+
+
+@pytest.mark.parametrize(("view", "days"), [("relay", 15), ("journal", 1)])
+def test_eod_empty_entry_and_safe_shortcuts(readiness_page, monkeypatch, view, days):
+    from src.data_readiness import get_starter_pack
+    from src.pipeline import PipelineOptions
+
+    p = readiness_page
+    ui = p.ui
+    pack = get_starter_pack("quick_start")
+    monkeypatch.setattr(p.app, "get_starter_pack", lambda pack_id: pack)
+    monkeypatch.setattr(p.app, "load_day_data", lambda *a: pytest.fail("No date to load"))
+    monkeypatch.setattr(ui_tab_journal, "generate_daily_brief", lambda *a: pytest.fail("No snapshot"))
+    monkeypatch.setattr(ui_tab_relay, "cached_scan_severe_anomalies", lambda *a: pytest.fail("No date to scan"))
+    ui.session_state["cfg_bypass_proxy"] = bypass = view == "journal"
+    key = f"readiness_{view}_submit"
+    messages, hint = p.render(view)
+    assert hint.status == "missing" and hint.action.options.refresh_trades
+    assert hint.action.options.history_mode == "smart_gap" and hint.action.options.sync_concepts
+    if view == "relay":
+        assert hint.action.options == pack.options
+    else:
+        assert hint.action.action_id == "sync_eod_today"
+    assert not p.submitted and not ui.metrics and not ui.figures and not ui.dataframes
+    assert not any(k.startswith("note_editor_") for k in ui.session_state)
+    assert not any("保存复盘笔记" in b["label"] or b["key"] == "top_gap_submit" for b in ui.buttons)
+    alert, = [msg for kind, msg in ui.messages if kind in ("info", "warning", "error")]
+    assert ("晋级漏斗" if view == "relay" else "按日期编辑和保存笔记") in alert
+    assert "监管基准指数" in alert and "前复权" in alert and "不会刷新交割单归因" in alert
+    assert "预计" not in alert and "极速上手包" not in alert
+    assert "数据与系统 → 数据同步与任务 → 新手 3 档冷启动向导 → 档位 1" in messages
+    assert pack.eta_label in messages and "会执行全市场日线智能快补" in messages and "刷新个人交割单归因" in messages
+    assert [b["label"] for b in ui.buttons if b["key"] == key] == [f"补齐近 {days} 个交易日盘后数据"]
+
+    p.render(view, key)
+    (title, opts, kwargs), = p.submitted
+    assert title == f"{ui_common.VIEW_LABELS[view]} · 补齐近 {days} 个交易日盘后数据"
+    assert opts == PipelineOptions(eod_days=days, sync_concepts=False, refresh_trades=False)
+    assert kwargs == dict(job_type="pipeline", trigger_source=f"readiness_{view}", bypass_proxy=bypass)
+    assert len(ui.toasts) == 1 and title in ui.toasts[0] and ui.reruns == ["app"]
+    p.render(view, key)
+    assert any(b["key"] == key and b["disabled"] for b in ui.buttons)
+    assert len(p.submitted) == 1 and pack == get_starter_pack("quick_start")
+
+    # Sparse bars and a trailing market gap both need their own warning alongside the EOD action.
+    p.submitted.clear()
+    p.seed()
+    p.seed(codes=["000158"], bar_dates=p.days[-15:-10])
+    messages, _ = p.render(view)
+    assert "历史日线底座覆盖稀疏" in messages and "盘后池已有数据" not in messages
+    p.seed(bar_dates=p.days[-15:-10], index_dates=p.days[-15:])
+    messages, hint = p.render(view)
+    assert hint.status == "missing" and "历史日线底座断档 10 个交易日" in messages
+    assert {key, "top_gap_submit"} <= {b["key"] for b in ui.buttons}
+    assert "盘后池已有数据" not in messages and not p.submitted
+
+
+def test_relay_partial_f10_and_overlapping_ready_tags(readiness_page, monkeypatch):
+    from src.analytics import annotate_prev_zt_promotions, build_daily_summary, compute_tier_promotions
+    from src.db import save_day_snapshot, update_daily_note
+    from src.history_store import upsert_concept_members, upsert_f10_stock_concepts
+    from src.pipeline import PipelineOptions
+
+    p = readiness_page
+    ui, td = p.ui, p.days[-1]
+    p.seed(bar_dates=p.days[-15:-10], index_dates=p.days[-15:])
+    p.render("relay")
+    assert any(b["key"] == "readiness_relay_submit" for b in ui.buttons)
+    zt = pd.DataFrame([
+        dict(code="600410", name="梯队样本", industry="软件", lianban_count=3, bomb_count=0),
+        dict(code="000158", name="首板样本", industry="通信", lianban_count=1, bomb_count=0),
+    ])
+    prev = annotate_prev_zt_promotions(pd.DataFrame([
+        dict(code="600410", name="梯队样本", yesterday_lianban=2, amount=1e8, pct_chg=10.0),
+        dict(code="300339", name="断板样本", yesterday_lianban=3, amount=1e8, pct_chg=-5.0),
+    ]), zt)
+    empty = pd.DataFrame()
+    promo = compute_tier_promotions(prev)
+    summary = build_daily_summary(zt, prev, empty, empty, promo)
+    save_day_snapshot(td, summary, zt, prev, empty, empty, promo, db_path=p.sql)
+    update_daily_note(td, "保留笔记", db_path=p.sql)
+    # Another session synced EOD before the old button's click reached this rerun.
+    messages, hint = p.render("relay", "readiness_relay_submit")
+    assert not p.submitted, "A stale EOD click must never start an F10 query"
+    assert not any(b["key"] == "readiness_relay_submit" for b in ui.buttons)
+    assert hint.status == "partial" and "暂缺有效概念标签" in messages
+    assert "断档 10 个交易日" in messages and "今日无炸板数据" in messages and "今日无跌停" in messages
+    assert len(ui.metrics) == 6 and ui.figures and "晋级率(%)" in ui.dataframes[0]
+    assert {"行业过滤", "板型过滤", "概念标签过滤 (可重叠)"} <= {s["label"] for s in ui.selectboxes}
+    assert [df.iloc[0]["名称"] for df in ui.dataframes if "名称" in df] == ["梯队样本", "首板样本", "断板样本"]
+    assert "监管预警" in ui.dataframes[1]
+
+    upsert_concept_members("EM_NOISE", "噪声", ["600410"], is_noise=1, db_path=p.duck)
+    upsert_concept_members("EM_EMPTY", "空标签", [], db_path=p.duck)
+    key = "readiness_relay_f10_submit"
+    _, hint = p.render("relay", key)
+    assert hint.status == "partial" and hint.action.action_id == "sync_f10_15d"
+    (title, opts, kwargs), = p.submitted
+    assert title == hint.action.job_title and opts is hint.action.options
+    assert opts == PipelineOptions(sync_eod=False, sync_concepts=True, concept_lookback_days=15, refresh_trades=False)
+    assert kwargs == dict(job_type="pipeline", trigger_source="readiness_relay", bypass_proxy=False)
+    p.render("relay", key, "top_gap_submit")
+    assert {key, "top_gap_submit"} <= {b["key"] for b in ui.buttons if b["disabled"]}
+    assert any(s["key"] == "top_gap_days" and s["disabled"] for s in ui.selectboxes)
+    assert len(p.submitted) == 1 and load_day_data(td, db_path=p.sql)["summary"]["notes"] == "保留笔记"
+
+    p.submitted.clear()
+    upsert_f10_stock_concepts({"600410": [("001", "算力")]}, db_path=p.duck)
+    _, hint = p.render("relay")
+    assert hint.status == "ready" and ui.dataframes[1].iloc[0]["概念标签"] == "算力"
+    upsert_concept_members("CUSTOM_A", "精选", ["600410"], db_path=p.duck)
+    messages, hint = p.render("relay")
+    assert hint.status == "ready" and ui.dataframes[1].iloc[0]["概念标签"] == "精选、算力"
+    assert "暂缺有效概念标签" not in messages and "断档 10 个交易日" in messages
+    assert key not in {b["key"] for b in ui.buttons}
+    upsert_f10_stock_concepts({"600410": []}, db_path=p.duck)
+    monkeypatch.setattr(ui, "number_input", lambda label, **kw: 20 if label == "最低连板数" else kw["value"])
+    messages, hint = p.render("relay")
+    assert hint.status == "ready" and "当前筛选条件下无符合连板标准的个股" in messages
+    assert "尚未初始化" not in messages and not p.submitted
+
+
+def test_journal_one_day_brief_explicit_save_and_date_switch(readiness_page, monkeypatch):
+    from src.db import update_daily_note
+
+    p = readiness_page
+    ui = p.ui
+    earlier, latest = p.days[-2:]
+    _seed_extra_eod_summaries(p.sql, [latest])
+    update_daily_note(latest, "当日原文", db_path=p.sql)
+    code_blocks = []
+    monkeypatch.setattr(ui, "code", lambda text, language: code_blocks.append((text, language)))
+    selected = latest
+    selectbox = ui.selectbox
+
+    def pick_date(label, options, **kwargs):
+        if label == "📅 选择复盘日期":
+            kwargs["index"] = options.index(selected)
+        return selectbox(label, options, **kwargs)
+
+    monkeypatch.setattr(ui, "selectbox", pick_date)
+    messages, hint = p.render("journal")
+    (brief, language), = code_blocks
+    assert hint.status == "ready" and language == "markdown" and ("markdown", brief) in ui.messages
+    assert brief.startswith(f"### {ui_common.fmt_date(latest)} 盘后接力简报") and "飞书" in messages
+    assert "自动保存" not in messages and len(ui.metrics) == 6
+    assert "readiness_journal_submit" not in {b["key"] for b in ui.buttons}
+    assert "top_gap_submit" in {b["key"] for b in ui.buttons}
+    assert ui.session_state[f"note_editor_{latest}"] == "当日原文"
+    ui.session_state[f"note_editor_{latest}"] = "未保存草稿"
+    p.render("journal")
+    assert load_day_data(latest, db_path=p.sql)["summary"]["notes"] == "当日原文"
+
+    _seed_extra_eod_summaries(p.sql, [earlier])
+    update_daily_note(earlier, "前日原文", db_path=p.sql)
+    selected = earlier
+    p.render("journal")
+    assert code_blocks[-1][0].startswith(f"### {ui_common.fmt_date(earlier)} 盘后接力简报")
+    assert ui.session_state[f"note_editor_{earlier}"] == "前日原文"
+    ui.session_state[f"note_editor_{earlier}"] = "前日修订"
+    messages, _ = p.render("journal", "💾 保存复盘笔记")
+    assert f"已保存 {ui_common.fmt_date(earlier)}" in messages
+    assert load_daily_summaries(db_path=p.sql).set_index("trade_date")["notes"].to_dict() == {
+        earlier: "前日修订", latest: "当日原文",
+    }
+    for td in (latest, earlier):
+        ui.session_state.pop(f"note_editor_{td}")
+    selected = latest
+    p.render("journal")
+    assert ui.session_state[f"note_editor_{latest}"] == "当日原文"
+    assert not p.submitted
+
+
+@pytest.mark.parametrize("view", ["relay", "journal"])
+def test_eod_missing_selected_summary_is_not_a_cold_start(readiness_page, monkeypatch, view):
+    p = readiness_page
+    existing, missing = p.days[-2:]
+    _seed_extra_eod_summaries(p.sql, [existing])
+    # Simulate a stale date picker. Let the actual SQLite read return the absent summary.
+    monkeypatch.setattr(p.app, "list_synced_dates", lambda: [missing, existing])
+    monkeypatch.setattr(ui_tab_journal, "update_daily_note", lambda *a: pytest.fail("Unexpected note write"))
+    monkeypatch.setattr(ui_tab_journal, "generate_daily_brief", lambda *a: pytest.fail("No matching summary"))
+    monkeypatch.setattr(ui_tab_relay, "cached_scan_severe_anomalies", lambda *a: pytest.fail("No matching summary"))
+    messages, hint = p.render(view, "💾 保存复盘笔记", f"readiness_{view}_submit", "readiness_relay_f10_submit")
+    assert hint.status == ("ready" if view == "journal" else "partial")
+    assert f"{ui_common.fmt_date(missing)} 缺少对应的盘后汇总" in messages
+    assert "盘后涨跌停池尚未初始化" not in messages and "极速上手包" not in messages
+    assert not any("保存复盘笔记" in b["label"] or str(b["key"]).startswith("readiness_") for b in p.ui.buttons)
+    assert not any(k.startswith("note_editor_") for k in p.ui.session_state)
+    assert not p.ui.metrics and not p.submitted
+
+    # Even a non-empty snapshot for a different date must not enable business actions.
+    monkeypatch.setattr(p.app, "load_day_data", lambda td: load_day_data(existing, db_path=p.sql))
+    messages, _ = p.render(view, "💾 保存复盘笔记")
+    assert f"{ui_common.fmt_date(missing)} 缺少对应的盘后汇总" in messages
+    assert not p.ui.metrics and not any(k.startswith("note_editor_") for k in p.ui.session_state)

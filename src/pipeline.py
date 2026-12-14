@@ -188,6 +188,7 @@ def run_unified_sync_pipeline(
                 force=bool(options.eod_force),
                 bypass_proxy=bypass_proxy,
                 progress_cb=_eod_cb,
+                refresh_trades=False,  # Stage 5 alone owns attribution and uses both job DB paths.
             )
             idx_warns: list[str] = []
             idx_rows = 0

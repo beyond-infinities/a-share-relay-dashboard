@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -20,6 +22,7 @@ from ui.common import (
     phase_color,
     render_section_anchor,
 )
+from ui.components.readiness_banner import render_readiness_banner, resolve_view_readiness_report
 from ui.components.tables import render_selectable_stock_table
 
 
@@ -98,6 +101,31 @@ def render_relay_tab(
     trade_date: str = "",
 ) -> None:
     """Render Relay sub-view: tier promotion funnel, consecutive board ladder (with anomaly badges), and risk pools."""
+    snapshot_date = (day_data.get("summary") or {}).get("trade_date")
+    if not snapshot_date or (trade_date and trade_date != snapshot_date):
+        render_section_anchor("relay-funnel")
+        render_section_anchor("relay-ladder")
+        render_section_anchor("relay-risk")
+        st.warning("缺少与复盘日期匹配的盘后汇总，暂无法展示连板梯队。")
+        return
+
+    report = resolve_view_readiness_report()
+    hint = report.get_hint("relay")
+    if hint and hint.status == "partial":
+        hint = replace(
+            hint,
+            title="连板梯队已可用，暂缺有效概念标签",
+            missing_summary="",
+            reason="仍可查看晋级漏斗、梯队墙、首板和风险池，按行业、板型及最低连板数筛选。"
+            "可添加精选题材或补齐 F10 标签。F10 查询范围包括近期涨停股、精选题材和交割单中的股票代码，不刷新归因。",
+        )
+        # A late click on the empty-state EOD button must never submit a different job.
+        render_readiness_banner(
+            "relay",
+            report=replace(report, view_hints={**report.view_hints, "relay": hint}),
+            key_prefix="readiness_relay_f10",
+        )
+
     zt_raw = day_data["zt_pool"]
     prev_zt = day_data["prev_zt_pool"]
     zb_df = day_data["zb_pool"]
@@ -108,7 +136,7 @@ def render_relay_tab(
     min_10d_thresh = float(st.session_state.get("anom_min_10d", 65.0))
     min_30d_thresh = float(st.session_state.get("anom_min_30d", 150.0))
     anomaly_res = cached_scan_severe_anomalies(
-        trade_date or None,
+        snapshot_date,
         min_10d_thresh,
         min_30d_thresh,
         get_db_cache_fingerprint(),
@@ -301,7 +329,9 @@ def render_relay_tab(
     with left_col:
         st.markdown("**⚠️ 昨日连板今日断板反馈 (2板及以上)**")
         broken_high = build_broken_high_boards(prev_zt, min_yesterday_lb=2)
-        if broken_high.empty:
+        if prev_zt.empty:
+            st.info("该日暂无昨日涨停池数据，无法核对断板反馈。")
+        elif broken_high.empty:
             st.success("昨日2板以上今日全部晋级（或昨日无2板+标的）。")
         else:
             nuclear_cnt = int((broken_high["pct_chg"] <= -8.0).sum())

@@ -1,8 +1,10 @@
 """Integration tests for SQLite persistence and sync orchestration."""
 
+from unittest.mock import Mock
+
 import pandas as pd
 
-from src import db, sync
+from src import db, pipeline, sync
 
 
 def test_sync_and_preserve_user_notes(tmp_path, monkeypatch):
@@ -92,6 +94,36 @@ def test_sync_and_preserve_user_notes(tmp_path, monkeypatch):
     ind_df = db.load_recent_zt_industries("20261201", days=5, db_path=db_file)
     assert ind_df.iloc[0]["industry"] == "IT服务Ⅱ"
     assert int(ind_df.iloc[0]["zt_count"]) == 1
+
+
+def test_eod_pipeline_refreshes_trades_only_in_stage_five(tmp_path, monkeypatch):
+    sql, duck = tmp_path / "market.db", tmp_path / "history.duckdb"
+    dates = list(pd.bdate_range(end="2026-12-10", periods=15).strftime("%Y%m%d"))
+    pools = {name: pd.DataFrame() for name in ("zt_pool", "prev_zt_pool", "zb_pool", "dt_pool")}
+    monkeypatch.setattr(sync, "get_recent_trade_dates", lambda count, **kw: dates[-count:])
+    monkeypatch.setattr(sync, "fetch_index_series", lambda **kw: {td: {} for td in dates})
+    monkeypatch.setattr(sync, "fetch_day_pools", lambda td, **kw: (pools, [], False))
+    monkeypatch.setattr(pipeline, "sync_benchmark_indices", Mock(return_value=(0, [])))
+    monkeypatch.setattr(pipeline, "sync_anomaly_candidates_qfq", Mock(return_value=(0, 0)))
+    refresh = Mock(return_value=0)
+    for module in (sync, pipeline):
+        monkeypatch.setattr(module, "refresh_trade_round_trips", refresh)
+
+    # Both shortcuts must actually write new snapshots, not pass via a skipped day.
+    for days in (1, 15):
+        opts = pipeline.PipelineOptions(eod_days=days, sync_concepts=False, refresh_trades=False)
+        report = pipeline.run_unified_sync_pipeline(opts, db_path=sql, history_db_path=duck)
+        assert report.all_ok and report.steps[0].metrics["synced_dates"]
+        assert db.list_synced_dates(sql) == dates[-days:][::-1]
+        refresh.assert_not_called()
+
+    opts = pipeline.PipelineOptions(eod_force=True, sync_concepts=False, refresh_trades=True)
+    report = pipeline.run_unified_sync_pipeline(opts, db_path=sql, history_db_path=duck)
+    assert report.all_ok and report.steps[0].metrics["synced_dates"] == dates[-1:]
+    refresh.assert_called_once_with(db_path=sql, history_db_path=duck)
+    refresh.reset_mock()
+    sync.sync_latest_n_days(db_path=sql, force=True)
+    refresh.assert_called_once_with(db_path=sql)
 
 
 def test_sync_skips_partial_transient_failure(tmp_path, monkeypatch):
