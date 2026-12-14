@@ -300,7 +300,9 @@ def _record_page_switch(active_view_label: str) -> None:
         st.session_state["_last_tracked_page"] = active_view_label
 
 
-_READINESS_WIRED_VIEWS: frozenset[str] = frozenset({"emotion", "theme_rotation", "dragon_radar"})
+_READINESS_WIRED_VIEWS: frozenset[str] = frozenset(
+    {"anomaly", "emotion", "theme_rotation", "dragon_radar"}
+)
 
 
 def _empty_day_data() -> dict:
@@ -456,10 +458,11 @@ def main() -> None:
             else:
                 render_relay_tab(day_data, trade_date=selected_date)
         elif active_view_id == "anomaly":
-            if not (selected_date and day_data and summary):
-                _render_need_eod_notice()
-            else:
-                render_anomaly_tab(day_data, trade_date=selected_date, bypass_proxy=bypass_proxy)
+            render_anomaly_tab(
+                day_data if (selected_date and day_data and summary) else _empty_day_data(),
+                trade_date=selected_date or "",
+                bypass_proxy=bypass_proxy,
+            )
         elif active_view_id == "emotion":
             if history_df is None and synced_dates:
                 history_df = load_daily_summaries(limit=60)

@@ -12,7 +12,8 @@ Provides:
 
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta
 import time
 from typing import Any, Sequence
 
@@ -20,7 +21,10 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+from streamlit.errors import StreamlitAPIException
 
+from src.history_store import load_sync_checkpoints
+from src.history_sync import DailyBarsGapStatus
 from src.job_logger import capture_db_state_snapshot, record_standalone_job_log
 from src.kline_engine import (
     MA_WINDOWS,
@@ -29,6 +33,7 @@ from src.kline_engine import (
     load_stock_kline_bundle,
     sync_single_stock_recent_bars,
 )
+import ui.common as _ui_common
 from ui.common import (
     CYAN,
     GREEN,
@@ -37,11 +42,13 @@ from ui.common import (
     SLATE,
     apply_chart_layout,
     bump_data_cache_version,
+    cached_daily_bars_gap,
     cached_stock_kline_bundle,
     fmt_date,
     get_db_cache_fingerprint,
     track_action,
 )
+from ui.components.sync_actions import BACKFILL_LOOKBACK_OPTIONS, render_daily_bars_gap_banner
 
 # Dark-theme A-share moving average visual palette
 MA_STYLE_MAP: dict[int, tuple[str, str, float]] = {
@@ -702,12 +709,313 @@ def render_stock_kline_panel(
                 )
 
 
+def _current_pipeline_end_dt() -> datetime:
+    """Match `sync_baostock_history(end_date=None)` effective anchor date (`now - 1d` before 15:00)."""
+    now_dt = datetime.now()
+    return (now_dt - timedelta(days=1)) if now_dt.hour < 15 else now_dt
+
+
+def _pipeline_lookback_covers_date(
+    lookback_days: int,
+    earliest_ymd: str,
+    *,
+    latest_target_ymd: str = "",
+    min_trading_days: int = 0,
+    pipe_end_dt: datetime | None = None,
+) -> bool:
+    """Return True iff `sync_baostock_history(lookback_days=...)` from today genuinely reaches `earliest_ymd`."""
+    lb = max(1, int(lookback_days))
+    if lb < int(min_trading_days):
+        return False
+    clean_earliest = str(earliest_ymd or "").replace("-", "").strip()
+    if not (len(clean_earliest) == 8 and clean_earliest.isdigit()):
+        return True
+
+    end_dt = pipe_end_dt or _current_pipeline_end_dt()
+    anchor_dt = end_dt
+    clean_latest = str(latest_target_ymd or "").replace("-", "").strip()
+    if len(clean_latest) == 8 and clean_latest.isdigit():
+        latest_dt = datetime.strptime(clean_latest, "%Y%m%d")
+        if latest_dt > anchor_dt:
+            anchor_dt = latest_dt
+
+    anchor_ymd = anchor_dt.strftime("%Y%m%d")
+    if clean_earliest <= anchor_ymd:
+        bday_span = len(pd.bdate_range(clean_earliest, anchor_ymd))
+        if lb < bday_span:
+            return False
+
+    cal_span = max(lb, int(round(lb * 1.55)) + 5)
+    for ref_dt in (end_dt, anchor_dt):
+        win_start_ymd = (ref_dt - timedelta(days=cal_span)).strftime("%Y%m%d")
+        if win_start_ymd > clean_earliest:
+            return False
+    return True
+
+
+def _scope_gap_status_to_as_of(
+    gap_status: DailyBarsGapStatus,
+    as_of_date: str | None,
+    *,
+    max_auto_gap_days: int = 7,
+) -> DailyBarsGapStatus:
+    """Clip a market-wide DailyBarsGapStatus to `as_of_date` and unify sparse vs cold-start thresholds."""
+    cutoff = str(as_of_date or "").replace("-", "").strip()
+    has_valid_cutoff = len(cutoff) == 8 and cutoff.isdigit()
+    is_current_target = (
+        not has_valid_cutoff
+        or not gap_status.target_date
+        or cutoff >= gap_status.target_date
+    )
+    eff_target = gap_status.target_date if is_current_target else cutoff
+
+    if not gap_status.bulk_max_date:
+        is_sparse = int(gap_status.daily_bar_stock_count or 0) > 0
+        if not is_sparse and is_current_target:
+            return gap_status
+
+        if gap_status.missing_dates:
+            scoped_missing = (
+                list(gap_status.missing_dates)
+                if is_current_target
+                else [d for d in gap_status.missing_dates if str(d) <= eff_target]
+            )
+            gap_n = len(scoped_missing)
+        else:
+            scoped_missing = []
+            gap_n = int(gap_status.gap_trading_days or 0) if is_current_target else 0
+
+        needs_manual = gap_n > int(max_auto_gap_days)
+        if gap_n == 0:
+            tier = "coverage_unknown"
+        elif is_sparse:
+            tier = "sparse_backfill" if needs_manual else "sparse_short_gap"
+        else:
+            tier = "empty_init" if needs_manual else "cold_start_short_gap"
+
+        suggested_days = 30 if gap_n <= 30 else (60 if gap_n <= 60 else 90)
+        if is_current_target:
+            suggested_days = max(int(gap_status.suggested_backfill_days or 30), suggested_days)
+
+        return replace(
+            gap_status,
+            target_date=eff_target,
+            bulk_max_date="",
+            gap_trading_days=gap_n,
+            missing_dates=scoped_missing,
+            today_covered=False,
+            needs_manual_backfill=needs_manual,
+            suggested_backfill_days=suggested_days,
+            strategy_tier=tier,
+        )
+
+    if is_current_target or not gap_status.needs_manual_backfill:
+        return gap_status
+
+    if gap_status.missing_dates:
+        scoped_missing = [d for d in gap_status.missing_dates if str(d) <= cutoff]
+        gap_n = len(scoped_missing)
+        needs_manual = gap_n > int(max_auto_gap_days)
+        scoped_bulk_max = gap_status.bulk_max_date if gap_status.bulk_max_date <= cutoff else ""
+        covered_at_cutoff = bool(scoped_bulk_max == cutoff and cutoff not in scoped_missing)
+        return replace(
+            gap_status,
+            target_date=cutoff,
+            bulk_max_date=scoped_bulk_max,
+            gap_trading_days=gap_n,
+            missing_dates=scoped_missing,
+            today_covered=covered_at_cutoff,
+            needs_manual_backfill=needs_manual,
+            strategy_tier="tx_only_warn_backfill" if needs_manual else "historical_scoped_ok",
+        )
+
+    if cutoff <= gap_status.bulk_max_date:
+        return replace(
+            gap_status,
+            target_date=cutoff,
+            gap_trading_days=0,
+            missing_dates=[],
+            today_covered=bool(cutoff == gap_status.bulk_max_date),
+            needs_manual_backfill=False,
+            strategy_tier="historical_scoped_ok",
+        )
+
+    return replace(gap_status, target_date=cutoff)
+
+
+def _evaluate_dialog_backfill_capability(
+    raw_gap: DailyBarsGapStatus,
+    scoped_gap: DailyBarsGapStatus,
+) -> tuple[bool, list[int], str]:
+    """Check if `recent_n_days` (`history_repair_gaps=False`) can genuinely repair `scoped_gap`."""
+    if scoped_gap.missing_dates:
+        earliest_missing_ymd = str(min(scoped_gap.missing_dates))
+    elif scoped_gap.bulk_max_date:
+        earliest_missing_ymd = str(scoped_gap.bulk_max_date)
+    else:
+        earliest_missing_ymd = str(scoped_gap.target_date)
+
+    total_missing_from_earliest = (
+        len([d for d in raw_gap.missing_dates if str(d) >= earliest_missing_ymd])
+        if raw_gap.missing_dates
+        else int(raw_gap.gap_trading_days or 0)
+    )
+    required_min_days = max(int(scoped_gap.gap_trading_days or 0), total_missing_from_earliest)
+    pipe_end_dt = _current_pipeline_end_dt()
+    covering_options = [
+        int(opt)
+        for opt in BACKFILL_LOOKBACK_OPTIONS
+        if _pipeline_lookback_covers_date(
+            int(opt),
+            earliest_missing_ymd,
+            latest_target_ymd=raw_gap.target_date,
+            min_trading_days=required_min_days,
+            pipe_end_dt=pipe_end_dt,
+        )
+    ]
+
+    has_subsequent_bulk = bool(
+        raw_gap.bulk_max_date
+        and (
+            (scoped_gap.missing_dates and any(str(d) <= raw_gap.bulk_max_date for d in scoped_gap.missing_dates))
+            or raw_gap.bulk_max_date >= scoped_gap.target_date
+        )
+    )
+    if has_subsequent_bulk:
+        return False, covering_options, "interior_gap"
+
+    if not covering_options:
+        return False, [], "out_of_window"
+
+    try:
+        cps = load_sync_checkpoints()
+    except Exception:
+        return False, covering_options, "checkpoint_unknown"
+    if cps:
+        pipe_end_ymd = pipe_end_dt.strftime("%Y%m%d")
+        universe = max(1, int(raw_gap.stock_meta_count or 0), int(raw_gap.daily_bar_stock_count or 0))
+        bulk_threshold = max(1, int(universe * 0.5))
+        blocked_cnt = 0
+        for last_done_raw in cps.values():
+            last_done = str(last_done_raw or "").strip()
+            if not (len(last_done) == 8 and last_done.isdigit()):
+                continue
+            if last_done >= pipe_end_ymd:
+                blocked_cnt += 1
+                continue
+            if len(earliest_missing_ymd) == 8 and earliest_missing_ymd.isdigit():
+                cp_start_ymd = (datetime.strptime(last_done, "%Y%m%d") - timedelta(days=20)).strftime("%Y%m%d")
+                if cp_start_ymd > earliest_missing_ymd:
+                    blocked_cnt += 1
+        if blocked_cnt >= bulk_threshold:
+            return False, covering_options, "checkpoint_blocked"
+
+    return True, covering_options, "ok"
+
+
+def _render_dialog_market_gap_banner(
+    *,
+    as_of_date: str | None,
+    bypass_proxy: bool,
+    key_prefix: str = "dlg_gap",
+) -> bool:
+    """Render lightweight market-wide >7d gap banner inside the K-line modal (zero full-report reads)."""
+    raw_gap = cached_daily_bars_gap(get_db_cache_fingerprint())
+    scoped_gap = _scope_gap_status_to_as_of(raw_gap, as_of_date)
+
+    if not scoped_gap.needs_manual_backfill:
+        if scoped_gap.strategy_tier == "coverage_unknown":
+            st.caption(
+                f"ℹ️ 所选历史截至日（`{fmt_date(scoped_gap.target_date)}`）早于本地已知日历窗口，且本地尚无达标的全市场日线覆盖基线，"
+                "全市场历史覆盖状态未知（未确认完整覆盖）。"
+            )
+        elif scoped_gap.strategy_tier == "sparse_short_gap":
+            universe_cnt = max(int(scoped_gap.stock_meta_count or 0), int(scoped_gap.daily_bar_stock_count or 0))
+            st.caption(
+                f"ℹ️ 截至 `{fmt_date(scoped_gap.target_date)}` 本地全市场日线覆盖稀疏"
+                f"（仅缓存 {scoped_gap.daily_bar_stock_count}/{universe_cnt} 股，已知未达覆盖阈值 {scoped_gap.gap_trading_days} 个交易日，低于手动回补阈值）。"
+            )
+        elif scoped_gap.strategy_tier == "cold_start_short_gap":
+            st.caption(
+                f"ℹ️ 截至 `{fmt_date(scoped_gap.target_date)}` 本地历史日线底座（DuckDB `daily_bars`）尚未初始化"
+                f"（当前缓存 0 股，已知缺失 {scoped_gap.gap_trading_days} 个交易日）。"
+            )
+        return False
+
+    can_direct, covering_options, reason_code = _evaluate_dialog_backfill_capability(raw_gap, scoped_gap)
+    if not can_direct:
+        span_txt = (
+            f"缺失区间 `{fmt_date(scoped_gap.missing_dates[0])}` ~ `{fmt_date(scoped_gap.missing_dates[-1])}`"
+            if scoped_gap.missing_dates
+            else f"截至 `{fmt_date(scoped_gap.target_date)}`"
+        )
+        with st.container(border=True):
+            if reason_code == "checkpoint_unknown":
+                is_busy = _ui_common.get_sync_job_manager().is_running()
+                c_warn, c_retry = st.columns([4.3, 1.4])
+                c_warn.warning(
+                    f"⚠️ **检测到日线断档 {scoped_gap.gap_trading_days} 个交易日，但无法读取本地同步断点状态**"
+                    f"（{span_txt}）。为避免快捷增量回补因未知断点静默跳过缺失日期，暂不直接提交后台快捷任务；"
+                    "可点击右侧重新检查状态，或前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 的 **「② 历史日线底座 (DuckDB)」** "
+                    "勾选 **「强力修补窗口内缺口 (忽略断点)」** 执行修复。"
+                )
+                if c_retry.button(
+                    "🔄 重新检查状态",
+                    use_container_width=True,
+                    disabled=is_busy,
+                    key=f"{key_prefix}_retry_check",
+                ) and not is_busy:
+                    bump_data_cache_version()
+                    try:
+                        st.rerun(scope="fragment")
+                    except StreamlitAPIException:
+                        st.session_state["_kline_dialog_open"] = True
+                        st.rerun()
+            elif covering_options and reason_code in ("interior_gap", "checkpoint_blocked"):
+                min_win = covering_options[0]
+                st.warning(
+                    f"⚠️ **检测到历史内部日线断档 {scoped_gap.gap_trading_days} 个交易日**"
+                    f"（{span_txt}，截至 `{fmt_date(scoped_gap.target_date)}`）。"
+                    "因后续日期已存在更新行情快照或同步断点，快捷增量回补会自动跳过已最新股票，无法直接修复该历史区间；"
+                    "请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 的 **「② 历史日线底座 (DuckDB)」**，"
+                    f"选择至少 **「近 {min_win} 个交易日」** 回溯窗口并勾选 **「强力修补窗口内缺口 (忽略断点)」** 执行修复。"
+                )
+            else:
+                st.warning(
+                    f"⚠️ **检测到历史日线断档 {scoped_gap.gap_trading_days} 个交易日且超出近期快捷回溯范围**"
+                    f"（{span_txt}，距当前日期已超出 90 个交易日增量窗口）。"
+                    "快捷近 N 天回补基于当前日期计算窗口，无法覆盖该历史区间；"
+                    "请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 的 **「② 历史日线底座 (DuckDB)」**，"
+                    "选择覆盖该区间的 **「1–3 年完整回测底座」**（或对应回溯窗口）并勾选 **「强力修补窗口内缺口 (忽略断点)」** / **「强力修补全窗口缺口 (忽略断点)」** 执行修复。"
+                )
+        return True
+
+    min_cover_days = covering_options[0]
+    effective_gap = replace(
+        scoped_gap,
+        suggested_backfill_days=max(int(scoped_gap.suggested_backfill_days or 30), min_cover_days),
+    )
+    return render_daily_bars_gap_banner(
+        effective_gap,
+        bypass_proxy=bypass_proxy,
+        has_market_data=True,
+        key_prefix=key_prefix,
+        dismissible=False,
+        min_lookback_days=min_cover_days,
+    )
+
+
 @st.dialog("📈 个股前复权日 K 线查看器", width="large", position="center")
 def _show_stock_kline_dialog(
     code: str,
     as_of_date: str | None,
     bypass_proxy: bool,
 ) -> None:
+    _render_dialog_market_gap_banner(
+        as_of_date=as_of_date,
+        bypass_proxy=bypass_proxy,
+        key_prefix="dlg_gap",
+    )
     render_stock_kline_panel(
         code,
         as_of_date=as_of_date,

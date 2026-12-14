@@ -10,7 +10,7 @@ zero writes or reads against the user's real `data/market.db` or `data/history.d
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
 import functools
 import inspect
 from pathlib import Path
@@ -23,7 +23,7 @@ import pytest
 from src.config import LocalConfig
 from src.db import DEFAULT_DB_PATH, init_db, load_daily_summaries, load_day_data, record_usage_event
 from src.history_store import DEFAULT_HISTORY_DB_PATH, init_history_db
-from src.job_logger import JobLogRecord, persist_job_log
+from src.job_logger import JobLogRecord, capture_db_state_snapshot, persist_job_log, record_standalone_job_log
 from src.sync_jobs import SyncJobManager
 from tests.test_golden_regression import _seed_golden_market
 import ui.common as ui_common
@@ -60,8 +60,11 @@ class _DummyStreamlit:
         self.messages: list[tuple[str, str]] = []
         self.expanders: list[tuple[str, bool]] = []
         self.buttons: list[dict[str, Any]] = []
+        self.selectboxes: list[dict[str, Any]] = []
+        self.metrics: list[tuple[str, str, str]] = []
         self.clicked_keys: set[str] = set()
         self.toasts: list[str] = []
+        self.reruns: list[str] = []
 
     def set_page_config(self, *args, **kwargs):
         return None
@@ -95,16 +98,25 @@ class _DummyStreamlit:
     def spinner(self, *args, **kwargs):
         return self
 
-    def selectbox(self, label, options, index=0, key=None, **kwargs):
+    def selectbox(self, label, options, index=0, key=None, disabled=False, **kwargs):
         opts = list(options)
         if key and key in self.session_state and self.session_state[key] in opts:
-            return self.session_state[key]
-        if not opts or index is None:
+            val = self.session_state[key]
+        elif not opts or index is None:
             val = None
         else:
             val = opts[min(max(0, int(index)), len(opts) - 1)]
         if key:
             self.session_state[key] = val
+        self.selectboxes.append(
+            {
+                "label": str(label),
+                "key": key,
+                "value": val,
+                "options": opts,
+                "disabled": bool(disabled),
+            }
+        )
         return val
 
     def radio(self, label, options, index=0, key=None, **kwargs):
@@ -194,7 +206,8 @@ class _DummyStreamlit:
     def plotly_chart(self, fig, *args, **kwargs):
         self.figures.append(fig)
 
-    def metric(self, *args, **kwargs):
+    def metric(self, label="", value="", delta=None, *args, **kwargs):
+        self.metrics.append((str(label), str(value), "" if delta is None else str(delta)))
         return None
 
     def markdown(self, body, *args, **kwargs):
@@ -237,7 +250,8 @@ class _DummyStreamlit:
         self.toasts.append(str(body))
         return None
 
-    def rerun(self, *args, **kwargs):
+    def rerun(self, scope: str = "app", *args, **kwargs):
+        self.reruns.append(str(scope))
         return None
 
 
@@ -283,9 +297,11 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         if hasattr(mod, "st"):
             monkeypatch.setattr(mod, "st", dummy_st)
 
-    # Unwrap @st.fragment on _render_live_job_history so it runs directly under dummy_st
+    # Unwrap @st.fragment on _render_live_job_history and @st.dialog on _show_stock_kline_dialog
     raw_live_fn = getattr(ui_tab_sync._render_live_job_history, "__wrapped__", ui_tab_sync._render_live_job_history)
     monkeypatch.setattr(ui_tab_sync, "_render_live_job_history", raw_live_fn)
+    raw_dlg_fn = getattr(ui_stock_viewer._show_stock_kline_dialog, "__wrapped__", ui_stock_viewer._show_stock_kline_dialog)
+    monkeypatch.setattr(ui_stock_viewer, "_show_stock_kline_dialog", raw_dlg_fn)
 
     # Redirect SyncJobManager singleton to temp DBs
     tmp_mgr = SyncJobManager(max_history=5, db_path=sql_db, history_db_path=duck_db, log_dir=log_dir, persist=True)
@@ -385,7 +401,23 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     monkeypatch.setattr(ui_tab_strategy, "cached_history_stats", ui_common.cached_history_stats)
     monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", ui_common.cached_data_readiness)
     monkeypatch.setattr(ui_tab_sync, "cached_data_readiness", ui_common.cached_data_readiness)
+    monkeypatch.setattr(ui_stock_viewer, "cached_daily_bars_gap", ui_common.cached_daily_bars_gap)
     monkeypatch.setattr(ui_stock_viewer, "cached_stock_kline_bundle", ui_common.cached_stock_kline_bundle)
+    monkeypatch.setattr(
+        ui_stock_viewer,
+        "capture_db_state_snapshot",
+        lambda: capture_db_state_snapshot(db_path=sql_db, history_db_path=duck_db),
+    )
+    monkeypatch.setattr(
+        ui_stock_viewer,
+        "record_standalone_job_log",
+        functools.partial(record_standalone_job_log, db_path=sql_db, log_dir=log_dir),
+    )
+    monkeypatch.setattr(
+        ui_tab_anomaly,
+        "_cached_target_anomaly_coverage",
+        lambda as_of, _fp: ui_tab_anomaly._probe_target_date_anomaly_coverage(as_of, history_db_path=duck_db),
+    )
 
     # Redirect direct DB helper imports inside each UI module
     sql_fn_names = (
@@ -411,6 +443,7 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         "load_stocks_preclose_on_date",
         "load_bars_5m",
         "load_recent_concept_heat",
+        "load_sync_checkpoints",
     )
     for mod in ui_modules:
         for fn_name in sql_fn_names:
@@ -795,7 +828,7 @@ def _load_and_wire_app_module(
     monkeypatch.setattr(app_mod, "cached_f10_stats", ui_common.cached_f10_stats)
     monkeypatch.setattr(app_mod, "_get_cached_stock_catalog", lambda: ([], {}))
     monkeypatch.setattr(app_mod, "render_async_sync_banner", lambda: None)
-    monkeypatch.setattr(app_mod, "render_active_kline_dialog", lambda **kw: None)
+    monkeypatch.setattr(app_mod, "render_active_kline_dialog", ui_stock_viewer.render_active_kline_dialog)
     for fn_name in ("list_synced_dates", "load_daily_summaries", "load_day_data", "record_usage_event"):
         monkeypatch.setattr(
             app_mod,
@@ -1444,7 +1477,7 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
 
     for mod in (ui_common, ui_comp_readiness, app_mod):
         monkeypatch.setattr(mod, "cached_data_readiness", _counted_readiness)
-    for mod in (ui_common, app_mod):
+    for mod in (ui_common, ui_stock_viewer, app_mod):
         monkeypatch.setattr(mod, "cached_daily_bars_gap", _counted_gap)
 
     # Guarantee every page-switch telemetry write shifts get_db_cache_fingerprint() deterministically
@@ -1477,9 +1510,10 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
         assert len(readiness_calls) == 0, f"Unwired page {unwired_id} unexpectedly read full readiness report"
         assert len(gap_only_calls) >= 1
 
-    # 2. Wired pages (emotion, theme_rotation, dragon_radar) read full readiness report EXACTLY ONCE per render
+    # 2. Wired pages (anomaly, emotion, theme_rotation, dragon_radar) read full readiness report EXACTLY ONCE per render
     # even when _record_page_switch mutates SQLite and shifts get_db_cache_fingerprint()
     for ws_name, sub_key, wired_id in (
+        ("📊 每日盘后复盘", "nav_subview_0", "anomaly"),
         ("📊 每日盘后复盘", "nav_subview_0", "emotion"),
         ("🐉 题材与龙头", "nav_subview_1", "theme_rotation"),
         ("🐉 题材与龙头", "nav_subview_1", "dragon_radar"),
@@ -1497,3 +1531,1422 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
 
     assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
     assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_phase4b_batch2_anomaly_app_empty_partial_ready_busy_and_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Cover Severe Anomaly empty, partial (indices/window/lag/target-date), ready, busy lock, and top-gap dedup."""
+    from src.data_readiness import DataReadinessReport, _build_view_hints, evaluate_data_readiness
+    from src.history_store import get_history_connection
+    from src.history_sync import DailyBarsGapStatus
+
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    # --- 1. Empty DB via `app.main()` -> exact missing-index prompt & 1-click async submission ---
+    empty_sql = tmp_path / "anom_empty_market.db"
+    empty_duck = tmp_path / "anom_empty_history.duckdb"
+    log_dir = tmp_path / "logs"
+    init_db(empty_sql)
+    init_history_db(empty_duck)
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, empty_sql, empty_duck, log_dir)
+    app_mod = _load_and_wire_app_module(monkeypatch, dummy_st, empty_sql, empty_duck, log_dir)
+
+    submitted: list[tuple[str, Any, dict[str, Any]]] = []
+    busy_state = {"running": False}
+    mgr = ui_common.get_sync_job_manager()
+    monkeypatch.setattr(mgr, "is_running", lambda: busy_state["running"])
+
+    def _capture_submit(title, options, **kwargs):
+        submitted.append((title, options, kwargs))
+        return True, SimpleNamespace(title=title)
+
+    monkeypatch.setattr(mgr, "submit_pipeline", _capture_submit)
+
+    dummy_st.session_state["nav_workspace"] = "📊 每日盘后复盘"
+    dummy_st.session_state["nav_subview_0"] = "anomaly"
+    dummy_st.clicked_keys = {"readiness_anomaly_submit"}
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    app_mod.main()
+
+    empty_alerts = [
+        (kind, msg)
+        for kind, msg in dummy_st.messages
+        if kind in ("warning", "info", "error") and "本地盘后库待初始化" not in msg
+    ]
+    assert len(empty_alerts) == 1, f"Expected single missing-index prompt on empty anomaly page, got {empty_alerts}"
+    assert "缺少 4 条交易所严重异动监管基准指数" in empty_alerts[0][1]
+    assert "基准指数 0/4 条" in empty_alerts[0][1]
+    assert not any(k == "success" and "全市场暂无" in m for k, m in dummy_st.messages)
+    empty_btn_keys = {b["key"] for b in dummy_st.buttons}
+    assert "readiness_anomaly_submit" in empty_btn_keys
+    assert "btn_sync_bench_idx_init" not in empty_btn_keys
+
+    assert len(submitted) == 1
+    empty_title, empty_opts, empty_kw = submitted[0]
+    assert "4条监管基准指数" in empty_title
+    assert empty_opts.sync_eod is True
+    assert empty_opts.eod_days == 1
+    assert empty_opts.history_mode == "smart_gap"
+    assert empty_opts.sync_concepts is False
+    assert empty_opts.rebuild_waves is False
+    assert empty_opts.sync_5m is False
+    assert empty_opts.refresh_trades is False
+    assert empty_kw["trigger_source"] == "readiness_anomaly"
+    assert empty_kw["job_type"] == "pipeline"
+
+    # Busy-task lock on empty DB: button disabled and repeat clicks submit 0 tasks
+    busy_state["running"] = True
+    submitted.clear()
+    dummy_st.buttons.clear()
+    app_mod.main()
+    busy_btns = [b for b in dummy_st.buttons if b["key"] == "readiness_anomaly_submit"]
+    assert len(busy_btns) == 1
+    assert busy_btns[0]["disabled"] is True
+    assert "后台同步运行中" in busy_btns[0]["label"]
+    assert submitted == []
+    busy_state["running"] = False
+    dummy_st.clicked_keys.clear()
+
+    # --- 2. Partial readiness states on populated golden market ---
+    pop_sql = tmp_path / "anom_pop_market.db"
+    pop_duck = tmp_path / "anom_pop_history.duckdb"
+    trade_dates = _seed_golden_market(pop_sql, pop_duck)
+    latest_td = trade_dates[-1]
+    _seed_extra_eod_summaries(pop_sql, trade_dates[-16:-1])
+
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, pop_sql, pop_duck, log_dir)
+    app_mod = _load_and_wire_app_module(monkeypatch, dummy_st, pop_sql, pop_duck, log_dir)
+    mgr = ui_common.get_sync_job_manager()
+    monkeypatch.setattr(mgr, "is_running", lambda: busy_state["running"])
+    monkeypatch.setattr(mgr, "submit_pipeline", _capture_submit)
+
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        full_idx_df = conn.execute("SELECT * FROM index_daily_bars").df()
+        full_bars_df = conn.execute("SELECT * FROM daily_bars").df()
+
+    # 2a. Missing 2 of 4 benchmark indices (only sh000002 & sz399107 remain):
+    #     - Distinguishes missing indices (`2/4 条`);
+    #     - Main-board calculable results (600410), data date KPI & table `数据日`, and manual refresh button still show;
+    #     - Empty filtered/high-threshold result does NOT falsely report `全市场暂无临近或触发严重异动`.
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("DELETE FROM index_daily_bars WHERE index_code IN ('sz399102', 'sh000688')")
+
+    dummy_st.session_state["nav_workspace"] = "📊 每日盘后复盘"
+    dummy_st.session_state["nav_subview_0"] = "anomaly"
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.dataframes.clear()
+    dummy_st.figures.clear()
+    dummy_st.metrics.clear()
+    app_mod.main()
+
+    idx_partial_alerts = [m for k, m in dummy_st.messages if k in ("warning", "info", "error")]
+    assert len(idx_partial_alerts) == 1
+    assert "基准指数 2/4 条" in idx_partial_alerts[0]
+    assert "btn_refresh_bench_idx" in {b["key"] for b in dummy_st.buttons}
+    assert any(lbl == "前复权计算基准日" and val == ui_common.fmt_date(latest_td) for lbl, val, _ in dummy_st.metrics)
+    assert len(dummy_st.dataframes) == 1
+    assert "数据日" in dummy_st.dataframes[0].columns
+    assert "600410" in set(dummy_st.dataframes[0]["代码"].astype(str))
+    assert len(dummy_st.figures) == 1
+
+    # High threshold makes alerts_df empty while indices are incomplete -> MUST NOT emit `全市场暂无` success
+    dummy_st.session_state["anom_min_10d"] = 99.0
+    dummy_st.session_state["anom_min_30d"] = 199.0
+    dummy_st.messages.clear()
+    dummy_st.metrics.clear()
+    app_mod.main()
+    assert any(lbl == "前复权计算基准日" and val == ui_common.fmt_date(latest_td) for lbl, val, _ in dummy_st.metrics)
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "caption" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m for k, m in dummy_st.messages)
+    dummy_st.session_state.pop("anom_min_10d", None)
+    dummy_st.session_state.pop("anom_min_30d", None)
+
+    # Non-equivalent dedup: missing indices (`smart_gap`) + >7d daily-bars gap -> keep BOTH top_gap and readiness
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars WHERE trade_date > ?", [trade_dates[-15]])
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    app_mod.main()
+    both_btn_keys = {b["key"] for b in dummy_st.buttons}
+    assert "top_gap_submit" in both_btn_keys
+    assert "readiness_anomaly_submit" in both_btn_keys
+
+    # Restore all 4 benchmark indices
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.register("_restore_idx_df", full_idx_df)
+        conn.execute("INSERT OR REPLACE INTO index_daily_bars SELECT * FROM _restore_idx_df")
+        conn.unregister("_restore_idx_df")
+
+    # 2b. Lagging daily bars (>7d gap: 14 missing trading days, 21 bulk days remaining):
+    #     - Distinguishes daily-bars lag (`日线断档 14 天`), deduplicates top_gap_submit (equivalent adjustable backfill),
+    #       preserves cached data date KPI, and submits user-adjusted 60d backfill via `app.main()`.
+    dummy_st.session_state["readiness_anomaly_days"] = 60
+    dummy_st.clicked_keys = {"readiness_anomaly_submit"}
+    submitted.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.metrics.clear()
+    app_mod.main()
+
+    lag_btn_keys = {b["key"] for b in dummy_st.buttons}
+    assert "top_gap_submit" not in lag_btn_keys
+    assert "readiness_anomaly_submit" in lag_btn_keys
+    lag_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(lag_warnings) == 1
+    assert "日线断档 14 天" in lag_warnings[0]
+    assert any(lbl == "前复权计算基准日" and val == ui_common.fmt_date(trade_dates[-15]) for lbl, val, _ in dummy_st.metrics)
+    assert not any(k == "success" and "全市场暂无" in m for k, m in dummy_st.messages)
+    assert len(submitted) == 1
+    lag_title, lag_opts, lag_kw = submitted[0]
+    assert "60天" in lag_title
+    assert lag_opts.history_mode == "recent_n_days"
+    assert lag_opts.history_lookback_days == 60
+    assert lag_opts.sync_eod is False
+    assert lag_kw["trigger_source"] == "readiness_anomaly"
+    dummy_st.clicked_keys.clear()
+    dummy_st.session_state.pop("readiness_anomaly_days", None)
+
+    # Busy-task lock on adjustable daily-gap readiness banner disables both selectbox and submit button
+    busy_state["running"] = True
+    submitted.clear()
+    dummy_st.clicked_keys = {"readiness_anomaly_submit"}
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    app_mod.main()
+    assert any(sb["key"] == "readiness_anomaly_days" and sb["disabled"] is True for sb in dummy_st.selectboxes)
+    assert any(b["key"] == "readiness_anomaly_submit" and b["disabled"] is True for b in dummy_st.buttons)
+    assert submitted == []
+    busy_state["running"] = False
+    dummy_st.clicked_keys.clear()
+
+    # 2c. Insufficient daily-bars window (<31 days, today covered):
+    #     - Restore latest 10 days (10/31 days): distinguishes `日线仅 10/31 天`, deduplicates top_gap_submit,
+    #       still renders calculable 10d alerts (300339/600410) + data date, and avoids false `全市场暂无` when empty.
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars")
+        conn.register("_restore_bars_10d", full_bars_df[full_bars_df["trade_date"] >= trade_dates[-10]])
+        conn.execute("INSERT INTO daily_bars SELECT * FROM _restore_bars_10d")
+        conn.unregister("_restore_bars_10d")
+
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.dataframes.clear()
+    dummy_st.metrics.clear()
+    app_mod.main()
+
+    win_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(win_warnings) == 1
+    assert "日线仅 10/31 天" in win_warnings[0]
+    assert "top_gap_submit" not in {b["key"] for b in dummy_st.buttons}
+    assert any(lbl == "前复权计算基准日" and val == ui_common.fmt_date(latest_td) for lbl, val, _ in dummy_st.metrics)
+    assert len(dummy_st.dataframes) == 1
+    assert {"600410", "300339"} <= set(dummy_st.dataframes[0]["代码"].astype(str))
+
+    # Empty alerts on insufficient 10/31d window also avoids reporting `全市场暂无`
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("UPDATE daily_bars SET open = 10.0, high = 10.1, low = 9.9, close = 10.0, preclose = 10.0, pct_chg = 0.0")
+    dummy_st.messages.clear()
+    app_mod.main()
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "caption" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m for k, m in dummy_st.messages)
+
+    # Tier-1 1-day daily_bars state (`1/31 天` with 4 indices cached): never falsely blames missing indices
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars WHERE trade_date < ?", [latest_td])
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    app_mod.main()
+    one_day_alerts = [m for k, m in dummy_st.messages if k in ("warning", "info", "error")]
+    assert len(one_day_alerts) == 1
+    assert "日线仅 1/31 天" in one_day_alerts[0]
+    assert "尚未缓存 4 条监管对标基准指数" not in one_day_alerts[0]
+
+    # Non-equivalent range check: if gap requires 90d (> 60d default on backfill_daily_60d), keep top_gap_submit
+    rep_1d = evaluate_data_readiness(db_path=pop_sql, history_db_path=pop_duck)
+    wide_gap_90d = DailyBarsGapStatus(
+        target_date=latest_td,
+        duckdb_max_date=latest_td,
+        bulk_max_date=latest_td,
+        gap_trading_days=75,
+        daily_bar_stock_count=rep_1d.metrics.daily_bar_stock_count,
+        today_covered=True,
+        needs_manual_backfill=True,
+        suggested_backfill_days=90,
+        strategy_tier="tx_only_warn_backfill",
+    )
+    wide_hints = _build_view_hints(
+        rep_1d.metrics,
+        wide_gap_90d,
+        overall_stage=rep_1d.overall_stage,
+        is_cold_start=False,
+        recommended_pack_id="short_term_standard",
+    )
+    wide_rep = DataReadinessReport(
+        overall_stage=rep_1d.overall_stage,
+        is_cold_start=False,
+        recommended_pack_id="short_term_standard",
+        metrics=rep_1d.metrics,
+        gap_status=wide_gap_90d,
+        view_hints=wide_hints,
+    )
+    monkeypatch.setattr(app_mod, "cached_data_readiness", lambda _fp: wide_rep)
+    monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", lambda _fp: wide_rep)
+    dummy_st.buttons.clear()
+    app_mod.main()
+    assert {"top_gap_submit", "readiness_anomaly_submit"} <= {b["key"] for b in dummy_st.buttons}
+    monkeypatch.setattr(app_mod, "cached_data_readiness", ui_common.cached_data_readiness)
+    monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", ui_common.cached_data_readiness)
+
+    # Restore all 35 days of daily_bars -> workspace is now globally READY
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars")
+        conn.register("_restore_full_bars", full_bars_df)
+        conn.execute("INSERT INTO daily_bars SELECT * FROM _restore_full_bars")
+        conn.unregister("_restore_full_bars")
+
+    # 2d. Target-date missing-index fallback: global readiness is `ready`, but target date lacks index rows
+    ready_rep = evaluate_data_readiness(db_path=pop_sql, history_db_path=pop_duck)
+    assert ready_rep.get_hint("anomaly").status == "ready"
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("DELETE FROM index_daily_bars")
+    monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", lambda _fp: ready_rep)
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_tab_anomaly.render_anomaly_tab(load_day_data(latest_td, db_path=pop_sql), trade_date=latest_td, bypass_proxy=True)
+    fallback_infos = [m for k, m in dummy_st.messages if k == "info"]
+    assert len(fallback_infos) == 1
+    assert "缺少 4 条监管对标基准指数" in fallback_infos[0]
+    assert "btn_refresh_bench_idx" in {b["key"] for b in dummy_st.buttons}
+    assert not any(k == "success" and "全市场暂无" in m for k, m in dummy_st.messages)
+
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.register("_restore_idx_df2", full_idx_df)
+        conn.execute("INSERT OR REPLACE INTO index_daily_bars SELECT * FROM _restore_idx_df2")
+        conn.unregister("_restore_idx_df2")
+    monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", ui_common.cached_data_readiness)
+
+    # --- 3. Ready state via `app.main()`: prompt collapses, filters/table/chart & jump-to-K-line work ---
+    readiness_reads: list[Any] = []
+
+    def _counted_ready(db_fp, *a, **kw):
+        readiness_reads.append(db_fp)
+        return evaluate_data_readiness(db_path=pop_sql, history_db_path=pop_duck)
+
+    monkeypatch.setattr(app_mod, "cached_data_readiness", _counted_ready)
+    monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", _counted_ready)
+
+    dummy_st.clicked_keys = {"btn_anom_open_kline"}
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.dataframes.clear()
+    dummy_st.figures.clear()
+    app_mod.main()
+
+    ready_alerts = [m for k, m in dummy_st.messages if k in ("warning", "info", "error")]
+    assert ready_alerts == [], f"Expected zero readiness alerts on ready anomaly view, got {ready_alerts}"
+    assert not any(str(b["key"]).startswith("readiness_") for b in dummy_st.buttons)
+    assert "btn_refresh_bench_idx" in {b["key"] for b in dummy_st.buttons}
+    assert len(dummy_st.dataframes) >= 1
+    # 1 anomaly 5-day bar chart + 1 K-line figure opened inside the global modal
+    assert len(dummy_st.figures) == 2
+    assert any(b["key"] and str(b["key"]).startswith("dlg_sync_btn_") for b in dummy_st.buttons)
+    assert "_kline_dialog_open" not in dummy_st.session_state
+    assert len(readiness_reads) == 1, f"Expected 1 full readiness read even when opening K-line modal, got {len(readiness_reads)}"
+
+    # Ready state on a quiet market emits conservative calculable-sample notice (never over-claiming full-market zero anomalies)
+    with get_history_connection(pop_duck, read_only=False) as conn:
+        conn.execute("UPDATE daily_bars SET open = 10.0, high = 10.1, low = 9.9, close = 10.0, preclose = 10.0, pct_chg = 0.0")
+    dummy_st.clicked_keys.clear()
+    dummy_st.messages.clear()
+    app_mod.main()
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "info" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m for k, m in dummy_st.messages)
+
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_phase4b_batch2_kline_dialog_market_gap_single_stock_historical_and_zero_full_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Cover K-line modal market gap vs single-stock gap, historical cutoff, independent keys, trades embed & zero full read/network."""
+    import src.common.tx_quotes as tx_quotes_mod
+    from src.data_readiness import evaluate_data_readiness
+    import src.fetcher as fetcher_mod
+    from src.history_store import get_history_connection
+    import src.history_sync as history_sync_mod
+    import src.kline_engine as kline_engine_mod
+
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    sql_db = tmp_path / "dlg_market.db"
+    duck_db = tmp_path / "dlg_history.duckdb"
+    log_dir = tmp_path / "logs"
+    trade_dates = _seed_golden_market(sql_db, duck_db)
+    latest_td = trade_dates[-1]
+    _seed_extra_eod_summaries(sql_db, trade_dates[-20:-1])
+    golden_clock = datetime.strptime(latest_td, "%Y%m%d").replace(hour=18, minute=0, second=0)
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+    monkeypatch.setattr(ui_stock_viewer, "_current_pipeline_end_dt", lambda: golden_clock)
+    app_mod = _load_and_wire_app_module(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    # Use auto_fetch_live=True like production ui.common while strictly blocking any outbound network call
+    def _forbid_network(*args, **kwargs):
+        raise AssertionError("Unexpected outbound network call while opening K-line dialog")
+
+    monkeypatch.setattr(kline_engine_mod, "fetch_tx_live_bar", _forbid_network)
+    monkeypatch.setattr(tx_quotes_mod, "fetch_tx_live_bar", _forbid_network)
+    monkeypatch.setattr(history_sync_mod, "get_recent_trade_dates", _forbid_network)
+    monkeypatch.setattr(fetcher_mod, "get_recent_trade_dates", _forbid_network)
+    monkeypatch.setattr(
+        ui_common,
+        "cached_stock_kline_bundle",
+        lambda code, as_of, bp, _fp: kline_engine_mod.load_stock_kline_bundle(
+            code,
+            as_of_date=as_of,
+            auto_fetch_live=True,
+            bypass_proxy=bp,
+            db_path=sql_db,
+            history_db_path=duck_db,
+        ),
+    )
+    monkeypatch.setattr(ui_stock_viewer, "cached_stock_kline_bundle", ui_common.cached_stock_kline_bundle)
+
+    readiness_calls: list[Any] = []
+
+    def _counted_readiness(db_fp, *a, **kw):
+        readiness_calls.append(db_fp)
+        return evaluate_data_readiness(db_path=sql_db, history_db_path=duck_db)
+
+    for mod in (ui_common, ui_comp_readiness, app_mod):
+        monkeypatch.setattr(mod, "cached_data_readiness", _counted_readiness)
+
+    submitted_pipelines: list[tuple[str, Any, dict[str, Any]]] = []
+    single_stock_syncs: list[str] = []
+    busy_state = {"running": False}
+    mgr = ui_common.get_sync_job_manager()
+    monkeypatch.setattr(mgr, "is_running", lambda: busy_state["running"])
+
+    def _capture_pipeline(title, options, **kwargs):
+        submitted_pipelines.append((title, options, kwargs))
+        return True, SimpleNamespace(title=title)
+
+    monkeypatch.setattr(mgr, "submit_pipeline", _capture_pipeline)
+    monkeypatch.setattr(
+        ui_stock_viewer,
+        "sync_single_stock_recent_bars",
+        lambda code, **kw: (single_stock_syncs.append(str(code)) or (12, latest_td)),
+    )
+
+    with get_history_connection(duck_db, read_only=False) as conn:
+        full_bars_df = conn.execute("SELECT * FROM daily_bars").df()
+
+    # --- 1. Market-wide >7d gap (14 missing days, even when viewed stock 600410 itself is up-to-date) ---
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute(
+            "DELETE FROM daily_bars WHERE trade_date > ? AND code != '600410'",
+            [trade_dates[-15]],
+        )
+
+    # Render from unwired `relay` page via `app.main()` with dialog requested:
+    # - Main page renders `top_gap_*` AND modal renders `dlg_gap_*` (independent widget keys, zero duplicate key collision);
+    # - `600410` itself shows secondary `🔄 刷新该股最新日线` while modal shows full-market 14d gap banner;
+    # - Zero full readiness report reads and zero network calls!
+    dummy_st.session_state["nav_workspace"] = "📊 每日盘后复盘"
+    dummy_st.session_state["nav_subview_0"] = "relay"
+    ui_stock_viewer.request_stock_kline_dialog("600410", source="测试弹窗")
+    dummy_st.session_state["dlg_gap_days"] = 60
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    readiness_calls.clear()
+    submitted_pipelines.clear()
+    single_stock_syncs.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.figures.clear()
+    app_mod.main()
+
+    assert readiness_calls == [], f"Opening K-line dialog on unwired page must not read full readiness report: {readiness_calls}"
+    btn_by_key = {b["key"]: b for b in dummy_st.buttons if b["key"]}
+    assert "top_gap_submit" in btn_by_key
+    assert "dlg_gap_submit" in btn_by_key
+    assert "dlg_sync_btn_600410" in btn_by_key
+    assert "🔄 刷新该股最新日线" in btn_by_key["dlg_sync_btn_600410"]["label"]
+    assert len(submitted_pipelines) == 1
+    dlg_title, dlg_opts, dlg_kw = submitted_pipelines[0]
+    assert "近60天" in dlg_title
+    assert dlg_opts.history_mode == "recent_n_days"
+    assert dlg_opts.history_lookback_days == 60
+    assert dlg_opts.sync_eod is False
+    assert dlg_kw["trigger_source"] == "dlg_gap_backfill"
+    assert single_stock_syncs == []
+    assert len(dummy_st.figures) >= 1
+
+    # Next rerun without new dialog trigger keeps modal closed (`_kline_dialog_open` was consumed)
+    dummy_st.clicked_keys.clear()
+    dummy_st.buttons.clear()
+    app_mod.main()
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+
+    # Busy-task lock disables modal full-market backfill widgets and prevents submission
+    busy_state["running"] = True
+    submitted_pipelines.clear()
+    ui_stock_viewer.request_stock_kline_dialog("600410", source="测试弹窗")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=latest_td, bypass_proxy=True)
+    assert any(sb["key"] == "dlg_gap_days" and sb["disabled"] is True for sb in dummy_st.selectboxes)
+    assert any(b["key"] == "dlg_gap_submit" and b["disabled"] is True for b in dummy_st.buttons)
+    assert submitted_pipelines == []
+    busy_state["running"] = False
+    dummy_st.clicked_keys.clear()
+
+    # --- 2. Historical cutoff date (`as_of_date`) suppresses post-cutoff market-wide gaps ---
+    # (a) Historical date <= bulk_max_date (`trade_dates[-16]` <= `trade_dates[-15]`): 0 missing days as of cutoff
+    ui_stock_viewer.request_stock_kline_dialog("000158", source="历史复盘")
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=trade_dates[-16], bypass_proxy=True)
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert not any(k == "warning" and "历史日线底座断档" in m for k, m in dummy_st.messages)
+
+    # (b) Historical date with only 3 missing days <=7 (`trade_dates[-12]` vs `bulk_max_date = trade_dates[-15]`):
+    #     ignores the remaining 11 post-cutoff missing days and suppresses >7d manual backfill banner
+    ui_stock_viewer.request_stock_kline_dialog("000158", source="历史复盘")
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=trade_dates[-12], bypass_proxy=True)
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert not any(k == "warning" and "历史日线底座断档" in m for k, m in dummy_st.messages)
+
+    # --- 3. Single-stock gap ONLY (full market up-to-date, only `000158` lags by 6 days) ---
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars")
+        conn.register("_restore_all_bars", full_bars_df)
+        conn.execute("INSERT INTO daily_bars SELECT * FROM _restore_all_bars")
+        conn.unregister("_restore_all_bars")
+        conn.execute(
+            "DELETE FROM daily_bars WHERE code = '000158' AND trade_date > ?",
+            [trade_dates[-7]],
+        )
+
+    ui_stock_viewer.request_stock_kline_dialog("000158", source="单股缺口测试")
+    dummy_st.clicked_keys = {"dlg_sync_btn_000158"}
+    submitted_pipelines.clear()
+    single_stock_syncs.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    readiness_calls.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=latest_td, bypass_proxy=True)
+
+    single_btn_keys = {b["key"]: b for b in dummy_st.buttons if b["key"]}
+    assert "dlg_gap_submit" not in single_btn_keys
+    assert not any(k == "warning" and "历史日线底座断档" in m for k, m in dummy_st.messages)
+    assert "dlg_sync_btn_000158" in single_btn_keys
+    assert "⚡ 一键补齐该股近 20 日线" in single_btn_keys["dlg_sync_btn_000158"]["label"]
+    assert any(k == "caption" and "滞后 6 个交易日" in m for k, m in dummy_st.messages)
+    assert single_stock_syncs == ["000158"]
+    assert submitted_pipelines == []
+    assert readiness_calls == []
+
+    # --- 4. Embedded K-line inside `ui/tab_trades.py` preserves original behavior without `dlg_gap_*` widgets ---
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars WHERE trade_date > ?", [trade_dates[-15]])
+    dummy_st.clicked_keys.clear()
+    dummy_st.buttons.clear()
+    dummy_st.figures.clear()
+    readiness_calls.clear()
+    ui_tab_trades.render_trades_tab()
+    trades_btn_keys = {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert "dlg_gap_submit" not in trades_btn_keys
+    assert any(str(k).startswith("tr_") and "_sync_btn_" in str(k) for k in trades_btn_keys)
+    assert len(dummy_st.figures) >= 1
+    assert readiness_calls == []
+
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_phase4b_batch2_p1_1_target_date_partial_benchmark_and_filter_empty_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1-1 regression on real temp DuckDB/SQLite + real scan & readiness engines:
+    deleting 1 target-date benchmark row (e.g. STAR sh000688) or filtering by today's ZT pool must NEVER falsely claim market-wide zero anomalies."""
+    from src.anomaly_monitor import BENCHMARK_INDICES, scan_market_severe_anomalies
+    from src.data_readiness import evaluate_data_readiness
+    from src.db import get_connection
+    from src.history_store import (
+        get_history_connection,
+        upsert_daily_bars,
+        upsert_index_daily_bars,
+        upsert_stock_meta,
+    )
+    from src.history_sync import annotate_bars_limit_and_lianban
+
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    sql_db = tmp_path / "p1_1_market.db"
+    duck_db = tmp_path / "p1_1_history.duckdb"
+    log_dir = tmp_path / "logs"
+    init_db(sql_db)
+    init_history_db(duck_db)
+
+    dates40 = [d.strftime("%Y%m%d") for d in pd.bdate_range("2026-10-15", periods=40)]
+    target_td = dates40[-1]
+    _seed_extra_eod_summaries(sql_db, dates40[-15:])
+
+    upsert_stock_meta(
+        pd.DataFrame(
+            [
+                {
+                    "code": "688001",
+                    "bs_code": "sh.688001",
+                    "name": "科创样本",
+                    "industry": "半导体",
+                    "board": "STAR",
+                    "limit_pct": 20.0,
+                }
+            ]
+        ),
+        db_path=duck_db,
+    )
+
+    def _build_stock_bars(code: str, spike_last_day: bool) -> pd.DataFrame:
+        rows: list[dict[str, Any]] = []
+        px = 10.0
+        for idx, td in enumerate(dates40):
+            pre = px
+            cls = round(pre * 2.10, 2) if (spike_last_day and idx == len(dates40) - 1) else 10.0
+            pct = round((cls / pre - 1.0) * 100.0, 2)
+            rows.append(
+                {
+                    "trade_date": td,
+                    "code": code,
+                    "open": cls,
+                    "high": cls,
+                    "low": cls,
+                    "close": cls,
+                    "preclose": pre,
+                    "volume": 500_000.0,
+                    "amount": cls * 500_000.0,
+                    "turnover": 6.0,
+                    "pct_chg": pct,
+                    "is_st": 0,
+                    "tradestatus": 1,
+                }
+            )
+            px = cls
+        return annotate_bars_limit_and_lianban(pd.DataFrame(rows))
+
+    upsert_daily_bars(_build_stock_bars("688001", spike_last_day=True), db_path=duck_db)
+    upsert_index_daily_bars(
+        pd.DataFrame(
+            [
+                {"trade_date": td, "index_code": ic, "close": 1000.0, "pct_chg": 0.0}
+                for ic in BENCHMARK_INDICES
+                for td in dates40
+            ]
+        ),
+        db_path=duck_db,
+    )
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+    app_mod = _load_and_wire_app_module(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    readiness_calls: list[Any] = []
+
+    def _counted_readiness(db_fp, *a, **kw):
+        readiness_calls.append(db_fp)
+        return evaluate_data_readiness(db_path=sql_db, history_db_path=duck_db)
+
+    for mod in (ui_common, ui_comp_readiness, app_mod):
+        monkeypatch.setattr(mod, "cached_data_readiness", _counted_readiness)
+
+    # 1. Complete data: global readiness is ready, 688001 triggers alert (count == 1)
+    dummy_st.session_state["nav_workspace"] = "📊 每日盘后复盘"
+    dummy_st.session_state["nav_subview_0"] = "anomaly"
+    readiness_calls.clear()
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    app_mod.main()
+    assert len(readiness_calls) == 1
+    assert len(dummy_st.dataframes) == 1
+    assert list(dummy_st.dataframes[0]["代码"].astype(str)) == ["688001"]
+    assert [m for k, m in dummy_st.messages if k in ("warning", "error")] == []
+
+    # 2. Delete ONLY target_td's STAR benchmark row (`sh000688`):
+    #    Real readiness stays `ready`, real scan has `has_index_data=True, scanned_stocks=1, alerts_df=empty`,
+    #    yet UI MUST NOT display `全市场暂无临近或触发严重异动`, and MUST identify missing `科创50(sh000688)`.
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute(
+            "DELETE FROM index_daily_bars WHERE index_code = 'sh000688' AND trade_date = ?",
+            [target_td],
+        )
+
+    raw_rep = evaluate_data_readiness(db_path=sql_db, history_db_path=duck_db)
+    raw_scan = scan_market_severe_anomalies(as_of_date=target_td, db_path=sql_db, history_db_path=duck_db)
+    assert raw_rep.get_hint("anomaly").status == "ready"
+    assert raw_scan.has_index_data is True
+    assert raw_scan.scanned_stocks == 1
+    assert raw_scan.alerts_df.empty
+
+    readiness_calls.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.dataframes.clear()
+    dummy_st.metrics.clear()
+    app_mod.main()
+
+    assert len(readiness_calls) == 1
+    assert not any(k == "success" and "全市场暂无" in m for k, m in dummy_st.messages)
+    assert any(k == "warning" and "科创50(sh000688)" in m for k, m in dummy_st.messages)
+    assert any(k == "caption" and "当前可计算样本中暂未发现" in m for k, m in dummy_st.messages)
+    assert "btn_refresh_bench_idx" in {b["key"] for b in dummy_st.buttons}
+    assert any(lbl == "前复权计算基准日" and val == ui_common.fmt_date(target_td) for lbl, val, _ in dummy_st.metrics)
+
+    # 3. Partial benchmark missing while another board (`600410` 沪主板) has a valid alert:
+    #    Warning names missing `科创50(sh000688)`, AND `600410`'s alert table, chart, data date & refresh button still render.
+    upsert_stock_meta(
+        pd.DataFrame(
+            [
+                {
+                    "code": "600410",
+                    "bs_code": "sh.600410",
+                    "name": "主板样本",
+                    "industry": "软件",
+                    "board": "MAIN",
+                    "limit_pct": 10.0,
+                }
+            ]
+        ),
+        db_path=duck_db,
+    )
+    upsert_daily_bars(_build_stock_bars("600410", spike_last_day=True), db_path=duck_db)
+
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.dataframes.clear()
+    dummy_st.figures.clear()
+    dummy_st.metrics.clear()
+    app_mod.main()
+
+    assert any(k == "warning" and "科创50(sh000688)" in m for k, m in dummy_st.messages)
+    assert len(dummy_st.dataframes) == 1
+    assert list(dummy_st.dataframes[0]["代码"].astype(str)) == ["600410"]
+    assert "数据日" in dummy_st.dataframes[0].columns
+    assert len(dummy_st.figures) == 1
+    assert "btn_refresh_bench_idx" in {b["key"] for b in dummy_st.buttons}
+    assert any(lbl == "前复权计算基准日" and val == ui_common.fmt_date(target_td) for lbl, val, _ in dummy_st.metrics)
+
+    # 4. Restore `sh000688` on target_td -> data is 100% complete again:
+    #    Check `only_today_zt` filter empty-result semantics (both when zt_pool is empty and when zt_pool has non-matching code)
+    upsert_index_daily_bars(
+        pd.DataFrame([{"trade_date": target_td, "index_code": "sh000688", "close": 1000.0, "pct_chg": 0.0}]),
+        db_path=duck_db,
+    )
+
+    dummy_st.session_state["anom_only_zt"] = True
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    app_mod.main()
+    assert dummy_st.dataframes == []
+    assert not any(k == "success" and "全市场暂无" in m for k, m in dummy_st.messages)
+    assert any(k == "info" and "仅看今日涨停/连板股" in m for k, m in dummy_st.messages)
+
+    with get_connection(sql_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO zt_pool (
+                trade_date, code, name, pct_chg, close_price, amount, float_mv, total_mv,
+                turnover_rate, seal_amount, first_seal_time, last_seal_time, bomb_count, limit_stat, lianban_count, industry
+            ) VALUES (?, '000158', '今日首板股', 10.0, 11.0, 1e8, 5e9, 5e9, 5.0, 5e7, '093500', '093500', 0, '1/1', 1, '软件')
+            """,
+            (target_td,),
+        )
+        conn.commit()
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    app_mod.main()
+    assert dummy_st.dataframes == []
+    assert not any(k == "success" and "全市场暂无" in m for k, m in dummy_st.messages)
+    assert any(k == "info" and "仅看今日涨停/连板股" in m and "2 只异动候选" in m for k, m in dummy_st.messages)
+    dummy_st.session_state["anom_only_zt"] = False
+
+    # 5. Quiet market across all 4 boards -> conservative calculable-sample notice, never `全市场暂无`
+    upsert_daily_bars(_build_stock_bars("688001", spike_last_day=False), db_path=duck_db)
+    upsert_daily_bars(_build_stock_bars("600410", spike_last_day=False), db_path=duck_db)
+    dummy_st.messages.clear()
+    app_mod.main()
+    assert [m for k, m in dummy_st.messages if k in ("warning", "error")] == []
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "info" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m for k, m in dummy_st.messages)
+
+    # 6. Round 2 P1-1a: 10 stocks × 40 days × 4 indices where ONLY `688001` (+15% × 4 days) alerts;
+    #    deleting ONLY `688001`'s target-date daily_bars row (9/10 >= 90%, readiness still `ready`) MUST NOT declare market-wide zero anomalies.
+    extra_codes = [f"600{101 + i:03d}" for i in range(8)]
+    upsert_stock_meta(
+        pd.DataFrame(
+            [
+                {"code": c, "bs_code": f"sh.{c}", "name": f"样本{c}", "industry": "软件", "board": "MAIN", "limit_pct": 10.0}
+                for c in extra_codes
+            ]
+        ),
+        db_path=duck_db,
+    )
+    upsert_daily_bars(_make_flat_bars(extra_codes, dates40), db_path=duck_db)
+
+    star_4d_rows: list[dict[str, Any]] = []
+    px = 10.0
+    for idx, td in enumerate(dates40):
+        pre = px
+        cls = round(pre * 1.15, 2) if idx >= len(dates40) - 4 else 10.0
+        star_4d_rows.append(
+            {
+                "trade_date": td,
+                "code": "688001",
+                "open": cls,
+                "high": cls,
+                "low": cls,
+                "close": cls,
+                "preclose": pre,
+                "volume": 400_000.0,
+                "amount": cls * 400_000.0,
+                "turnover": 5.0,
+                "pct_chg": round((cls / pre - 1.0) * 100.0, 2),
+                "is_st": 0,
+                "tradestatus": 1,
+            }
+        )
+        px = cls
+    star_4d_df = annotate_bars_limit_and_lianban(pd.DataFrame(star_4d_rows))
+    upsert_daily_bars(star_4d_df, db_path=duck_db)
+
+    full10_scan = scan_market_severe_anomalies(as_of_date=target_td, db_path=sql_db, history_db_path=duck_db)
+    assert full10_scan.scanned_stocks == 10
+    assert len(full10_scan.alerts_df) == 1
+
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars WHERE code = '688001' AND trade_date = ?", [target_td])
+    miss1_rep = evaluate_data_readiness(db_path=sql_db, history_db_path=duck_db)
+    miss1_scan = scan_market_severe_anomalies(as_of_date=target_td, db_path=sql_db, history_db_path=duck_db)
+    assert miss1_rep.get_hint("anomaly").status == "ready"
+    assert miss1_scan.scanned_stocks == 9
+    assert miss1_scan.alerts_df.empty
+
+    readiness_calls.clear()
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    app_mod.main()
+    assert len(readiness_calls) == 1
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "info" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m and "9 股" in m for k, m in dummy_st.messages)
+
+    # 7. Round 2 P1-1b: Mid-render DB update between scan (missing target-date sh000688 -> 0 alerts)
+    #    and coverage probe (sh000688 written back before probe runs) MUST detect fingerprint drift and never stitch false completion.
+    upsert_daily_bars(star_4d_df, db_path=duck_db)
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute("DELETE FROM index_daily_bars WHERE index_code = 'sh000688' AND trade_date = ?", [target_td])
+
+    orig_scan_fn = ui_tab_anomaly.cached_scan_severe_anomalies
+
+    def _scan_with_concurrent_index_restore(as_of, m10, m30, fp):
+        res = orig_scan_fn(as_of, m10, m30, fp)
+        upsert_index_daily_bars(
+            pd.DataFrame([{"trade_date": target_td, "index_code": "sh000688", "close": 1000.0, "pct_chg": 0.0}]),
+            db_path=duck_db,
+        )
+        return res
+
+    monkeypatch.setattr(ui_tab_anomaly, "cached_scan_severe_anomalies", _scan_with_concurrent_index_restore)
+    readiness_calls.clear()
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    app_mod.main()
+    monkeypatch.setattr(ui_tab_anomaly, "cached_scan_severe_anomalies", orig_scan_fn)
+
+    assert len(readiness_calls) == 1
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "caption" and "扫描期间发生更新" in m for k, m in dummy_st.messages)
+    assert any(k == "caption" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m for k, m in dummy_st.messages)
+
+    # 8. Round 3 P2-2: Coverage probe read failure (`probed=False`) with UNCHANGED DB fingerprint
+    #    MUST report `本次未能核实目标日数据覆盖` (NEVER `扫描期间发生更新`), keeping calculable alerts & conservative empty copy.
+    orig_cov_fn = ui_tab_anomaly._cached_target_anomaly_coverage
+    monkeypatch.setattr(
+        ui_tab_anomaly,
+        "_cached_target_anomaly_coverage",
+        lambda _as_of, _fp: {"probed": False, "target_date": target_td, "duckdb_max_date": ""},
+    )
+
+    # 8a. Calculable alert (`688001`) still renders alongside accurate unverified-coverage caption
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    dummy_st.figures.clear()
+    dummy_st.buttons.clear()
+    app_mod.main()
+    assert not any("扫描期间发生更新" in m for _, m in dummy_st.messages)
+    assert any(k == "caption" and "本次未能核实目标日数据覆盖" in m for k, m in dummy_st.messages)
+    assert len(dummy_st.dataframes) == 1
+    assert list(dummy_st.dataframes[0]["代码"].astype(str)) == ["688001"]
+    assert len(dummy_st.figures) == 1
+    assert "btn_refresh_bench_idx" in {b["key"] for b in dummy_st.buttons}
+
+    # 8b. Empty calculable sample under probe failure preserves conservative sample-scoped wording
+    upsert_daily_bars(_make_flat_bars(["688001"], dates40), db_path=duck_db)
+    dummy_st.messages.clear()
+    dummy_st.dataframes.clear()
+    app_mod.main()
+    monkeypatch.setattr(ui_tab_anomaly, "_cached_target_anomaly_coverage", orig_cov_fn)
+    assert dummy_st.dataframes == []
+    assert not any("扫描期间发生更新" in m for _, m in dummy_st.messages)
+    assert not any("全市场暂无" in m for _, m in dummy_st.messages)
+    assert any(k == "caption" and "本次未能核实目标日数据覆盖" in m for k, m in dummy_st.messages)
+    assert any(k == "caption" and "当前可计算样本中暂未发现达到阈值的非 ST 个股" in m for k, m in dummy_st.messages)
+
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def _make_flat_bars(codes: list[str], dates: list[str], *, close: float = 10.0) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "trade_date": td,
+                "code": c,
+                "open": close,
+                "high": round(close * 1.02, 2),
+                "low": round(close * 0.98, 2),
+                "close": close,
+                "preclose": close,
+                "volume": 200_000.0,
+                "amount": close * 200_000.0,
+                "turnover": 2.0,
+                "pct_chg": 0.0,
+                "is_st": 0,
+                "tradestatus": 1,
+            }
+            for td in dates
+            for c in codes
+        ]
+    )
+
+
+def test_phase4b_batch2_p1_2_kline_dialog_interior_and_out_of_window_gaps_vs_trailing_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1-2 & Round-2 P2-1B/P2-2 regression: deterministic clock, interior/out-of-window gaps,
+    checkpoint read OSError guard, and zero-checkpoint vs older-checkpoint trailing backfill."""
+    from src.history_store import (
+        get_history_connection,
+        load_sync_checkpoints,
+        update_sync_checkpoints,
+        upsert_daily_bars,
+        upsert_stock_meta,
+    )
+
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    # Single deterministic reference clock used across data generation, UI window checks, and assertions
+    pipe_end_dt = datetime(2026, 12, 14, 18, 0, 0)
+    monkeypatch.setattr(ui_stock_viewer, "_current_pipeline_end_dt", lambda: pipe_end_dt)
+
+    sql_db = tmp_path / "p1_2_market.db"
+    duck_db = tmp_path / "p1_2_history.duckdb"
+    log_dir = tmp_path / "logs"
+    init_db(sql_db)
+    init_history_db(duck_db)
+
+    cal40 = [d.strftime("%Y%m%d") for d in pd.bdate_range(end=pipe_end_dt.date(), periods=40)]
+    codes = [f"600{100 + i:03d}" for i in range(6)]
+    upsert_stock_meta(
+        pd.DataFrame(
+            [
+                {"code": c, "bs_code": f"sh.{c}", "name": f"测试股{i}", "industry": "软件", "board": "MAIN", "limit_pct": 10.0}
+                for i, c in enumerate(codes)
+            ]
+        ),
+        db_path=duck_db,
+    )
+    _seed_extra_eod_summaries(sql_db, cal40)
+
+    all_bars = _make_flat_bars(codes, cal40)
+    upsert_daily_bars(all_bars, db_path=duck_db)
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    submitted_pipelines: list[tuple[str, Any, dict[str, Any]]] = []
+    single_stock_syncs: list[str] = []
+    busy_state = {"running": False}
+    mgr = ui_common.get_sync_job_manager()
+    monkeypatch.setattr(mgr, "is_running", lambda: busy_state["running"])
+    monkeypatch.setattr(
+        mgr,
+        "submit_pipeline",
+        lambda title, opts, **kw: (submitted_pipelines.append((title, opts, kw)) or (True, SimpleNamespace(title=title))),
+    )
+    monkeypatch.setattr(
+        ui_stock_viewer,
+        "sync_single_stock_recent_bars",
+        lambda code, **kw: (single_stock_syncs.append(str(code)) or (8, cal40[-1])),
+    )
+
+    # --- 1. Historical cutoff with 11-day interior gap (`cal40[10..20]`) while latest snapshot (`cal40[-1]`)
+    #        and stock `sync_checkpoint`s are already at `cal40[-1]` -> MUST NOT show misleading 1-click button ---
+    interior_missing = cal40[10:21]  # 11 trading days > 7
+    hist_cutoff = cal40[22]
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute(
+            "DELETE FROM daily_bars WHERE trade_date >= ? AND trade_date <= ?",
+            [interior_missing[0], interior_missing[-1]],
+        )
+    update_sync_checkpoints([(c, cal40[-1], len(cal40)) for c in codes], db_path=duck_db)
+
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="内部断档测试")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    submitted_pipelines.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=hist_cutoff, bypass_proxy=True)
+
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert not any(sb["key"] == "dlg_gap_days" for sb in dummy_st.selectboxes)
+    assert submitted_pipelines == []
+    interior_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(interior_warnings) == 1
+    assert "历史内部日线断档 11 个交易日" in interior_warnings[0]
+    assert ui_common.fmt_date(interior_missing[0]) in interior_warnings[0]
+    assert ui_common.fmt_date(interior_missing[-1]) in interior_warnings[0]
+    assert "强力修补窗口内缺口 (忽略断点)" in interior_warnings[0]
+    assert f"dlg_sync_btn_{codes[0]}" in {b["key"] for b in dummy_st.buttons if b["key"]}
+
+    # --- 2. Historical missing range outside the 90-trading-day recent lookback window -> MUST NOT show 1-click button ---
+    old_sql = tmp_path / "p1_2_old_market.db"
+    old_duck = tmp_path / "p1_2_old_history.duckdb"
+    init_db(old_sql)
+    init_history_db(old_duck)
+    old_end = (pipe_end_dt - timedelta(days=175)).date()
+    cal_old = [d.strftime("%Y%m%d") for d in pd.bdate_range(end=old_end, periods=20)]
+    upsert_stock_meta(
+        pd.DataFrame(
+            [{"code": c, "bs_code": f"sh.{c}", "name": f"老样本{i}", "industry": "软件", "board": "MAIN", "limit_pct": 10.0} for i, c in enumerate(codes)]
+        ),
+        db_path=old_duck,
+    )
+    _seed_extra_eod_summaries(old_sql, cal_old)
+    upsert_daily_bars(_make_flat_bars(codes, cal_old[:5]), db_path=old_duck)
+    assert ui_stock_viewer._pipeline_lookback_covers_date(90, cal_old[5], pipe_end_dt=pipe_end_dt) is False
+
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, old_sql, old_duck, log_dir)
+    old_mgr = ui_common.get_sync_job_manager()
+    monkeypatch.setattr(old_mgr, "is_running", lambda: busy_state["running"])
+    monkeypatch.setattr(
+        old_mgr,
+        "submit_pipeline",
+        lambda title, opts, **kw: (submitted_pipelines.append((title, opts, kw)) or (True, SimpleNamespace(title=title))),
+    )
+
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="超窗口测试")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    submitted_pipelines.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal_old[-1], bypass_proxy=True)
+
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert submitted_pipelines == []
+    out_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(out_warnings) == 1
+    assert "超出近期快捷回溯范围" in out_warnings[0]
+    assert ui_common.fmt_date(cal_old[5]) in out_warnings[0]
+    assert "1–3 年完整回测底座" in out_warnings[0]
+
+    # --- 3. Checkpoint read failure (`OSError`) vs normal zero-checkpoint & older-checkpoint trailing backfill ---
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+    mgr = ui_common.get_sync_job_manager()
+    monkeypatch.setattr(mgr, "is_running", lambda: busy_state["running"])
+    monkeypatch.setattr(
+        mgr,
+        "submit_pipeline",
+        lambda title, opts, **kw: (submitted_pipelines.append((title, opts, kw)) or (True, SimpleNamespace(title=title))),
+    )
+
+    with get_history_connection(duck_db, read_only=False) as conn:
+        conn.execute("DELETE FROM daily_bars")
+        conn.execute("DELETE FROM sync_checkpoint")
+    upsert_daily_bars(all_bars[all_bars["trade_date"] <= cal40[-15]].copy(), db_path=duck_db)
+    earliest_trailing_missing = cal40[-14]  # 14 missing trading days
+
+    # 3a. Normal empty checkpoints (`{}`) -> legitimate recent trailing backfill IS allowed
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="无断点尾部断档")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    submitted_pipelines.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal40[-1], bypass_proxy=True)
+    assert "dlg_gap_submit" in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert len(submitted_pipelines) == 1
+
+    # 3b. Checkpoints already at `cal40[-1]` normally block shortcut; if `load_sync_checkpoints` raises OSError,
+    #     UI MUST NOT silently treat exception as `{}` or submit unconfirmed shortcut task, and MUST expose retry + Sync Center guidance.
+    update_sync_checkpoints([(c, cal40[-1], 40) for c in codes], db_path=duck_db)
+    orig_load_cps = ui_stock_viewer.load_sync_checkpoints
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="最新断点阻断")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    submitted_pipelines.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal40[-1], bypass_proxy=True)
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert submitted_pipelines == []
+
+    cp_state = {"fail": True, "calls": 0}
+
+    def _flaky_checkpoints(*_a, **_kw):
+        cp_state["calls"] += 1
+        if cp_state["fail"]:
+            raise OSError("checkpoint table locked")
+        return orig_load_cps(*_a, **_kw)
+
+    monkeypatch.setattr(ui_stock_viewer, "load_sync_checkpoints", _flaky_checkpoints)
+    update_sync_checkpoints([(c, cal40[-15], 26) for c in codes], db_path=duck_db)
+
+    # Initial open consumes `_kline_dialog_open` and shows unverified checkpoint warning + retry button
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="断点读取失败")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    submitted_pipelines.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    dummy_st.reruns.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal40[-1], bypass_proxy=True)
+    assert "_kline_dialog_open" not in dummy_st.session_state
+    assert cp_state["calls"] == 1
+    cp_err_btns = {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert "dlg_gap_submit" not in cp_err_btns
+    assert not any(sb["key"] == "dlg_gap_days" for sb in dummy_st.selectboxes)
+    assert "dlg_gap_retry_check" in cp_err_btns
+    assert submitted_pipelines == []
+    cp_err_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(cp_err_warnings) == 1
+    assert "无法读取本地同步断点状态" in cp_err_warnings[0]
+    assert "强力修补窗口内缺口 (忽略断点)" in cp_err_warnings[0]
+
+    # Retry Case A (persistent failure): clicking `dlg_gap_retry_check` triggers fragment-scoped rerun
+    # (keeping dialog open even though `_kline_dialog_open` was already consumed) and re-checks checkpoints
+    cache_ver_before = int(dummy_st.session_state.get("_data_cache_ver", 0))
+    dummy_st.clicked_keys = {"dlg_gap_retry_check"}
+    dummy_st.reruns.clear()
+    ui_stock_viewer._show_stock_kline_dialog(codes[0], cal40[-1], True)
+    assert dummy_st.reruns == ["fragment"]
+    assert int(dummy_st.session_state.get("_data_cache_ver", 0)) == cache_ver_before + 1
+    assert submitted_pipelines == []
+
+    # Execute the triggered fragment rerun while failure persists -> modal stays open, re-checks, still conservative
+    calls_before_rerun = cp_state["calls"]
+    dummy_st.clicked_keys.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer._show_stock_kline_dialog(codes[0], cal40[-1], True)
+    assert cp_state["calls"] == calls_before_rerun + 1
+    assert "dlg_gap_retry_check" in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert any(k == "warning" and "无法读取本地同步断点状态" in m for k, m in dummy_st.messages)
+    assert submitted_pipelines == []
+
+    # Retry Case B (recovery succeeds after cache bump): clicking `dlg_gap_retry_check` triggers fragment rerun,
+    # re-reads recovered checkpoints inside open dialog, and exposes actionable backfill controls without auto-submitting
+    dummy_st.clicked_keys = {"dlg_gap_retry_check"}
+    dummy_st.reruns.clear()
+    ui_stock_viewer._show_stock_kline_dialog(codes[0], cal40[-1], True)
+    assert dummy_st.reruns == ["fragment"]
+    cp_state["fail"] = False
+    calls_before_rec = cp_state["calls"]
+    dummy_st.clicked_keys.clear()
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    ui_stock_viewer._show_stock_kline_dialog(codes[0], cal40[-1], True)
+    assert cp_state["calls"] == calls_before_rec + 1
+    assert not any("无法读取本地同步断点状态" in m for _, m in dummy_st.messages)
+    assert "dlg_gap_submit" in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert any(sb["key"] == "dlg_gap_days" for sb in dummy_st.selectboxes)
+    assert submitted_pipelines == []
+
+    # Retry Case C (defensive fallback when fragment-scoped rerun is unavailable during a full-script context):
+    # restores `_kline_dialog_open=True` before app rerun so `render_active_kline_dialog` keeps modal open & re-checks
+    from streamlit.errors import StreamlitInvalidLayoutContextError
+
+    cp_state["fail"] = True
+    orig_dummy_rerun = dummy_st.rerun
+
+    def _fallback_rerun(scope: str = "app", *a, **kw):
+        if scope == "fragment":
+            raise StreamlitInvalidLayoutContextError("not in fragment rerun")
+        orig_dummy_rerun(scope, *a, **kw)
+
+    monkeypatch.setattr(dummy_st, "rerun", _fallback_rerun)
+    dummy_st.clicked_keys = {"dlg_gap_retry_check"}
+    dummy_st.reruns.clear()
+    ui_stock_viewer._show_stock_kline_dialog(codes[0], cal40[-1], True)
+    assert dummy_st.reruns == ["app"]
+    assert dummy_st.session_state.get("_kline_dialog_open") is True
+    cp_state["fail"] = False
+    dummy_st.clicked_keys.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal40[-1], bypass_proxy=True)
+    assert "dlg_gap_submit" in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert submitted_pipelines == []
+    monkeypatch.setattr(dummy_st, "rerun", orig_dummy_rerun)
+    monkeypatch.setattr(ui_stock_viewer, "load_sync_checkpoints", orig_load_cps)
+
+    # 3c. Ordinary recent trailing gap with checkpoints at `cal40[-15]`: submitted lookback covers missing range
+    update_sync_checkpoints([(c, cal40[-15], 26) for c in codes], db_path=duck_db)
+    dummy_st.session_state["dlg_gap_days"] = 5
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="尾部断档测试")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    submitted_pipelines.clear()
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal40[-1], bypass_proxy=True)
+
+    assert len(submitted_pipelines) == 1
+    _, sub_opts, sub_kw = submitted_pipelines[0]
+    assert sub_opts.history_mode == "recent_n_days"
+    assert sub_opts.history_repair_gaps is False
+    assert sub_opts.sync_eod is False
+    assert sub_kw["trigger_source"] == "dlg_gap_backfill"
+
+    lb_submitted = int(sub_opts.history_lookback_days)
+    cal_span_submitted = max(lb_submitted, int(round(lb_submitted * 1.55)) + 5)
+    baostock_win_start_ymd = (pipe_end_dt - timedelta(days=cal_span_submitted)).strftime("%Y%m%d")
+    assert baostock_win_start_ymd <= earliest_trailing_missing
+    assert lb_submitted >= len(pd.bdate_range(earliest_trailing_missing, pipe_end_dt.strftime("%Y%m%d")))
+    dlg_sb = next(sb for sb in dummy_st.selectboxes if sb["key"] == "dlg_gap_days")
+    assert all(
+        ui_stock_viewer._pipeline_lookback_covers_date(opt, earliest_trailing_missing, pipe_end_dt=pipe_end_dt)
+        for opt in dlg_sb["options"]
+    )
+    cps_now = load_sync_checkpoints(db_path=duck_db)
+    pipe_end_ymd = pipe_end_dt.strftime("%Y%m%d")
+    assert all(cp < pipe_end_ymd for cp in cps_now.values())
+    assert all(
+        (datetime.strptime(cp, "%Y%m%d") - timedelta(days=20)).strftime("%Y%m%d") <= earliest_trailing_missing
+        for cp in cps_now.values()
+    )
+
+    # Busy-task lock prevents duplicate submission
+    busy_state["running"] = True
+    submitted_pipelines.clear()
+    ui_stock_viewer.request_stock_kline_dialog(codes[0], source="忙碌测试")
+    dummy_st.clicked_keys = {"dlg_gap_submit"}
+    dummy_st.buttons.clear()
+    dummy_st.selectboxes.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal40[-1], bypass_proxy=True)
+    assert any(sb["key"] == "dlg_gap_days" and sb["disabled"] is True for sb in dummy_st.selectboxes)
+    assert any(b["key"] == "dlg_gap_submit" and b["disabled"] is True for b in dummy_st.buttons)
+    assert submitted_pipelines == []
+
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_phase4b_batch2_p2_1_sparse_bars_empty_bulk_max_historical_cutoffs_and_cold_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P2-1 & Round-2 P2-1A/P2-2 regression: when `bulk_max_date` is empty due to sparse stock coverage (<50% universe),
+    BOTH historical cutoffs (0, 3, 7, 8 days) AND current-date views (3, 7, 8 days) apply unified thresholds while preserving true 0-stock cold start."""
+    from src.history_store import upsert_daily_bars, upsert_stock_meta
+    from src.history_sync import detect_daily_bars_gap
+
+    real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
+    real_duck_before = _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH))
+
+    pipe_end_dt = datetime(2026, 12, 14, 18, 0, 0)
+    monkeypatch.setattr(ui_stock_viewer, "_current_pipeline_end_dt", lambda: pipe_end_dt)
+
+    sql_db = tmp_path / "p2_1_market.db"
+    duck_db = tmp_path / "p2_1_history.duckdb"
+    log_dir = tmp_path / "logs"
+    init_db(sql_db)
+    init_history_db(duck_db)
+
+    cal13 = [d.strftime("%Y%m%d") for d in pd.bdate_range(end=pipe_end_dt.date(), periods=13)]
+    before_all_td = cal13[0]
+    cal12 = cal13[1:]  # 12 consecutive known trading days
+
+    # 20 stocks in universe (`bulk_threshold = 10`), only 2 sparse stocks have daily_bars -> `bulk_max_date == ""`
+    codes20 = [f"002{100 + i:03d}" for i in range(20)]
+    meta20_df = pd.DataFrame(
+        [
+            {"code": c, "bs_code": f"sz.{c}", "name": f"稀疏股{i}", "industry": "电子", "board": "MAIN", "limit_pct": 10.0}
+            for i, c in enumerate(codes20)
+        ]
+    )
+    upsert_stock_meta(meta20_df, db_path=duck_db)
+    _seed_extra_eod_summaries(sql_db, cal12)
+    upsert_daily_bars(_make_flat_bars(codes20[:2], cal12, close=12.0), db_path=duck_db)
+
+    raw_gap = detect_daily_bars_gap(db_path=duck_db, market_db_path=sql_db, allow_network_calendar=False)
+    assert raw_gap.bulk_max_date == ""
+    assert raw_gap.daily_bar_stock_count == 2
+    assert raw_gap.gap_trading_days == 12
+    assert raw_gap.missing_dates == cal12
+
+    dummy_st = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    # 1. Historical cutoff earlier than all known missing dates (`0` known missing days):
+    s0 = ui_stock_viewer._scope_gap_status_to_as_of(raw_gap, before_all_td)
+    assert s0.gap_trading_days == 0
+    assert s0.missing_dates == []
+    assert s0.needs_manual_backfill is False
+    assert s0.today_covered is False
+    assert s0.strategy_tier == "coverage_unknown"
+
+    ui_stock_viewer.request_stock_kline_dialog(codes20[0], source="稀疏0天边界")
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=before_all_td, bypass_proxy=True)
+    assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+    assert not any(k == "warning" for k, _ in dummy_st.messages)
+    assert any(k == "caption" and "历史覆盖状态未知（未确认完整覆盖）" in m for k, m in dummy_st.messages)
+
+    # 2. Historical cutoffs with `3` and `7` missing days (<= 7 manual backfill threshold):
+    for expected_days, cutoff_td in ((3, cal12[2]), (7, cal12[6])):
+        sc = ui_stock_viewer._scope_gap_status_to_as_of(raw_gap, cutoff_td)
+        assert sc.gap_trading_days == expected_days
+        assert sc.missing_dates == cal12[:expected_days]
+        assert sc.needs_manual_backfill is False
+        assert sc.today_covered is False
+        assert sc.strategy_tier == "sparse_short_gap"
+
+        ui_stock_viewer.request_stock_kline_dialog(codes20[0], source=f"稀疏{expected_days}天边界")
+        dummy_st.messages.clear()
+        dummy_st.buttons.clear()
+        ui_stock_viewer.render_active_kline_dialog(as_of_date=cutoff_td, bypass_proxy=True)
+        assert "dlg_gap_submit" not in {b["key"] for b in dummy_st.buttons if b["key"]}
+        assert not any(k == "warning" for k, _ in dummy_st.messages)
+        assert any(
+            k == "caption" and "覆盖稀疏" in m and f"{expected_days} 个交易日" in m
+            for k, m in dummy_st.messages
+        )
+
+    # 3. Historical cutoff with `8` missing days (> 7 manual backfill threshold):
+    s8 = ui_stock_viewer._scope_gap_status_to_as_of(raw_gap, cal12[7])
+    assert s8.gap_trading_days == 8
+    assert s8.missing_dates == cal12[:8]
+    assert s8.needs_manual_backfill is True
+    assert s8.today_covered is False
+    assert s8.strategy_tier == "sparse_backfill"
+
+    ui_stock_viewer.request_stock_kline_dialog(codes20[0], source="稀疏8天边界")
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal12[7], bypass_proxy=True)
+    assert "dlg_gap_submit" in {b["key"] for b in dummy_st.buttons if b["key"]}
+    s8_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(s8_warnings) == 1
+    assert "覆盖稀疏" in s8_warnings[0]
+    assert "8 个交易日" in s8_warnings[0]
+    assert "尚未初始化" not in s8_warnings[0]
+
+    # 4. Round 2 P2-1A: Current-date (`as_of_date == raw_gap.target_date`) sparse coverage at 3, 7, and 8 trading days
+    for cur_days in (3, 7, 8):
+        cur_sql = tmp_path / f"p2_1_cur_{cur_days}_market.db"
+        cur_duck = tmp_path / f"p2_1_cur_{cur_days}_history.duckdb"
+        init_db(cur_sql)
+        init_history_db(cur_duck)
+        cur_cal = cal12[-cur_days:]
+        upsert_stock_meta(meta20_df, db_path=cur_duck)
+        _seed_extra_eod_summaries(cur_sql, cur_cal)
+        upsert_daily_bars(_make_flat_bars(codes20[:2], cur_cal, close=12.0), db_path=cur_duck)
+
+        _wire_ui_to_temp_dbs(monkeypatch, dummy_st, cur_sql, cur_duck, log_dir)
+        cur_raw = detect_daily_bars_gap(db_path=cur_duck, market_db_path=cur_sql, allow_network_calendar=False)
+        assert cur_raw.bulk_max_date == ""
+        assert cur_raw.target_date == cur_cal[-1]
+        assert cur_raw.gap_trading_days == cur_days
+
+        ui_stock_viewer.request_stock_kline_dialog(codes20[0], source=f"当前日稀疏{cur_days}天")
+        dummy_st.messages.clear()
+        dummy_st.buttons.clear()
+        ui_stock_viewer.render_active_kline_dialog(as_of_date=cur_cal[-1], bypass_proxy=True)
+        cur_btn_keys = {b["key"] for b in dummy_st.buttons if b["key"]}
+        if cur_days <= 7:
+            assert "dlg_gap_submit" not in cur_btn_keys
+            assert not any(k == "warning" for k, _ in dummy_st.messages)
+            assert not any("超 7 天" in m for _, m in dummy_st.messages)
+            assert any(k == "caption" and "覆盖稀疏" in m and f"{cur_days} 个交易日" in m for k, m in dummy_st.messages)
+        else:
+            assert "dlg_gap_submit" in cur_btn_keys
+            cur_warns = [m for k, m in dummy_st.messages if k == "warning"]
+            assert len(cur_warns) == 1
+            assert "覆盖稀疏" in cur_warns[0]
+            assert "8 个交易日" in cur_warns[0]
+            assert "尚未初始化" not in cur_warns[0]
+
+    # 5. True cold-start initialization at current date (`daily_bar_stock_count == 0`, 1 EOD day) retains valid init guidance
+    cold_sql = tmp_path / "p2_1_cold_market.db"
+    cold_duck = tmp_path / "p2_1_cold_history.duckdb"
+    init_db(cold_sql)
+    init_history_db(cold_duck)
+    _seed_extra_eod_summaries(cold_sql, [cal12[-1]])
+    _wire_ui_to_temp_dbs(monkeypatch, dummy_st, cold_sql, cold_duck, log_dir)
+
+    ui_stock_viewer.request_stock_kline_dialog("600410", source="冷启动当前日")
+    dummy_st.messages.clear()
+    dummy_st.buttons.clear()
+    ui_stock_viewer.render_active_kline_dialog(as_of_date=cal12[-1], bypass_proxy=True)
+    assert "dlg_gap_submit" in {b["key"] for b in dummy_st.buttons if b["key"]}
+    cold_warnings = [m for k, m in dummy_st.messages if k == "warning"]
+    assert len(cold_warnings) == 1
+    assert "尚未初始化" in cold_warnings[0]
+
+    assert _file_stat_sig(Path(DEFAULT_DB_PATH)) == real_sql_before
+    assert _file_stat_sig(Path(DEFAULT_HISTORY_DB_PATH)) == real_duck_before
+
+
+def test_phase4b_batch2_p2_2_future_system_date_determinism(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P2-2 regression: verify Batch 2 K-line dialog window tests remain deterministic when system date is 2027-01-18."""
+    import datetime as dt_mod
+    import src.history_sync as history_sync_mod
+
+    class _FutureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 18, 18, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(dt_mod, "datetime", _FutureDateTime)
+    monkeypatch.setattr(ui_stock_viewer, "datetime", _FutureDateTime)
+    monkeypatch.setattr(history_sync_mod, "datetime", _FutureDateTime)
+    assert ui_stock_viewer._current_pipeline_end_dt() == _FutureDateTime(2027, 1, 18, 18, 0, 0)
+
+    test_phase4b_batch2_kline_dialog_market_gap_single_stock_historical_and_zero_full_read(
+        tmp_path / "fut_dlg", monkeypatch
+    )
+    test_phase4b_batch2_p1_2_kline_dialog_interior_and_out_of_window_gaps_vs_trailing_backfill(
+        tmp_path / "fut_p1_2", monkeypatch
+    )
+    test_phase4b_batch2_p2_1_sparse_bars_empty_bulk_max_historical_cutoffs_and_cold_start(
+        tmp_path / "fut_p2_1", monkeypatch
+    )
