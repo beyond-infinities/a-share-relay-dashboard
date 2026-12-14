@@ -1,31 +1,23 @@
 ---
 name: diff-review-workflow
 description: >-
-  Use before committing medium-to-large changes (L2/L3, after brief user confirmation)
-  or whenever the user explicitly requests a diff/code review. Runs isolated, zero-bias
-  parallel reviewers via `run_workflow` with dynamic lens selection, hybrid model tiering
-  (`inherit` for deep logic/concurrency/contracts, `flash` for hygiene/privacy), and
-  strict compact JSON output to prevent main-session attention dilution.
+  Use for L2/L3 candidate sign-off or explicit diff/code reviews. Coordinate
+  independent read-only review via native Codex agents, Antigravity run_workflow,
+  or an explicitly assigned cross-model reviewer. Reuse verified results.
 ---
 
 # Independent Parallel Diff Review Workflow
 
 ## 1. Trigger & Confirmation Discipline
 
-- **Default Gate (L2 / L3 changes: ≥ 4 files or core logic / schema / concurrency / multi-page UI)**:
-  - Before committing or declaring done, briefly tell the user you plan to run `diff-review-workflow`, list the **selected reviewer lenses and model tiers** (typically 2–3 lenses), and **wait for user confirmation** before launching.
-- **Explicit User Command** (e.g. "审一下 diff", "跑并行 review", "快速审 diff", "全量深度审 diff"):
-  - Run immediately without extra confirmation.
-- **Model Tier Modes**:
-  - **Default (Hybrid)**: Deep lenses (`A`/`B`/`C`) use `"inherit"`; mechanical hygiene lens (`D`) uses `"flash"`.
-  - **Fast override** (user asks for quick review): All active lenses use `"flash"`.
-  - **Deep override** (user asks for full deep review): All active lenses use `"inherit"`.
+- The writer follows [AI_COLLABORATION.md](../../../docs/AI_COLLABORATION.md) §§1–2 for roles, authorization and review reuse. Announce the selected lenses and reviewer arrangement. Proceed with standing or explicit authorization, otherwise ask once before launching.
+- An assigned reviewer inspects the candidate directly, returns findings and stops. Only the writer coordinates agents, changes files and performs final verification.
 
 ## 2. Step 1 — Inspect Diff Scope & Dynamically Select Lenses
 
-Run `git status --short` and `git diff --stat` (include staged changes via `git diff --cached --stat`; pass `-c safe.directory=<REPO_ROOT>` from `config.local.toml` if needed). If the working tree is clean and the user asks to review the last commit, target `HEAD~1..HEAD`.
+Identify the requested baseline and candidate. For pending work use `git status --short -uall`, `git diff` and `git diff --cached`. Inspect in-scope new files directly. For a proposed commit review the staged content, including any differences from the working tree. For a committed change use the requested range (last commit: `HEAD~1..HEAD`). Exclude private files and unrelated work.
 
-Activate **only** the lenses whose paths appear in the diff (avoid launching idle reviewers):
+Select lenses by affected behavior. Include D and group related checks to avoid redundant reads. The model column applies to Antigravity.
 
 | Lens ID | Trigger Paths | Default Model | Focus Checklist |
 | :--- | :--- | :--- | :--- |
@@ -34,7 +26,23 @@ Activate **only** the lenses whose paths appear in the diff (avoid launching idl
 | **C · Contracts & Compatibility** | `src/migrations.py`, `src/storage/*`, `src/db.py`, `src/history_store.py`, `ui/tab_market.py`, `@dataclass` models, public function signatures, `docs/DATA_CONTRACTS.md` | `inherit` | Class A/B/C schema compatibility (zero loss of `daily_summary.notes`, `trade_executions`, `trade_round_trips` tags, `CUSTOM_*` themes); facade re-export compatibility; `docs/DATA_CONTRACTS.md` & Changelog sync; `JobLogRecord` secret masking. |
 | **D · Hygiene, Tests & Privacy** | **Always active** | `flash` | Dead imports, unused locals, stale variables; missing edge-case or empty-state unit tests; `WORKSPACE_NAV` / `PAGE_TOC_MAP` / `render_section_anchor` sync; zero hardcoded local drive paths, proxy ports, webhook URLs, or personal DB stats in tracked files. |
 
-## 3. Step 2 — Run Isolated Parallel Reviewers via `run_workflow`
+## 3. Step 2 — Choose one independent review path
+
+Give reviewers the goal, acceptance criteria, baseline, candidate paths (including new files), relevant contracts, test evidence and assigned checks. Keep the candidate stable during review. Reviewers inspect the actual diff and callers, and report missing evidence when coverage is incomplete.
+
+### Codex
+
+Use a fresh native subagent with an independent context for each distinct assignment. Prefer a read-only sandbox where available. Explicitly require read-only work, no edits, staging, commits, external calls or writes to real databases. One agent may cover several lenses. Use the available model configuration. Wait for results and verify coverage before sign-off.
+
+Return a compact verdict (`通过`, `有阻塞`, `证据不足`) and up to three prioritized findings with severity, path/line, trigger, impact and verification method. If no independent agent is available, hand off the pending review per the collaboration agreement.
+
+### User-assigned cross-model review
+
+Use the handoff in §3 of the collaboration agreement. Reuse a qualifying review on the same candidate, then proceed to triage.
+
+### Antigravity
+
+Announce model tiers. Default to `inherit` for A/B/C and `flash` for D. Use all `flash` for a requested fast review or all `inherit` for a deep review.
 
 Read the builtin `run-workflow` skill before invoking `run_workflow`. Write a small script (in the conversation scratch directory or inline) that collects the diff directly inside Python (keeping raw diff text out of the main conversation) and fans out via `parallel(...)`:
 
@@ -48,7 +56,7 @@ REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
         "lens": {"type": "string"},
-        "verdict": {"type": "string", "enum": ["pass", "issues_found"]},
+        "verdict": {"type": "string", "enum": ["pass", "issues_found", "insufficient_evidence"]},
         "findings": {
             "type": "array",
             "items": {
@@ -84,7 +92,8 @@ results = await parallel(
             f"You are an independent read-only code reviewer for lens: {item[0]}.\n"
             f"Checklist: {item[2]}\n"
             "Rules: Do NOT edit files. Inspect changed files via read_file if context is needed. "
-            "Report ONLY concrete, verified defects in the diff (max 8 findings; 1 concise sentence each). "
+            "Report up to 3 verified defects with trigger, impact and verification. "
+            "Use insufficient_evidence if you cannot inspect the candidate. "
             "Ignore pure formatting preferences. Return strict JSON via finish.\n\n"
             f"Changed files:\n{changed_files_str}\n\nDiff:\n{diff_text}"
         ),
@@ -99,11 +108,11 @@ for r in results:
 print(results)
 ```
 
-> **Tip**: Because `parallel()` cancels siblings if any single agent fails to call `finish`, keep the JSON schema flat and instruct reviewers to always call `finish` even when `findings` is empty (`verdict="pass"`).
+> Always call `finish`, including when findings are empty. Use `pass` only after checking the assigned scope.
 
 ## 4. Step 3 — Triage, Fix & Final Verification
 
-1. Merge and deduplicate findings into a concise severity-ordered summary (`blocker` → `major` → `minor`) for the user.
+1. The writer records the review source, remaining evidence gaps and up to three highest-impact findings (`blocker` → `major` → `minor`). Keep incomplete reviews pending.
 2. Verify each reported finding against actual code (discard false positives explicitly).
 3. Fix all verified `blocker` and `major` items (confirming first if any fix alters contracts or user-facing scope).
 4. Re-run syntax checks (`py_compile`) and the full offline test suite:

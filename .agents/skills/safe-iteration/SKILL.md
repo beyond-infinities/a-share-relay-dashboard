@@ -19,13 +19,14 @@ Before reading broad areas of the codebase:
 3. If the task crosses both deep backend engine changes and broad multi-page UI wiring / real-DB calibration, **split upfront** into:
    - **Session A**: core engine + schema/contracts + unit tests;
    - **Session B**: UI wiring + smoke/E2E tests + real-DB spot-check + living docs.
-4. **Never chain a new phase** into an already-heavy session. Reserve `/compact` only as an emergency valve when one tiny step remains, never as a substitute for splitting sessions.
+4. **Never chain a new phase** into an already-heavy session. Use a fresh chat and the Stage 4 handoff for the next phase.
 
-## Stage 1 — Explorer Isolation (`research` Subagent)
+## Stage 1 — Read-Only Exploration
 
-When you need to map call chains, locate usages across > 3 files, or audit multi-page UI states, delegate exploration to a read-only `research` subagent via `invoke_subagent(TypeName="research", ...)` instead of reading everything into the main context:
+For call chains across > 3 files or multi-page UI states, delegate targeted exploration. Follow [AI_COLLABORATION.md](../../../docs/AI_COLLABORATION.md) §§1–2 for roles and authorization.
 
-- **Model choice**: Use `Model="flash"` for straightforward file/symbol/caller discovery; use `Model="inherit"` for complex state-machine or refactoring impact analysis.
+- **Codex**: Use a native subagent with a scoped, read-only assignment. Give it the goal, relevant paths and output limits. If unavailable, the writer may do targeted reads directly. Reserve independent review for a fresh agent.
+- **Antigravity**: Use `invoke_subagent(TypeName="research", ...)`, with `Model="flash"` for discovery and `Model="inherit"` for complex state machines or impact analysis.
 - **Mandatory Explorer Output Contract** (include in the subagent prompt so the return value never bloats the main session):
   - **Hard cap**: ≤ 40 lines total, zero raw source dumps.
   - **Required 4 sections**:
@@ -34,12 +35,12 @@ When you need to map call chains, locate usages across > 3 files, or audit multi
     3. **Existing test coverage**: test files and fixtures to extend or keep green.
     4. **Risks & edge cases**: ≤ 5 concrete bullets (e.g., `PITFALLS.md` traps, locks, empty-state paths).
 
-> Skip Explorer delegation for localized 1–2 file reads where direct targeted `read_file` is faster.
+> For localized reads, inspect the relevant files directly.
 
 ## Stage 2 — Planner Alignment (Externalize State)
 
 - Ground the change list in the Explorer report + `docs/DATA_CONTRACTS.md` + `docs/PITFALLS.md`.
-- For ambiguous or multi-decision designs, recommend `/plan` or `/grill-me` before coding, or persist the agreed split/plan into `docs/NEXT_STAGE_PLAN.md` (or a plan artifact) so downstream sessions start with zero context loss.
+- State scope, acceptance criteria and verification plan. For high-risk work, obtain the counterexamples required by the collaboration agreement before coding. Resolve new business definitions with the user. Use a short in-chat plan or Antigravity's `/plan` or `/grill-me` where available.
 
 ## Stage 3 — Focused Coder Loop (Low-Noise Discipline)
 
@@ -53,9 +54,10 @@ When you need to map call chains, locate usages across > 3 files, or audit multi
 
 ## Stage 4 — Independent Reviewer Gate & Cross-Session Handoff
 
-1. **Independent Diff Review**: Before committing L2/L3 work, propose running `diff-review-workflow` (listing active lenses & model tiers) and execute once the user confirms. Fix all verified `blocker`/`major` issues.
-2. **Full Verification**: Run `py_compile`, `python -m src.config`, and full `pytest -v` (0 errors, 0 warnings); update `docs/DATA_CONTRACTS.md` / living docs per `.agents/rules/iteration-discipline.md`.
-3. **Structured Handoff** (whenever pausing or handing off between split sessions, e.g. 3A → 3B):
+1. **Prepare the candidate**: Include required updates to `docs/DATA_CONTRACTS.md` and living docs per `.agents/rules/iteration-discipline.md`. Identify all changed and new files in scope.
+2. **Independent Diff Review**: Apply [diff-review-workflow](../diff-review-workflow/SKILL.md) to the L2/L3 candidate using the current client's review path. The writer verifies findings and fixes confirmed blockers and major issues.
+3. **Full Verification**: Run `py_compile` on changed Python modules, `python -m src.config`, and full `pytest -v` (0 errors, 0 warnings). If files change after review, verify the affected behavior and obtain focused review of the delta, including any late documentation changes.
+4. **Structured Handoff** (whenever pausing or handing off between split sessions, e.g. 3A → 3B):
    - Write machine-local checkpoint details strictly into gitignored `STATUS.local.md` (and public progress into `STATUS.md` / plan docs when appropriate) using this compact 5-line block:
      ```markdown
      ### Session Handoff (<Stage>, YYYY-MM-DD)

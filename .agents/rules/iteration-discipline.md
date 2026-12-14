@@ -26,10 +26,12 @@ To prevent context compression degradation or context-window overflow during lar
 3. **Never Chain a New Phase into a Heavy Session**: After completing a substantial phase or large refactor, wrap up verification, handoff/commit, and **start the next phase in a fresh independent session** instead of continuing in the same context.
 4. **Structured Cross-Session Handoff**: When pausing or handing off between sessions, record exact `HEAD` commit, remaining scope, and verification checklist in gitignored `STATUS.local.md` (and public progress in `STATUS.md` / stage plan docs) so the next session starts cleanly with zero lost context.
 5. **Automatic Dev-Iteration Routing & Pre-Commit Diff Review (Always-On Default)**: On **every** new feature, refactor, phase milestone, or multi-file coding task — **without waiting for the user to mention any skill** — classify the task tier on Turn 1 *before* reading broad files into the main context (when scope is uncertain, default to `L2` and only downgrade to `L1` if clearly ≤ 3 localized files):
-   - **L1 (≤ 3 files, localized fix)**: Execute directly in a single session.
-   - **L2 (4–10 files, single-layer slice e.g. Phase 3A/3B)**: **MUST auto-read and follow `.agents/skills/safe-iteration/SKILL.md`** (`research` Explorer ≤ 40-line report, low-noise `-q --tb=short` iterative tests). **Before committing or wrapping up, proactively propose running `diff-review-workflow` (stating the planned lenses & hybrid model tiers) and wait for user confirmation before executing**; run immediately if the user explicitly requests it.
-   - **L3 (> 10 files or cross-layer engine + multi-page UI)**: Same as L2 plus mandatory upfront Session A/B split and structured handoff.
-   - **L4 (cross-architecture parallel rewrite)**: User-initiated `/teamwork` (Swarm).
+   - **L1 (≤ 3 files, localized, low risk)**: Execute directly and verify in one session.
+   - **L2 (4–10 files, single-layer feature, or smaller non-local change)**: Follow [safe-iteration](../skills/safe-iteration/SKILL.md) and run [diff-review-workflow](../skills/diff-review-workflow/SKILL.md) on the candidate before sign-off. Use the client’s native read-only agents and the existing authorization in [AI_COLLABORATION.md](../../docs/AI_COLLABORATION.md) §§1–2. Announce the review scope and request confirmation only when authorization is missing.
+   - **L3 (> 10 files, cross-layer work or high risk regardless of size)**: Same as L2 plus upfront stage split, pre-implementation counterexamples for sensitive changes per §2 of the collaboration agreement, and structured handoff.
+   - **L4 (cross-architecture parallel rewrite)**: Only on explicit user request. Use Antigravity's `/teamwork` where available. In Codex, agree on isolated workstreams and integration order first.
+
+   Apply this routing to the primary writer. A delegated explorer or reviewer stays read-only and reports back without starting another iteration.
 
 ## 3. Tiered Living-Document Maintenance (Automatic Before Every Milestone Commit)
 

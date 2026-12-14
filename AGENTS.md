@@ -2,6 +2,12 @@
 
 本仓库 (`a-share-relay-dashboard`) 是一个基于 **GNU GPL-3.0-or-later** 开源协议的纯 Python 本地 A 股短线量化复盘 Web App（聚焦**连板接力 / 情绪周期 / 多标签现代题材 / 交割单归因 / 3年全市场回测 / 龙头雷达 / 严重异动监管**），计划长期持续迭代。
 
+## 新任务启动
+
+1. 先读 [协作约定第 1、2 节](docs/AI_COLLABORATION.md)，确认当前主写、复核方式和本次用户指定的角色。只读探索或复核任务按分配的范围执行，由主写统一修改文件。
+2. 执行本地命令前按第 2 节检查本机配置。核对分支、HEAD 和工作区状态（含暂存及未跟踪文件），结合 `STATUS.md` 与相关阶段交接确定起点，保留已有改动。交接基线与 HEAD 不一致时，先核对提交历史、相关差异和当前实现，再确定剩余范围。
+3. Codex 主动读取 `.agents/rules/*.md`，Antigravity 使用已注入的 `always_on` 规则，缺失时补读。主写在大范围探索前按[迭代规则](.agents/rules/iteration-discipline.md)分级，简述范围与验收条件，按需加载技能。每个聊天聚焦一个可验收阶段。
+
 ## 1. 核心上下文入口（新会话优先按需阅读）
 
 - **当前项目状态与待办**：[STATUS.md](STATUS.md)（每次新迭代前优先阅读，掌握当前版本、模块清单与挂起需求；如本机存在被 `.gitignore` 忽略的 `STATUS.local.md`，可一并读取当前机器实库快照）
@@ -11,8 +17,8 @@
 - **历史踩坑与排雷百科**：[docs/PITFALLS.md](docs/PITFALLS.md)（改动爬虫、并发、DuckDB、Plotly、Streamlit 或 PowerShell 命令前必查）
 - **中长期演进规划**：[docs/ROADMAP.md](docs/ROADMAP.md)
 - **详细技术架构与版本日志**：[docs/DEVELOPER_CONTEXT.md](docs/DEVELOPER_CONTEXT.md)
-- **Gemini 与 Codex 协作约定**：[docs/AI_COLLABORATION.md](docs/AI_COLLABORATION.md)（多模型任务的主写分工、独立复核、验收与交接入口；满足本约定的一次跨模型复核计入现有 `diff-review-workflow`）
-- **专题规则与工作流技能**：`.agents/rules/*.md`（Antigravity 通过 `trigger: always_on` 自动注入；其他不支持自动发现的 Agent 应主动阅读）与 `.agents/skills/*/SKILL.md`
+- **协作、复核与交接**：[docs/AI_COLLABORATION.md](docs/AI_COLLABORATION.md)
+- **专题规则与工作流技能**：`.agents/rules/*.md` 与 `.agents/skills/*/SKILL.md`
 
 ## 2. 本机配置与状态消费协议（Agent / Gemini / 脚本必读）
 
