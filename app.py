@@ -8,6 +8,7 @@ sync with non-disruptive toast/refresh banner, and local usage telemetry.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pandas as pd
 import streamlit as st
@@ -301,7 +302,7 @@ def _record_page_switch(active_view_label: str) -> None:
 
 
 _READINESS_WIRED_VIEWS: frozenset[str] = frozenset(
-    {"anomaly", "emotion", "theme_rotation", "dragon_radar"}
+    {"anomaly", "emotion", "theme_rotation", "dragon_radar", "strategy"}
 )
 
 
@@ -343,6 +344,15 @@ def _hint_covers_top_daily_gap(
         or int(act.adjustable_days_default) < required_days
     ):
         return False
+
+    if hint.view_id == "strategy":
+        # Extending a short sample ignores checkpoints, unlike the top gap repair.
+        return (
+            act.action_id.startswith("backfill_daily_")
+            and opts.history_lookback_days == act.adjustable_days_default == gap_status.suggested_backfill_days
+            and not opts.history_repair_gaps
+            and not (opts.sync_eod or opts.sync_concepts or opts.rebuild_waves or opts.sync_5m or opts.refresh_trades)
+        )
 
     if bool(gap_status.bulk_max_date):
         return act.action_id.startswith("backfill_daily_")
@@ -414,10 +424,18 @@ def main() -> None:
     if active_view_id in _READINESS_WIRED_VIEWS:
         readiness_report = cached_data_readiness(get_db_cache_fingerprint())
         active_hint = readiness_report.get_hint(active_view_id)
-        if not _hint_covers_top_daily_gap(active_hint, readiness_report.gap_status):
+        top_gap_status = readiness_report.gap_status
+        if not _hint_covers_top_daily_gap(active_hint, top_gap_status):
+            if (
+                active_view_id == "strategy"
+                and not top_gap_status.bulk_max_date
+                and top_gap_status.daily_bar_stock_count
+            ):
+                # The report groups sparse bars and empty stores under empty_init.
+                top_gap_status = replace(top_gap_status, strategy_tier="sparse_backfill")
             with top_gap_slot:
                 render_daily_bars_gap_banner(
-                    readiness_report.gap_status,
+                    top_gap_status,
                     bypass_proxy=bypass_proxy,
                     has_market_data=bool(synced_dates),
                     key_prefix="top_gap",

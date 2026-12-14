@@ -145,10 +145,11 @@ def render_readiness_banner(
     action = hint.action
 
     missing_tag = f"（缺项：{hint.missing_summary}）" if hint.missing_summary else ""
-    eta_tag = f" · 预计耗时 {action.eta_label}" if (action and action.eta_label) else ""
-    msg_body = f"**{hint.title}**{missing_tag}  \n{hint.reason}{eta_tag}"
 
-    def _emit_alert(target: object) -> None:
+    def _emit_alert(target: object, *, show_eta: bool = True) -> None:
+        msg_body = f"**{hint.title}**{missing_tag}  \n{hint.reason}"
+        if show_eta and action and action.eta_label:
+            msg_body += f" · 预计耗时 {action.eta_label}"
         if hint.severity == "error":
             target.error(msg_body)
         elif hint.severity == "warning":
@@ -169,7 +170,6 @@ def render_readiness_banner(
 
         if has_adjustable_days:
             c_msg, c_days, c_btn = st.columns([3.1, 0.95, 1.55])
-            _emit_alert(c_msg)
             last_act_key = f"{prefix}_last_action_id"
             prev_act_id = st.session_state.get(last_act_key)
             if prev_act_id is not None and prev_act_id != action.action_id:
@@ -187,6 +187,8 @@ def render_readiness_banner(
                     key=f"{prefix}_days",
                 )
             )
+            # The strategy report estimates only the default lookback.
+            _emit_alert(c_msg, show_eta=view_id != "strategy" or selected_days == action.adjustable_days_default)
             raw_btn_label, job_title, effective_opts = _apply_selected_days(action, selected_days)
             detail_tag = f"{action.action_id}:{selected_days}d"
         else:

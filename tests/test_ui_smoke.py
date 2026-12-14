@@ -188,7 +188,7 @@ class _DummyStreamlit:
         )
         if bool(disabled):
             return False
-        return bool(key and key in self.clicked_keys)
+        return (key or label) in self.clicked_keys
 
     def form_submit_button(self, *args, **kwargs):
         return False
@@ -398,7 +398,6 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     monkeypatch.setattr(ui_tab_anomaly, "cached_scan_severe_anomalies", ui_common.cached_scan_severe_anomalies)
     monkeypatch.setattr(ui_tab_dragon, "cached_dragon_stats", ui_common.cached_dragon_stats)
     monkeypatch.setattr(ui_tab_trades, "cached_history_stats", ui_common.cached_history_stats)
-    monkeypatch.setattr(ui_tab_strategy, "cached_history_stats", ui_common.cached_history_stats)
     monkeypatch.setattr(ui_comp_readiness, "cached_data_readiness", ui_common.cached_data_readiness)
     monkeypatch.setattr(ui_tab_sync, "cached_data_readiness", ui_common.cached_data_readiness)
     monkeypatch.setattr(ui_stock_viewer, "cached_daily_bars_gap", ui_common.cached_daily_bars_gap)
@@ -428,6 +427,8 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         "load_round_trips",
         "load_trade_executions",
         "load_strategy_runs",
+        "save_strategy_run",
+        "save_strategy_signals",
         "load_usage_summary",
         "record_usage_event",
         "update_daily_note",
@@ -435,6 +436,8 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
     )
     duck_fn_names = (
         "get_history_stats",
+        "run_backtest",
+        "run_eod_probe",
         "get_dragon_stats",
         "load_f10_stats",
         "load_custom_themes",
@@ -1500,7 +1503,7 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
     for ws_name, sub_key, unwired_id in (
         ("🐉 题材与龙头", "nav_subview_1", "custom_themes"),
         ("📊 每日盘后复盘", "nav_subview_0", "relay"),
-        ("💼 实盘与策略", "nav_subview_2", "strategy"),
+        ("💼 实盘与策略", "nav_subview_2", "trades"),
     ):
         dummy_st.session_state["nav_workspace"] = ws_name
         dummy_st.session_state[sub_key] = unwired_id
@@ -1510,13 +1513,14 @@ def test_phase4b_batch1_lazy_single_read_readiness_across_page_switches(
         assert len(readiness_calls) == 0, f"Unwired page {unwired_id} unexpectedly read full readiness report"
         assert len(gap_only_calls) >= 1
 
-    # 2. Wired pages (anomaly, emotion, theme_rotation, dragon_radar) read full readiness report EXACTLY ONCE per render
+    # 2. Wired pages read the full readiness report EXACTLY ONCE per render
     # even when _record_page_switch mutates SQLite and shifts get_db_cache_fingerprint()
     for ws_name, sub_key, wired_id in (
         ("📊 每日盘后复盘", "nav_subview_0", "anomaly"),
         ("📊 每日盘后复盘", "nav_subview_0", "emotion"),
         ("🐉 题材与龙头", "nav_subview_1", "theme_rotation"),
         ("🐉 题材与龙头", "nav_subview_1", "dragon_radar"),
+        ("💼 实盘与策略", "nav_subview_2", "strategy"),
     ):
         fp_before = ui_common.get_db_cache_fingerprint()
         dummy_st.session_state["nav_workspace"] = ws_name
@@ -2950,3 +2954,185 @@ def test_phase4b_batch2_p2_2_future_system_date_determinism(
     test_phase4b_batch2_p2_1_sparse_bars_empty_bulk_max_historical_cutoffs_and_cold_start(
         tmp_path / "fut_p2_1", monkeypatch
     )
+
+
+@pytest.fixture
+def strategy_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run app.main against local synthetic data, stopping sync at the queue boundary."""
+    from copy import deepcopy
+    from src import history_sync
+    from tests.test_data_readiness import _seed_duckdb, _weekdays
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 10, 18, tzinfo=tz)
+
+    monkeypatch.setattr(history_sync, "datetime", Clock)
+    days = _weekdays(70, end=Clock.now().date())
+    sql, duck, logs = tmp_path / "market.db", tmp_path / "history.duckdb", tmp_path / "logs"
+    init_db(sql)
+    init_history_db(duck)
+    ui = _DummyStreamlit()
+    _wire_ui_to_temp_dbs(monkeypatch, ui, sql, duck, logs)
+    app = _load_and_wire_app_module(monkeypatch, ui, sql, duck, logs)
+    ui.session_state.update(nav_workspace="💼 实盘与策略", nav_subview_2="strategy", cfg_bypass_proxy=False)
+    monkeypatch.setattr(ui_tab_strategy, "get_default_webhook_url", lambda: "")
+    monkeypatch.setattr(ui_tab_strategy, "send_webhook_notification", lambda *a, **kw: pytest.fail("Unexpected push"))
+    submitted = []
+    mgr = ui_common.get_sync_job_manager()
+
+    def submit(title, options, **kwargs):
+        submitted.append((title, options, kwargs))
+        return True, SimpleNamespace(title=title)
+
+    monkeypatch.setattr(mgr, "submit_pipeline", submit)
+    monkeypatch.setattr(mgr, "is_running", lambda: bool(submitted))
+    read_report = ui_common.cached_data_readiness
+    reports = []
+
+    def read_once(fp):
+        report = read_report(fp)
+        reports.append((report, deepcopy(report)))
+        return report
+
+    for module in (app, ui_common, ui_comp_readiness):
+        monkeypatch.setattr(module, "cached_data_readiness", read_once)
+
+    def render(*clicks):
+        reports.clear()
+        ui.clicked_keys = set(clicks)
+        for items in (ui.messages, ui.buttons, ui.selectboxes, ui.expanders, ui.dataframes, ui.figures):
+            items.clear()
+        app.main()
+        (report, before), = reports
+        assert report == before
+        messages = "\n".join(msg for _, msg in ui.messages)
+        for anchor in ("st-config", "st-bt-report", "st-probe"):
+            assert f"id='{anchor}'" in messages
+        return messages, report.get_hint("strategy")
+
+    return ui, render, submitted, functools.partial(_seed_duckdb, duck), days
+
+
+def test_strategy_empty_adjustable_backfill_and_busy_rerun(strategy_page):
+    ui, render, submitted, _, _ = strategy_page
+    messages, hint = render()
+    assert hint.status == "missing"
+    assert "缺少全市场日线" in messages and "历史情绪 0/5" in messages
+    assert "暂不能运行回测和信号探测" in messages
+    assert sum(kind == "warning" for kind, _ in ui.messages) == 1
+    assert "strat_select" not in ui.session_state and not submitted
+    assert ui.session_state["readiness_strategy_days"] == 60
+    assert f"预计耗时 {hint.action.eta_label}" in messages
+    ui.session_state["readiness_strategy_days"] = 90
+    messages, _ = render("readiness_strategy_submit")
+    assert f"预计耗时 {hint.action.eta_label}" not in messages
+    render("readiness_strategy_submit")
+    (title, opts, kwargs), = submitted
+    assert "90天" in title and opts.history_mode == "recent_n_days" and opts.history_lookback_days == 90
+    assert not opts.history_repair_gaps
+    assert not (opts.sync_eod or opts.sync_concepts or opts.rebuild_waves or opts.sync_5m or opts.refresh_trades)
+    assert kwargs == dict(bypass_proxy=False, job_type="pipeline", trigger_source="readiness_strategy")
+    assert any(b["key"] == "readiness_strategy_submit" and b["disabled"] for b in ui.buttons)
+    assert any(s["key"] == "readiness_strategy_days" and s["disabled"] for s in ui.selectboxes)
+
+
+def test_strategy_sparse_daily_bars_are_not_an_empty_store(strategy_page):
+    ui, render, submitted, seed, days = strategy_page
+    seed()  # Four stocks in the universe, only one with bars.
+    seed(codes=["000158"], bar_dates=days[-35:])
+    messages, hint = render()
+    assert hint.status == "missing" and "仅有 1 只股票的日线" in messages
+    assert "未达全市场覆盖" in messages and "尚未初始化" not in messages and "底座为空" not in messages
+    assert "strat_select" not in ui.session_state
+    # Same default window, but only the strategy action ignores checkpoints.
+    assert ui.session_state["top_gap_days"] == ui.session_state["readiness_strategy_days"] == 60
+    ui.session_state["readiness_strategy_days"] = 90
+    render("readiness_strategy_submit")
+    (_, opts, _), = submitted
+    assert opts.history_lookback_days == 90 and opts.history_repair_gaps and not opts.refresh_trades
+
+
+def test_strategy_four_five_day_gate_results_and_ready(strategy_page):
+    ui, render, submitted, seed, days = strategy_page
+    seed(bar_dates=days[-5:], emotion_days=days[-4:])
+    messages, hint = render()
+    assert hint.status == "missing" and "历史情绪 4/5" in messages
+    assert "strat_select" not in ui.session_state
+    assert not any("运行历史回测" in b["label"] or "探测最新收盘" in b["label"] for b in ui.buttons)
+
+    seed(emotion_days=days[-5:])
+    messages, hint = render()
+    assert hint.status == "partial" and "样本期偏短" in messages
+    assert "回测底座就绪" not in messages and "last_bt_result" not in ui.session_state
+    assert "strat_select" in ui.session_state and "last_probe_result" not in ui.session_state
+    ui.session_state["bt_hold_days"] = 2
+    render("🚀 运行历史回测 (Test)")
+    render("💾 保存本次回测记录")
+    messages, _ = render("📡 探测最新收盘信号 (EOD Probe)")
+    assert ui.session_state["last_bt_result"].config.hold_days == 2
+    assert ui.session_state["last_probe_result"]["trade_date"] == days[-1]
+    assert "回测报告" in messages and "盘后信号探测结果" in messages and ui.figures
+    assert any("记录ID" in df.columns and len(df) == 1 for df in ui.dataframes)
+
+    seed(bar_dates=days[-60:], emotion_days=days[-60:])
+    messages, hint = render()
+    assert hint.status == "ready" and "样本期偏短" not in messages
+    assert not any("完整量化" in label for label, _ in ui.expanders)
+    assert not any(b["key"] in ("readiness_strategy_submit", "top_gap_submit") for b in ui.buttons)
+    assert any(s["key"] == "strat_select" for s in ui.selectboxes)
+    assert "回测报告" in messages and "盘后信号探测结果" in messages and not submitted
+
+    # A larger stock universe can expose sparse coverage after results were saved.
+    seed(codes=[f"00000{i}" for i in range(1, 7)])
+    messages, hint = render()
+    assert hint.status == "missing" and not any(s["key"] == "strat_select" for s in ui.selectboxes)
+    assert "回测报告" in messages and "盘后信号探测结果" in messages
+    assert any("记录ID" in df.columns for df in ui.dataframes)
+
+
+@pytest.mark.parametrize("emotion_days", [4, 5])
+def test_strategy_quant_pack_is_guidance_only(strategy_page, emotion_days):
+    ui, render, submitted, seed, days = strategy_page
+    seed(bar_dates=days[-60:], emotion_days=days[-emotion_days:])
+    messages, hint = render("readiness_strategy_submit")
+    assert hint.action.options.refresh_trades and hint.action.action_id == "starter_full_quant_3y"
+    assert hint.status == ("missing" if emotion_days == 4 else "partial")
+    assert ("strat_select" in ui.session_state) == (emotion_days == 5)
+    assert "异步重算全量3年情绪" in messages and "新手 3 档冷启动向导" in messages
+    assert "全市场 3 年" in messages and "F10" in messages and "5 分钟" in messages
+    assert any("15–25 分钟" in label and "刷新个人交割单归因" in label for label, _ in ui.expanders)
+    assert not any(b["key"] == "readiness_strategy_submit" for b in ui.buttons)
+    assert not submitted
+
+
+def test_strategy_trailing_and_interior_gap_dedup(strategy_page):
+    ui, render, submitted, seed, days = strategy_page
+    seed(bar_dates=days[:-10], emotion_days=days[:-10], index_dates=days[-10:])
+    messages, hint = render()
+    assert hint.status == "partial" and "断档 10 个交易日" in messages and "可能滞后" in messages
+    assert not any(b["key"] == "top_gap_submit" for b in ui.buttons)
+    assert ui.session_state["readiness_strategy_days"] == 30 and "strat_select" in ui.session_state
+    ui.session_state["readiness_strategy_days"] = 60
+    render("readiness_strategy_submit")
+    (_, opts, kwargs), = submitted
+    assert opts.history_lookback_days == 60 and not opts.history_repair_gaps and not opts.refresh_trades
+    assert kwargs["trigger_source"] == "readiness_strategy"
+
+    # With today's snapshot restored, the remaining gap is inside the historical window.
+    submitted.clear()
+    seed(bar_dates=days[-1:])
+    messages, _ = render()
+    assert "历史窗口仍有缺口" in messages and "强力修补" in messages and "可能滞后" not in messages
+
+
+def test_strategy_short_sample_repair_keeps_separate_top_gap(strategy_page):
+    ui, render, submitted, seed, days = strategy_page
+    seed(bar_dates=days[-5:], emotion_days=days[-5:], index_dates=days[-15:])
+    messages, hint = render("readiness_strategy_submit")
+    assert hint.status == "partial" and "样本期偏短" in messages and "断档 10 个交易日" in messages
+    assert {"top_gap_submit", "readiness_strategy_submit"} <= {b["key"] for b in ui.buttons}
+    assert ui.session_state["top_gap_days"] == 30
+    (_, opts, _), = submitted
+    assert opts.history_lookback_days == 60 and opts.history_repair_gaps and not opts.refresh_trades

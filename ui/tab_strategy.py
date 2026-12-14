@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
+
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.config import get_default_webhook_url
+from src.data_readiness import DataHealthMetrics, DataReadinessReport, ReadinessHint, get_starter_pack
 from src.db import load_strategy_runs, save_strategy_run, save_strategy_signals
 from src.notifier import format_probe_markdown, send_webhook_notification
 from src.strategies import STRATEGY_REGISTRY
@@ -18,29 +21,91 @@ from ui.common import (
     RED,
     apply_chart_layout,
     attach_concept_tags,
-    cached_history_stats,
     fmt_date,
-    get_db_cache_fingerprint,
     render_section_anchor,
     track_action,
 )
+from ui.components.readiness_banner import render_readiness_banner, resolve_view_readiness_report
 from ui.components.tables import render_selectable_stock_table
+
+
+def _render_strategy_readiness(report: DataReadinessReport, hint: ReadinessHint) -> None:
+    """Adapt the guidance for this page without changing the shared report or its actions."""
+    m = report.metrics
+    action = hint.action
+    if action and action.options.refresh_trades:
+        # The complete pack also refreshes personal trade attribution. Keep it in the wizard.
+        hint = replace(
+            hint,
+            action=None,
+            title=(
+                "历史情绪不足 5 个交易日，暂不能运行回测和信号探测"
+                if hint.status == "missing" else "当前样本期偏短，仍可运行回测和信号探测"
+            ),
+            missing_summary="",
+            reason=(
+                f"全市场日线 {m.daily_bars_bulk_days} 天，历史情绪 {m.rebuilt_emotion_days} 天。"
+                "如需用已有日线重建情绪，前往 **数据与系统 → 数据同步与任务 → 单步精准维护**，"
+                "点击「📐 异步重算全量3年情绪」。"
+            ),
+        )
+    elif hint.status == "missing":
+        missing = []
+        if not m.daily_bars_bulk_days:
+            missing.append(
+                f"仅有 {m.daily_bar_stock_count} 只股票的日线，未达全市场覆盖要求"
+                if m.daily_bar_stock_count else "缺少全市场日线"
+            )
+        if m.rebuilt_emotion_days < 5:
+            missing.append(f"历史情绪 {m.rebuilt_emotion_days}/5 个交易日")
+        hint = replace(
+            hint,
+            title="暂不能运行回测和信号探测",
+            missing_summary="，".join(missing),
+            reason="先回补全市场日线，写入日线后会重算情绪。任务完成后请刷新查看。",
+        )
+    elif hint.recommended_pack_id == "full_quant_3y":
+        hint = replace(hint, reason="可用现有样本运行回测和信号探测，也可回补日线延长样本期。")
+    elif report.gap_status.today_covered and report.gap_status.needs_manual_backfill:
+        hint = replace(
+            hint,
+            title="目标日日线已达覆盖要求，历史窗口仍有缺口",
+            reason=(
+                "普通回补会跳过已同步到最新的股票。修补历史缺口请在「数据同步与任务」②"
+                "选择「近 N 天全市场断档回溯」，勾选「强力修补窗口内缺口」。"
+            ),
+        )
+
+    banner_report = replace(report, view_hints={**report.view_hints, "strategy": hint})
+    render_readiness_banner("strategy", report=banner_report)
+    if hint.recommended_pack_id == "full_quant_3y":
+        pack = get_starter_pack(hint.recommended_pack_id)
+        with st.expander(f"可选 · {pack.title}（预计 {pack.eta_label}，会刷新个人交割单归因）"):
+            st.markdown("前往 **数据与系统 → 数据同步与任务 → 新手 3 档冷启动向导**，选择档位 3。")
+            st.markdown("\n".join(f"- {item}" for item in pack.includes))
 
 
 def render_strategy_tab() -> None:
     """Render Tab 6: Python cross-sectional Strategy Lab (Make / Test / EOD Probe + Webhook)."""
     render_section_anchor("st-config")
     st.subheader("🧪 策略回测实验室与盘后信号探测 (Make → Test → Probe)")
-    hist_stats = cached_history_stats(get_db_cache_fingerprint())
-    if not hist_stats["exists"] or hist_stats["rebuilt_days"] < 5:
-        st.warning(
-            "策略回测需要全市场历史底座 (`data/history.duckdb`)。请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 勾选「全市场历史日线底座」完成拉取与情绪重建。"
-        )
-        return
+    report = resolve_view_readiness_report()
+    hint = report.get_hint("strategy")
+    if hint and hint.status != "ready":
+        _render_strategy_readiness(report, hint)
 
+    # Both rebuilt_emotion_days and the original rebuilt_days count hist_market_daily rows.
+    m = report.metrics
+    if hint and hint.status in ("partial", "ready") and m.history_db_exists and m.rebuilt_emotion_days >= 5:
+        _render_strategy_controls(m)
+    _render_strategy_results()
+
+
+def _render_strategy_controls(m: DataHealthMetrics) -> None:
     st.caption(
-        f"🗄️ 回测底座就绪：**{hist_stats['stock_count']}** 只股票 / **{hist_stats['bar_count']:,}** 条日线 / "
-        f"覆盖 **{fmt_date(hist_stats['min_date'])} ~ {fmt_date(hist_stats['max_date'])}**（{hist_stats['rebuilt_days']} 个交易日）"
+        f"🗄️ 本地样本：**{m.daily_bar_stock_count}** 只股票 / **{m.daily_bars_count:,}** 条日线 / "
+        f"日线日期 **{fmt_date(m.daily_bars_min_date)} ~ {fmt_date(m.daily_bars_max_date)}** / "
+        f"历史情绪 **{m.rebuilt_emotion_days}** 个交易日"
     )
 
     strat_keys = list(STRATEGY_REGISTRY.keys())
@@ -83,8 +148,8 @@ def render_strategy_tab() -> None:
             )
 
     st.markdown("**2️⃣ A股交易约束与回测区间**")
-    min_d_dt = pd.to_datetime(hist_stats["min_date"]).date()
-    max_d_dt = pd.to_datetime(hist_stats["max_date"]).date()
+    min_d_dt = pd.to_datetime(m.daily_bars_min_date).date()
+    max_d_dt = pd.to_datetime(m.daily_bars_max_date).date()
     default_start_dt = max(min_d_dt, max_d_dt - timedelta(days=365))
 
     e1, e2, e3, e4 = st.columns(4)
@@ -112,7 +177,7 @@ def render_strategy_tab() -> None:
     act1, act2, act3 = st.columns([1.2, 1.2, 1.0])
     run_bt_clicked = act1.button("🚀 运行历史回测 (Test)", type="primary", use_container_width=True)
     run_probe_clicked = act2.button("📡 探测最新收盘信号 (EOD Probe)", use_container_width=True)
-    probe_date_input = act3.text_input("探测日期(留空=最新)", value="", placeholder=hist_stats["max_date"], key="probe_date_in")
+    probe_date_input = act3.text_input("探测日期(留空=最新情绪日)", value="", placeholder="YYYYMMDD", key="probe_date_in")
 
     if run_bt_clicked:
         cfg = BacktestConfig(
@@ -125,7 +190,7 @@ def render_strategy_tab() -> None:
             keep_holding_if_zt=bool(keep_zt),
             max_open_gap_pct=float(max_open_gap),
         )
-        with st.spinner(f"正在 DuckDB 3年全市场底座上回测 {strategy.title}..."):
+        with st.spinner(f"正在使用本地样本回测 {strategy.title}..."):
             res = run_backtest(strategy, params, cfg)
             st.session_state["last_bt_result"] = res
             track_action("🧪 策略实验室", "run_backtest", strategy.name)
@@ -145,6 +210,8 @@ def render_strategy_tab() -> None:
             }
             track_action("🧪 策略实验室", "run_eod_probe", strategy.name)
 
+
+def _render_strategy_results() -> None:
     bt_res = st.session_state.get("last_bt_result")
     render_section_anchor("st-bt-report")
     if bt_res is not None:
