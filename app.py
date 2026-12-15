@@ -530,7 +530,10 @@ def main() -> None:
         elif active_view_id == "emotion":
             if history_df is None and synced_dates:
                 history_df = load_daily_summaries(limit=60)
-            render_emotion_tab(history_df if history_df is not None else pd.DataFrame())
+            render_emotion_tab(
+                history_df if history_df is not None else pd.DataFrame(),
+                trade_date=selected_date,
+            )
         elif active_view_id == "journal":
             render_journal_tab(selected_date, day_data)
         elif active_view_id == "dragon_radar":

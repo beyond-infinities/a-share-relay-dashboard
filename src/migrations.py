@@ -207,8 +207,8 @@ def run_sqlite_migrations(
     current_ver = get_sqlite_current_version(conn)
     pending = [m for m in sorted(migrations, key=lambda s: s.version) if m.version > current_ver]
     if not pending:
-        # Ensure PRAGMA user_version stays synced with schema_migrations table
-        if current_ver > 0:
+        # Even setting the same value writes a WAL frame and invalidates read caches.
+        if current_ver > 0 and conn.execute("PRAGMA user_version").fetchone()[0] < current_ver:
             conn.execute(f"PRAGMA user_version = {int(current_ver)}")
         return [], None
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import duckdb
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from src.market_breadth import MarketBreadth
 from ui.common import (
     CYAN,
     GREEN,
@@ -14,24 +16,116 @@ from ui.common import (
     RED,
     SLATE,
     apply_chart_layout,
+    cached_market_breadth,
     fmt_date,
+    get_db_cache_fingerprint,
     render_section_anchor,
 )
 from ui.components.readiness_banner import render_readiness_banner
 
 
-def render_emotion_tab(history_df: pd.DataFrame) -> None:
+def _distribution_chart(day: MarketBreadth) -> go.Figure:
+    """Each position corresponds to one stored return, without rounding or binning."""
+    fig = go.Figure()
+    start = 1
+    for label, group, color in (
+        ("下跌", day.declines, GREEN),
+        ("记录为零", day.zeros, SLATE),
+        ("上涨", day.advances, RED),
+    ):
+        if not group:
+            continue
+        codes, returns = zip(*group)
+        fig.add_trace(
+            go.Scatter(
+                name=label,
+                x=list(range(start, start + len(group))),
+                y=returns,
+                customdata=codes,
+                text=[str(pct) for pct in returns],
+                hovertemplate="%{customdata}　%{text}%<extra>%{fullData.name}</extra>",
+                mode="markers" if len(group) == 1 else "lines",
+                marker=dict(color=color, size=8),
+                line=dict(color=color, width=2),
+                fill="tozeroy" if len(group) > 1 else None,
+                cliponaxis=False,
+            )
+        )
+        start += len(group)
+    return apply_chart_layout(
+        fig, height=255, has_legend=False, showlegend=False, hovermode="x",
+        xaxis=dict(
+            title="样本序号（按涨跌幅从低到高排列）",
+            range=[0.5, day.sample_count + 0.5], dtick=1 if day.sample_count < 10 else None,
+        ),
+        yaxis=dict(
+            title="涨跌幅", ticksuffix="%", exponentformat="none", zerolinecolor=SLATE,
+            rangemode="tozero" if day.declines or day.advances else "normal",
+        ),
+    )
+
+
+def _render_market_breadth(trade_date: str) -> None:
+    st.subheader("📊 市场广度与涨幅分布")
+    date = fmt_date(trade_date)
+    try:
+        day = cached_market_breadth(trade_date, get_db_cache_fingerprint())
+    except (duckdb.Error, OSError):
+        st.warning(f"{date} 日线库读取失败，暂时无法展示市场广度。请检查本地历史库后重试。")
+        return
+
+    if not day.row_count:
+        source = "仅有重建汇总，缺少当日日线明细" if day.rebuilt_counts is not None else "缺少当日日线明细"
+        st.caption(f"复盘日 {date} · {source}，无法计算涨幅分布。可前往「数据同步与任务」补齐日线。")
+        return
+
+    st.caption(
+        f"数据日 {date}　·　日线 {day.row_count:,} 条　·　已排除 {day.excluded_status_count:,} 条交易状态非 1 的记录"
+        f"和 {day.invalid_pct_count:,} 条涨跌幅缺失或无效的记录"
+    )
+    if not day.sample_count:
+        st.caption("当日没有可计算的样本，无法展示涨跌家数与分布。")
+        return
+
+    total, down, zero, up = st.columns(4)
+    total.metric("可计算样本", f"{day.sample_count:,}")
+    down.metric(":green[下跌]", f"{len(day.declines):,}")
+    zero.metric("记录为零", f"{len(day.zeros):,}")
+    up.metric(":red[上涨]", f"{len(day.advances):,}")
+    st.plotly_chart(_distribution_chart(day))
+    st.caption("只统计当日可计算的日线，无法确认全市场覆盖。导入时可能补零，零值不一定代表平盘。")
+    if day.rebuilt_counts is None:
+        st.caption("缺少同日重建汇总，暂无法核对涨跌家数。")
+    elif day.summary_matches:
+        st.caption("涨跌家数与同日重建汇总一致。")
+    else:
+        up_count, down_count = day.rebuilt_counts
+        st.warning(
+            f"同日重建汇总为上涨 {up_count:,} 家、下跌 {down_count:,} 家，与日线明细不一致。"
+            "上图和家数均按日线明细展示。"
+        )
+
+
+def render_emotion_tab(history_df: pd.DataFrame, trade_date: str | None = None) -> None:
     """Render Tab 2: Multi-day emotion cycle, freeze zones, and relay indicator curves."""
+    render_section_anchor("emo-market")
+    if trade_date:
+        _render_market_breadth(trade_date)
+
     render_section_anchor("emo-score")
     st.subheader("🌡️ 情绪周期与冰点监控趋势")
     banner_shown = render_readiness_banner("emotion")
     if history_df.empty:
+        render_section_anchor("emo-breadth")
+        render_section_anchor("emo-table")
         if not banner_shown:
             st.info("当前暂无可展示的情绪历史汇总记录。")
         return
 
     df = history_df.sort_values("trade_date", ascending=True).copy()
     df["date_lbl"] = df["trade_date"].apply(fmt_date)
+    if trade_date and trade_date != df["trade_date"].iloc[-1]:
+        st.caption(f"下方趋势与对比表使用最近入库的盘后数据，范围为 {df['date_lbl'].iloc[0]} 至 {df['date_lbl'].iloc[-1]}。")
 
     # Chart 1: Emotion Score vs SH Index + Freeze/Hot zones
     fig1 = make_subplots(specs=[[{"secondary_y": True}]])
@@ -67,7 +161,7 @@ def render_emotion_tab(history_df: pd.DataFrame) -> None:
     )
     fig1.update_yaxes(title_text="情绪分 (0-100)", range=[0, 100], secondary_y=False)
     fig1.update_yaxes(title_text="上证指数", secondary_y=True)
-    st.plotly_chart(fig1, use_container_width=True)
+    st.plotly_chart(fig1)
 
     render_section_anchor("emo-breadth")
     c1, c2 = st.columns(2)
@@ -94,7 +188,7 @@ def render_emotion_tab(history_df: pd.DataFrame) -> None:
         )
         fig2.update_yaxes(title_text="家数", secondary_y=False)
         fig2.update_yaxes(title_text="最高连板数", secondary_y=True)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2)
 
     with c2:
         fig3 = make_subplots(specs=[[{"secondary_y": True}]])
@@ -136,7 +230,7 @@ def render_emotion_tab(history_df: pd.DataFrame) -> None:
         )
         fig3.update_yaxes(title_text="均幅 %", zeroline=True, zerolinecolor="#475569", secondary_y=False)
         fig3.update_yaxes(title_text="晋级率 %", secondary_y=True)
-        st.plotly_chart(fig3, use_container_width=True)
+        st.plotly_chart(fig3)
 
     with st.expander("📐 情绪评分公式说明（可据此微调个人交易节奏）"):
         st.markdown(
@@ -189,4 +283,4 @@ def render_emotion_tab(history_df: pd.DataFrame) -> None:
             "sh_index_pct": "上证%",
         }
     )
-    st.dataframe(hist_view, use_container_width=True, hide_index=True)
+    st.dataframe(hist_view, hide_index=True)

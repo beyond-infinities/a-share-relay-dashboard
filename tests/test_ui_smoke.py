@@ -1051,7 +1051,10 @@ def test_phase4b_batch1_app_entrypoint_empty_partial_ready_and_submission(
     emo_partial_alerts = [m for k, m in dummy_st.messages if k in ("warning", "info", "error")]
     assert len(emo_partial_alerts) == 1
     assert "盘后库仅 1/5 天" in emo_partial_alerts[0]
-    assert len(dummy_st.figures) == 3
+    distribution, score, limits, premium = dummy_st.figures
+    assert distribution.layout.yaxis.title.text == "涨跌幅"
+    assert [fig.data[0].name for fig in (score, limits, premium)] == ["接力情绪分", "涨停数", "昨日连板今日均幅(%)"]
+    assert all(len(fig.data[0].x) == 1 for fig in (score, limits, premium))
     assert len(dummy_st.dataframes) == 1
 
     # Theme partial (trim concept_daily to 7/10 days): single prompt + Top15 bar, partial heatmap & drill table render
@@ -3459,6 +3462,118 @@ def test_relay_partial_f10_and_overlapping_ready_tags(readiness_page, monkeypatc
     messages, hint = p.render("relay")
     assert hint.status == "ready" and "当前筛选条件下无符合连板标准的个股" in messages
     assert "尚未初始化" not in messages and not p.submitted
+
+
+def test_emotion_breadth_selected_date_cache_and_missing_detail(readiness_page, monkeypatch):
+    import socket
+    from src.history_store import get_history_connection
+
+    p = readiness_page
+    ui = p.ui
+    earlier, missing, latest = p.days[0], p.days[-2], p.days[-1]
+    reads = []
+    load = ui_common.load_market_breadth
+
+    def counted(day, *, db_path):
+        assert db_path == p.duck
+        reads.append(day)
+        return load(day, db_path=db_path)
+
+    def forbid_network(*args, **kwargs):
+        pytest.fail("Browsing the selected day's breadth must stay offline")
+
+    monkeypatch.setattr(ui_common, "load_market_breadth", counted)
+    monkeypatch.setattr(socket.socket, "connect", forbid_network)
+    p.render("emotion")
+    assert not reads and not ui.figures
+    _seed_extra_eod_summaries(p.sql, p.days)
+    with get_history_connection(p.duck) as conn:
+        conn.executemany(
+            "INSERT INTO daily_bars (trade_date, code, tradestatus, pct_chg) VALUES (?, ?, ?, ?)",
+            [(earlier, "000001", 1, -1.25), (latest, "000002", 1, 2.2),
+             (latest, "000003", 1, 0), (latest, "000004", 1, None), (latest, "000005", 0, -3)],
+        )
+        conn.executemany(
+            "INSERT INTO hist_market_daily (trade_date, up_count, down_count) VALUES (?, ?, ?)",
+            [(earlier, 7, 3), (missing, 8, 1)],
+        )
+    before = _file_stat_sig(p.duck)
+    selected = latest
+    selectbox = ui.selectbox
+
+    def pick_date(label, options, **kwargs):
+        if label == "📅 选择复盘日期":
+            kwargs["index"] = options.index(selected)
+        return selectbox(label, options, **kwargs)
+
+    monkeypatch.setattr(ui, "selectbox", pick_date)
+    messages, _ = p.render("emotion")
+    assert f"数据日 {ui_common.fmt_date(latest)}" in messages and "日线 4 条" in messages
+    assert "1 条交易状态非 1" in messages and "1 条涨跌幅缺失或无效" in messages
+    assert "缺少同日重建汇总" in messages and "可能补零" in messages and "无法确认全市场覆盖" in messages
+    assert [v for _, v, _ in ui.metrics[6:]] == ["2", "0", "1", "1"]
+    zero, up = ui.figures[0].data
+    assert list(zero.x) == [1] and list(zero.y) == [0]
+    assert list(up.x) == [2] and list(up.y) == [2.2] and up.line.color == ui_common.RED
+    assert list(up.customdata) == ["000002"]
+    p.render("emotion")
+    assert reads == [latest]
+
+    # A selectable day can be outside the 60-day trend window.
+    selected = earlier
+    messages, _ = p.render("emotion")
+    assert f"数据日 {ui_common.fmt_date(earlier)}" in messages and "上涨 7 家、下跌 3 家" in messages
+    assert "与日线明细不一致" in messages and "下方趋势" in messages
+    assert [v for _, v, _ in ui.metrics[6:]] == ["1", "1", "0", "0"]
+    (down,) = ui.figures[0].data
+    assert list(down.y) == [-1.25] and down.line.color == ui_common.GREEN and down.mode == "markers"
+    assert ui_common.fmt_date(earlier) not in ui.figures[1].data[0].x
+    selected = missing
+    messages, _ = p.render("emotion")
+    assert f"复盘日 {ui_common.fmt_date(missing)}" in messages and "仅有重建汇总" in messages
+    assert len(ui.figures) == 3 and len(ui.metrics) == 6
+    selected = latest
+    p.render("emotion")
+    assert reads == [latest, earlier, missing] and _file_stat_sig(p.duck) == before
+
+    with get_history_connection(p.duck) as conn:
+        conn.execute("INSERT INTO hist_market_daily (trade_date, up_count, down_count) VALUES (?, 1, 0)", [latest])
+    messages, _ = p.render("emotion")
+    assert reads == [latest, earlier, missing, latest] and "涨跌家数与同日重建汇总一致" in messages
+    assert not p.submitted
+
+
+def test_emotion_breadth_no_usable_detail_preserves_trends(readiness_page, monkeypatch):
+    from src.history_store import get_history_connection
+
+    p = readiness_page
+    day = p.days[-1]
+    _seed_extra_eod_summaries(p.sql, [day])
+    messages, _ = p.render("emotion")
+    assert "缺少当日日线明细" in messages and len(p.ui.figures) == 3
+    with get_history_connection(p.duck) as conn:
+        conn.execute("""
+            INSERT INTO daily_bars (trade_date, code, tradestatus, pct_chg)
+            VALUES (?, '000001', 0, 0), (?, '000002', 1, 'nan')
+        """, [day, day])
+    messages, _ = p.render("emotion")
+    assert "日线 2 条" in messages and "没有可计算的样本" in messages
+    assert len(p.ui.metrics) == 6 and len(p.ui.figures) == 3
+
+    with get_history_connection(p.duck) as conn:
+        conn.execute("UPDATE daily_bars SET pct_chg = 0 WHERE tradestatus = 1")
+    p.render("emotion")
+    chart = p.ui.figures[0]
+    assert chart.layout.yaxis.rangemode == "normal" and chart.layout.yaxis.exponentformat == "none"
+    assert chart.data[0].name == "记录为零" and list(chart.data[0].y) == [0]
+
+    def locked(*args, **kwargs):
+        raise OSError("private path")
+
+    monkeypatch.setattr(ui_tab_emotion, "cached_market_breadth", locked)
+    messages, _ = p.render("emotion")
+    assert "读取失败" in messages and "private path" not in messages
+    assert len(p.ui.figures) == 3 and not p.submitted
 
 
 def test_journal_one_day_brief_explicit_save_and_date_switch(readiness_page, monkeypatch):

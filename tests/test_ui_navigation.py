@@ -80,7 +80,7 @@ def test_ui_render_entrypoints_import_and_signatures():
         render_kpi_header: ["trade_date", "summary", "prev_summary", "zt_df"],
         render_relay_tab: ["day_data", "trade_date"],
         render_anomaly_tab: ["day_data", "trade_date", "bypass_proxy"],
-        render_emotion_tab: ["history_df"],
+        render_emotion_tab: ["history_df", "trade_date"],
         render_journal_tab: ["trade_date", "day_data"],
         render_dragon_radar_tab: [],
         render_theme_tab: ["trade_date", "day_data"],

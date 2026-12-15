@@ -1,6 +1,6 @@
 # 数据结构、模型与接口契约手册 (DATA CONTRACTS)
 
-> **单一事实来源 (Single Source of Truth)** · 当前契约基线 **`v1.14.0`**（2026-12-15）
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线 **`v1.15.0-dev`**（2026-12-15）
 > **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
 
 ---
@@ -127,6 +127,7 @@
 | `ReadinessHint` | `src/data_readiness.py` | 单视图数据就绪度诊断：`view_id`, `status` (`ready`/`partial`/`missing`), `severity` (`ok`/`info`/`warning`/`error`), `title`, `reason`, `missing_summary`, `recommended_pack_id`, `steps`, `action` |
 | `StarterPackSpec` | `src/data_readiness.py` | 同步中心新手 3 档冷启动包定义：`pack_id` (`quick_start`/`short_term_standard`/`full_quant_3y`), `tier_num`, `badge`, `title`, `eta_label`, `summary`, `includes`, `unlocks_views`, `job_title`, `options` |
 | `DataReadinessReport` | `src/data_readiness.py` | 全站双库就绪度报告：`overall_stage` (`empty`/`bootstrap`/`starter_ready`/`short_term_ready`/`quant_ready`), `is_cold_start`, `recommended_pack_id`, `ready_view_count`, `total_view_count`, `metrics`, `gap_status`, `view_hints`, `get_hint(view_id)` |
+| `MarketBreadth` | `src/market_breadth.py` | 单日只读结果。选择日 `trade_date`，按原始涨跌幅、代码升序的 `declines`、`zeros`、`advances` 各含若干 `(code, pct_chg)`，另计 `excluded_status_count`、`invalid_pct_count`。同日重建家数 `rebuilt_counts` 为 `(上涨, 下跌)` 或 `None`。派生 `sample_count`、`row_count`、`summary_matches`。 |
 
 ---
 
@@ -155,12 +156,20 @@
 - **当日增量日K与分层断档回溯引擎 (`src/history_sync.py` → `src/pipeline.py` → `ui/`)**：`compute_daily_bars_gap_from_coverage()` / `detect_daily_bars_gap()`（离线优先 50% 覆盖口径检测尾端与内部断档）→ `ui/common.py::cached_daily_bars_gap(db_fp)`（WAL 指纹缓存，零写库零联网）→ `ui/components/sync_actions.py::render_daily_bars_gap_banner()`（`>7d` 顶部断档黄条一键回溯近 N 天）；`sync_daily_bars_today_tx()`（双层 15:00 收盘守卫 + 停牌 `tradestatus=0` 防零价 + `load_prev_lianban_map` 单 SQL 连板接续 + 断档感知 checkpoint 推进）、`sync_recent_gap_smart()`（`gap=0/1/2..7/>7` 最少接口分层同步）、`sync_baostock_history(lookback_days, start_date, scope, repair_gaps)`（仅按实际 `max_td` 推进 checkpoint，消除 17:30 前误推进缺陷）与 `rebuild_historical_emotion(incremental_days=...)`（15 日预热窗口原子增量重算），已全面接入 `src/pipeline.py::run_unified_sync_pipeline` 7 种 `history_mode`、侧边栏一键盘后快同步及 `ui/tab_sync.py` 同步中心②卡片。
 - **双库数据就绪度诊断与 3 档冷启动向导 (`src/data_readiness.py` → `ui/common.py` → `ui/tab_sync.py`)**：`evaluate_data_readiness()`（单 SQLite `?mode=ro` + 单 DuckDB `read_only=True` 连接、零联网零写库零建空文件、与 `detect_daily_bars_gap()` 共享 `compute_daily_bars_gap_from_coverage()` 同口径，输出 5 维健康指标与全部 11 个子视图结构化 `ReadinessHint`）+ `get_starter_packs()` / `get_starter_pack(pack_id)`（定义 3 档冷启动向导 `PipelineOptions`）→ `ui/common.py::cached_data_readiness(db_fp)`（WAL 指纹缓存）→ `ui/tab_sync.py::_render_cold_start_wizard()`（冷启动自动展开、数据就绪后自动折叠，锚点 `sync-wizard` 已纳入 `PAGE_TOC_MAP["sync_center"]`）。
 
+### 所选复盘日的市场广度与涨幅分布
+
+- `src/market_breadth.py::load_market_breadth(trade_date, *, db_path=DEFAULT_HISTORY_DB_PATH)` 仅在一个只读连接内查询该日（`YYYYMMDD`）的 `daily_bars` 和 `hist_market_daily`。缺库、缺表、缺行按相应来源无记录处理。读库异常由页面单独提示。无建库、补数或回写。
+- 每个代码按日线主键只计一次。先排除 `tradestatus` 非 1 的记录，再排除涨跌幅为空、NaN 或无穷的记录。明细数等于可计算样本数加两类排除数。沿用历史重建对 `pct_chg` 正负的判断，不舍入、不分档。零值可能来自导入兜底，只称「记录为零」。无法据此确认全市场覆盖、未出现的代码或停复牌原因。
+- 仅在有可计算样本且有同日重建汇总时比较涨跌家数，其他情况 `summary_matches=None`。汇总只供对照，不能补足缺失明细。原有评分、溢价、昨日连板匹配和分母均保持不变。
+- `ui/tab_emotion.py::render_emotion_tab(history_df, trade_date=None)` 由 `app.py` 显式传入侧栏日期，通过 `ui/common.py::cached_market_breadth(trade_date, db_fp)` 按日期与数据库指纹缓存。无日期不查广度，不从最近 60 日趋势推断所选日。
+
 ---
 
 ## 6. Contract Changelog（契约变更留痕）
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.15.0-dev` | 2026-12-15 | 情绪周期 | 新增 `MarketBreadth`、`load_market_breadth`、`cached_market_breadth`。情绪页增加可选复盘日期参数及 `emo-market` 目录锚点。无待执行迁移时仅修复落后的 SQLite 版本号。双库结构和同步流程不变。 |
 | `v1.14.0` | 2026-12-15 | 后台任务通知与页面引导 | 新增 `SyncJobManager.poll_notification()` 和 `acknowledge_notification(job_id)`，分离当前通知与审计历史。补记页面就绪提示的复用范围。快照、双库和 JSONL 格式均不变。 |
 | `v1.14.0-phase4b` | 2026-12-15 | 盘后同步接口 | 两个盘后同步函数新增可选关键字参数 `refresh_trades`，统一流水线消除第 1 阶段隐式归因刷新。无表结构变更。 |
 | `v1.14.0-phase4a` | 2026-12-11 | Data Readiness Engine / Sync Center 3-Tier Wizard (Zero Schema Change) | **新增** `src/data_readiness.py`（6 个结构化模型：`DataHealthMetrics`、`ReadinessStepStatus`、`ReadinessAction`、`ReadinessHint`、`StarterPackSpec`、`DataReadinessReport`；单连接严格只读探针 `evaluate_data_readiness()` 与 3 档冷启动包 `get_starter_packs()` / `get_starter_pack()`）；**抽出** `src/history_sync.py::compute_daily_bars_gap_from_coverage()` 供 `detect_daily_bars_gap()` 与就绪度引擎复用零漂移；**新增** `ui/common.py::cached_data_readiness(db_fp)` 与 `PAGE_TOC_MAP["sync_center"]` 锚点 `sync-wizard`；**升级** `ui/tab_sync.py` 健康卡片合并为单次 WAL 缓存只读探针，并新增数据就绪后自动折叠的「新手 3 档冷启动向导」；**零表结构变更**。 |

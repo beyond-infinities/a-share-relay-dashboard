@@ -365,6 +365,23 @@ def test_legacy_v1_5_duckdb_upgrades_safely_and_preserves_bars_and_custom_themes
     assert {"close_above_vwap", "above_vwap_ratio", "intraday_div_to_zt", "first_mover_rank"}.issubset(cols)
 
 
+def test_sqlite_initialization_only_repairs_lagging_user_version(tmp_path: Path):
+    sql_db = tmp_path / "market.db"
+    init_db(sql_db)
+    with get_connection(sql_db) as conn:
+        # Keep an observer open to detect commits even before WAL checkpointing.
+        before = conn.execute("PRAGMA data_version").fetchone()
+        init_db(sql_db)
+        assert conn.execute("PRAGMA data_version").fetchone() == before
+
+        for version in (0, SQLITE_SCHEMA_VERSION + 1):
+            conn.execute(f"PRAGMA user_version = {version}")
+            init_db(sql_db)
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == max(SQLITE_SCHEMA_VERSION, version)
+    assert len(get_sqlite_schema_status(sql_db).migrations_applied) == 1
+    assert not (tmp_path / "backups").exists()
+
+
 def test_migration_idempotency_backup_rotation_and_future_v2_class_a_step(tmp_path: Path):
     sql_db = tmp_path / "market.db"
     duck_db = tmp_path / "history.duckdb"
@@ -397,6 +414,7 @@ def test_migration_idempotency_backup_rotation_and_future_v2_class_a_step(tmp_pa
     )
     with get_connection(sql_db) as conn:
         applied, bkp = run_sqlite_migrations(conn, sql_db, had_existing_tables=True, create_backup=True, migrations=v2_sql)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
     assert applied == [2]
     assert bkp is not None and bkp.exists()
     assert get_sqlite_schema_status(sql_db).current_version == 2

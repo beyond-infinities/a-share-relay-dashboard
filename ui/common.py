@@ -21,6 +21,7 @@ from src.history_store import (
 )
 from src.history_sync import DailyBarsGapStatus, detect_daily_bars_gap
 from src.kline_engine import StockKlineBundle, load_stock_kline_bundle
+from src.market_breadth import MarketBreadth, load_market_breadth
 from src.sync_jobs import SyncJobManager
 
 # A-share color convention: Red = Up/Strong, Green = Down/Weak
@@ -75,6 +76,7 @@ PAGE_TOC_MAP: dict[str, list[tuple[str, str]]] = {
         ("anom-chart", "📉 单股 5 日压异动释放曲线"),
     ],
     "emotion": [
+        ("emo-market", "📊 市场广度与涨幅分布"),
         ("emo-score", "📈 情绪评分 vs 上证指数"),
         ("emo-breadth", "📊 涨跌停广度与溢价"),
         ("emo-table", "📋 历史日度对比表"),
@@ -255,6 +257,12 @@ def cached_daily_bars_gap(
         market_db_path=DEFAULT_DB_PATH,
         allow_network_calendar=False,
     )
+
+
+@st.cache_data(ttl=180, max_entries=32, show_spinner=False)
+def cached_market_breadth(trade_date: str, db_fp: tuple[tuple[int, int], ...]) -> MarketBreadth:
+    """Cache the selected day's detail and comparison together until the DB changes."""
+    return load_market_breadth(trade_date, db_path=DEFAULT_HISTORY_DB_PATH)
 
 
 @st.cache_data(ttl=180, show_spinner=False)
