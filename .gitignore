@@ -10,6 +10,7 @@ __pycache__/
 data/
 # Session-generated reports also stay private with a custom data_dir.
 review_reports/
+review_intraday/
 *.db
 *.duckdb
 *.duckdb.wal

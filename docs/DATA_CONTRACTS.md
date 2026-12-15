@@ -112,6 +112,15 @@
 
 只校验结构与日期，不自动判断内容、交易信号或计划成败。正文仅以纯文本呈现，不解析链接、图片或 HTML，不进入简报、剪贴板按钮、笔记、日志或推送。
 
+<a id="review-intraday"></a>
+### 3.4 盘后个股分时 `<data_dir>/review_intraday/YYYYMMDD/六位代码.json`
+
+- 在仓库根目录用项目 Python 运行 `-m src.review_intraday --date YYYYMMDD --codes 代码 [代码 ...] [--sync] [--at HH:MM[:SS]] [--last N]`。仅沪深 A 股收盘后复盘，按北京时间。默认离线，显式 `--sync` 只顺序补缺。先单连接只读核对同日 `daily_bars`，要求交易状态正常，量与开高低收均为有限正数。无法核对时不写。联网时释放库锁。下载尝试按次记录维护日志，仅记日期、汇总计数和错误类别。
+- UTF-8 JSON v1 含 `schema_version=1`、`source="sina_1m"`、`trade_date`、`code`、`bars`。每条为 `[HH:MM, open, high, low, close, volume, amount]`，未复权价格与该分钟成交额用元，成交量用股。只保存指定股日，按时间升序。新浪常规样本含 09:31–11:30、13:01–14:57 和 15:00 共 238 点，开盘成交合入首条，收盘竞价合入末条。缺项、重复、日线开高低收不符或请求失败均保留原文件。独立于龙头雷达的 `bars_5m`。
+- **整批检查**　参数错误退出 2。`--sync` 目标命中禁止回写目录，或已有日线库查询失败时退出 1。以上情况标准输出为空，原因写入标准错误，不请求行情、不写缓存。日线库文件不存在时仍进入逐股处理。
+- **逐股输出**　按输入首次出现顺序去重，标准输出每个代码一行 JSON，含 `code, trade_date, status`。缺库或缺有效日线返回 `no_daily`。成功为 `cached` 或 `synced`，`bars` 返回截至指定时刻已结束的末 N 条（默认 1 条，默认截止 15:00），各条含 `time, open, high, low, close, volume, amount, vwap`。均价为当日截至该条的累计成交额除以累计成交股数，零量时为 null。首条之前返回空数组。无未来分钟、无秒内先后推断。
+- **整次退出码**　全部成功退出 0。任一股票失败或维护日志写入失败退出 1，保留逐股输出与已保存的缓存。日志失败另报标准错误。逐股判断使用 `status`，仅非空成功行可用于核对分时。
+
 ---
 
 ## 4. 核心 Python 数据模型 (`@dataclass`) 清单
@@ -160,6 +169,7 @@
 | 涨停/昨涨/炸板/跌停池 | `ak.stock_zt_pool*_em(date)` (东财 `push2ex`) | `src/fetcher.py` | 校验 `_verify_eastmoney_qdate()`；`zb`/`dt` 仅支持近 30 天；空跌停池捕 `TypeError` |
 | 大盘与 4 条监管基准指数 | 主源 `ak.index_zh_daily_tx` / 兜底 `ak.index_zh_daily_sina` | `src/fetcher.py`, `src/anomaly_monitor.py` | 禁用 `push2his`；对标 `sh000002`/`sz399107`/`sz399102`/`sh000688` |
 | 历史日线 / 前复权 / 5m 线 | Baostock `query_history_k_data_plus` (`adjustflag='3'/'2'`, `frequency='d'/'5'`) | `src/history_sync.py`, `src/theme_engine.py`, `src/anomaly_monitor.py`, `src/kline_engine.py` | 必须设 `socket.setdefaulttimeout(15-20s)` 并在 `finally` 恢复 + `bs.logout()` |
+| 盘后复盘按需 1 分钟线 | 新浪 `quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData`，`scale=1` | `src/review_intraday.py` | 近期滚动窗口，按目标日过滤。仅传行情代码和行情参数，独立 Session 遵循代理配置，有限超时。详见 [§3.4](#review-intraday)。 |
 | 当日实时收盘/单股与全市场 OHLCV | `https://qt.gtimg.cn/q={sh/sz}{code}` | `src/common/tx_quotes.py` (`anomaly_monitor.py`, `kline_engine.py`, `history_sync.py`) | 独立 `requests.Session()`（`trust_env = not bypass_proxy`）；全市场批同步每批 60–80 股 + 15:00/报价时间戳收盘守卫 + `volume<=0` 停牌零价守卫；K 线单股仅在 `len(missing_days)==1` 触发，超时 `(1.5, 2.5)` |
 | 现代概念多标签 | `emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax` | `src/concept_sync.py` | 仅取 `IS_PRECISE is not None`；禁用 `push2` 概念分页 |
 
@@ -198,7 +208,8 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
-| `v1.16.0-dev` | 2026-12-16 | 交割单 | 新增账本增量起点与拟写成交只读检查。未改表结构、哈希。 |
+| `v1.16.0-dev` | 2026-12-16 | 交割单、分时复盘 | 新增账本增量起点与拟写成交只读检查。明确分时整批失败、逐股结果和日志失败的输出约定。未改表结构、哈希或退出码。 |
+| `v1.16.0-dev` | 2026-12-15 | 盘后复盘 | 登记按需 1 分钟线命令、行情源、本地文件 v1 和时点裁剪。双库表结构不变。 |
 | `v1.16.0-dev` | 2026-12-15 | 简报与笔记 | 登记本地报告 JSON v1、`ReviewReport`、`load_review_report` 与 `journal-report` 锚点。原简报、门面和双库结构不变。 |
 | `v1.15.0-dev` | 2026-12-15 | 情绪周期 | 新增 `MarketBreadth`、`load_market_breadth`、`cached_market_breadth`。情绪页增加可选复盘日期参数及 `emo-market` 目录锚点。无待执行迁移时仅修复落后的 SQLite 版本号。双库结构和同步流程不变。 |
 | `v1.14.0` | 2026-12-15 | 后台任务通知与页面引导 | 新增 `SyncJobManager.poll_notification()` 和 `acknowledge_notification(job_id)`，分离当前通知与审计历史。补记页面就绪提示的复用范围。快照、双库和 JSONL 格式均不变。 |
