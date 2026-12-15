@@ -14,12 +14,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from scripts import request_flow as flow
-from src.config import DEFAULT_CONFIG_FILENAME, load_local_config
+from src.config import DEFAULT_CONFIG_FILENAME, load_local_config, tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ".agent-local"
 NOTES = {"product": "DISCUSSIONS.local.md", "review": "TRADING_PRINCIPLES.local.md",
          "sync": "STATUS.local.md", "engineer": "ENGINEERING.local.md"}
+# These are delegation targets. Never pass their names to the write commands.
+PROFILES = {"relay_pm": "product", "relay_engineer": "engineer", "relay_journal": "review",
+            "relay_sync": "sync", "relay_qa": "readonly"}
+PROFILE_FILES = {name: f".codex/agents/{name}.toml" for name in PROFILES}
 
 
 class Denied(Exception):
@@ -127,7 +131,8 @@ def check_paths(role, names, cfg):
             lower = name.lower()
             require((".local." not in lower or name == "config.local.example.toml")
                     and not lower.endswith((".db", ".duckdb", ".sqlite", ".sqlite3", ".csv", ".xlsx"))
-                    and (name in {"AGENTS.md", "GEMINI.md", "DECISIONS.md", "STATUS.md", "README.md",
+                    and (name in PROFILE_FILES.values()
+                         or name in {"AGENTS.md", "GEMINI.md", "DECISIONS.md", "STATUS.md", "README.md",
                                   ".gitignore", "app.py", "run.bat", "LICENSE", "requirements.txt",
                                   "config.local.example.toml", ".streamlit/config.toml"}
                          or name.startswith(("src/", "ui/", "tests/", "scripts/", "docs/",
@@ -276,6 +281,14 @@ def primary(key, source):
         key = row["receipt"]["duplicate_of"]
 
 
+def request_view(key):
+    """Resolve the same primary chain before serving either read-only view."""
+    row, journal = request_item(key)
+    if row["receipt"]["status"] == "duplicate":
+        row["primary"] = primary(row["receipt"]["duplicate_of"], key)
+    return row, journal
+
+
 def inbox(args):
     items, damaged = [], []
     if args.id:
@@ -293,10 +306,8 @@ def inbox(args):
         key = path.name.split(".")[0]
         try:
             require(path.name == f"{key}.request.json", "invalid request filename")
-            row, journal = request_item(key)
+            row, journal = request_view(key)
             stage = row["receipt"]["status"]
-            if stage == "duplicate":
-                row["primary"] = primary(row["receipt"]["duplicate_of"], key)
             if args.id:
                 row.update(history=journal["events"], legacy=journal["legacy"])
             if args.open and stage in ("done", "duplicate"):
@@ -344,6 +355,33 @@ def update_request(args):
     return {"id": key, "ticket": result["ticket"], "status": result["receipt"]["status"]}
 
 
+def profiles(args):
+    """Inspect local files only. Actual discovery and invocation belong to Codex."""
+    require(tomllib is not None, "TOML reader unavailable")
+    result = {"profiles": []}
+    for name in ([args.name] if args.name else PROFILES):
+        path = local_path(PROFILE_FILES[name])
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        flags = {"apps", "plugins", "memories", "request_permissions_tool"}
+        if name in ("relay_pm", "relay_journal", "relay_sync"):
+            flags.add("shell_tool")
+        instructions = config.get("developer_instructions")
+        require(set(config) == {"name", "description", "developer_instructions", "features"}
+                and config["name"] == name and isinstance(config["description"], str)
+                and config["description"].strip() and isinstance(instructions, str)
+                and "只读" in instructions and "父会话" in instructions
+                and isinstance(config["features"], dict) and set(config["features"]) == flags
+                and all(v is False for v in config["features"].values()),
+                f"unexpected role configuration for {name}")
+        result["profiles"].append(dict(name=name, role=PROFILES[name], access="readonly",
+                                       description=config["description"]))
+    if args.id:
+        item, _ = request_view(args.id)
+        result["request"] = dict(id=item["id"], source=item["role"], stage=item["receipt"]["status"],
+                                 **{k: item["plan"][k] for k in flow.CHOICES})
+    return result
+
+
 def run(args):
     require(local_path(".git").is_dir(), "use the primary checkout")
     private(LOCAL + "/")
@@ -353,6 +391,8 @@ def run(args):
         return {"self": session(), **status()}
     if cmd == "inbox":
         return inbox(args)
+    if cmd == "roles":
+        return profiles(args)
     cfg = write_config()
     check_location(local_path(LOCAL), cfg)
     if cmd == "check":
@@ -427,6 +467,9 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
     request_commands(sub)
+    roles = sub.add_parser("roles", help="inspect local Codex role files without invoking agents")
+    roles.add_argument("name", nargs="?", choices=PROFILES)
+    roles.add_argument("--id", help="include only non-narrative request metadata")
     for cmd in ("status", "check", "audit",
                 "claim", "plan", "release", "takeover", "reset"):
         p = sub.add_parser(cmd)

@@ -9,6 +9,8 @@ description: >-
 
 # Safe Four-Stage Iteration Workflow (`PITFALL #22`)
 
+Use [project subagents](../../../docs/NATIVE_AGENTS.md) only for bounded read-only assignments. `relay_engineer` may assess scope, while a fresh `relay_qa` can independently review actual changes. Only the registered parent writes code. An unavailable custom role must be reported accurately. An independent read-only reviewer with access to the candidate can still complete the review.
+
 Start with `inbox --open --brief` and inspect only relevant IDs. Follow [the request workflow](../../../docs/REQUESTS.md) for confirmed scope, version planning, verification evidence and user acceptance. Preserve ticket IDs and the next action in the handoff. A green test run alone cannot close a ticket.
 
 Keep the main conversation clean, sharp, and within a single verifiable checkpoint by separating **exploration**, **planning**, **coding**, and **independent review**.
