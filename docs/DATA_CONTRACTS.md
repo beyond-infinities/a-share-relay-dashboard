@@ -165,6 +165,13 @@
 
 ### 5.2 核心跨模块公开接口约定
 
+<a id="tzzb-reconciliation"></a>
+**账本同步只读检查**　[交割单同步技能](../.agents/skills/sync-tzzb-trades/SKILL.md) 调用 `src/tzzb_reconciliation.py`。两个函数仅查询传入的 SQLite 连接，不请求账本、不写库。库表和成交哈希均无账户字段，调用方须先核实本库与本批来源均属同一账户。仅 `same_account=True` 可继续，其他情况仅分来源核对。
+
+- `money_history_start(conn, *, same_account, end_date, requested_from=None, covered_through=None, agreed_from=None) -> str` 返回含首日的查询起点。日期为有效的八位 `YYYYMMDD` 字符串。用户明确指定的起点优先。否则从同一账户连续核对到的日期与更早的账本待核费日期中取早者。无可信覆盖时回到已约定起点。仅在本机交接中记录连续核对范围，不能用最新成交日推算覆盖。
+- `check_execution_changes(conn, changes, *, same_account) -> None` 接收已逐笔配对后的拟写完整记录。补全带原 `id`，新增不带 `id`。无委托号用空字符串，预检拒绝预览占位值 `row-数字` 和 `nan`。用 `compute_execution_hash` 核对最终哈希，排查重复修改、批内冲突和与库中其他行的冲突。调用方负责核对成交要素、笔数和权限。
+- 账户不明、范围无效或冲突均以 `ValueError` 拒绝该操作。冲突组留待核实，不以 `INSERT OR IGNORE` 的跳过数认定重复成交。
+
 - **本地复盘报告**　`src/review_report.py::load_review_report(trade_date: str, *, data_dir: Path | None = None) -> ReviewReport`。只在「简报与笔记」有匹配快照时按日读取，无缓存、不建目录、不回退到其他日期。状态为 `ready`、`missing`（目录或文件缺失）、`invalid`（日期参数、编码、结构、版本或大小不合约）、`date_mismatch`（报告日期与所选日不同）或 `unreadable`（路径不支持或读取失败）。异常仅在报告区提示。编辑器草稿按日保留在当前会话，只有显式保存笔记才更新该日 `daily_summary.notes`。
 - **K 线单连接聚合读**：`src/history_store.py::load_stock_kline_duckdb_payload(code, benchmark_index=...)` → `src/kline_engine.py::load_stock_kline_bundle(...)` → `ui/common.py::cached_stock_kline_bundle(..., db_fp)` → `ui/stock_viewer.py::render_stock_kline_panel(...)`
 - **异动监管扫描**：`src/anomaly_monitor.py::scan_market_severe_anomalies(...)` → `ui/common.py::cached_scan_severe_anomalies(..., db_fp)`（高标/连板页共享指纹缓存）
@@ -191,6 +198,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-16 | 交割单 | 新增账本增量起点与拟写成交只读检查。未改表结构、哈希。 |
 | `v1.16.0-dev` | 2026-12-15 | 简报与笔记 | 登记本地报告 JSON v1、`ReviewReport`、`load_review_report` 与 `journal-report` 锚点。原简报、门面和双库结构不变。 |
 | `v1.15.0-dev` | 2026-12-15 | 情绪周期 | 新增 `MarketBreadth`、`load_market_breadth`、`cached_market_breadth`。情绪页增加可选复盘日期参数及 `emo-market` 目录锚点。无待执行迁移时仅修复落后的 SQLite 版本号。双库结构和同步流程不变。 |
 | `v1.14.0` | 2026-12-15 | 后台任务通知与页面引导 | 新增 `SyncJobManager.poll_notification()` 和 `acknowledge_notification(job_id)`，分离当前通知与审计历史。补记页面就绪提示的复用范围。快照、双库和 JSONL 格式均不变。 |

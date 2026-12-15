@@ -4,7 +4,7 @@
 - **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE)）
 - **默认分支**：`origin/main`
 - **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)，终端运行 `.\.venv\Scripts\python.exe -m src.config` 可一键核查生效态）
-- **自动化测试基线**　`pytest -v` **144/144 通过，0 警告**。覆盖本地报告读取、错日与草稿保护、市场广度与历史切日、双库契约与迁移、数据就绪度、空库和就绪库各 11 个子视图、同步通知跨会话去重、流水线端到端、量化引擎黄金样本及配置与导航检查。
+- **自动化测试基线**　`pytest -v` **157/157 通过，0 警告**。覆盖账本连续核对范围、账户与分笔冲突检查、本地报告读取、错日与草稿保护、市场广度与历史切日、双库契约与迁移、数据就绪度、空库和就绪库各 11 个子视图、同步通知跨会话去重、流水线端到端、量化引擎黄金样本及配置与导航检查。
 
 ---
 
@@ -34,6 +34,7 @@
 > 个人机器的实时库体量、同步日期与交割单统计不纳入版本控制，统一记录在本机被 `.gitignore` 忽略的 `STATUS.local.md` 中，或直接在 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 实时查看。
 
 - **`<data_dir>/review_reports/YYYYMMDD.json`**　[生成说明](docs/USER_GUIDE.md#local-review-report)、[报告模板](docs/review_report.template.json)和[合成示例](docs/review_report.example.json)。个人报告仅存本机。
+- **账本会话同步**　[交割单同步技能](.agents/skills/sync-tzzb-trades/SKILL.md) 按同一账户的连续核对范围回查，写入前检查批内和库内的成交哈希。账户不明时仅分来源核对。
 - **`data/market.db` (SQLite WAL)**（可通过 `config.local.toml` 的 `[paths].data_dir` / `market_db` 重定向）：
   - 存放每日涨跌停/炸板/昨日涨停池、情绪汇总、复盘笔记、交割单流水与回合归因、策略运行记录及纯本地 `ui_usage_events` 使用频次埋点。
 - **`data/history.duckdb` (DuckDB)**（可通过 `config.local.toml` 的 `[paths].data_dir` / `history_db` 重定向）：

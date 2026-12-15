@@ -19,6 +19,7 @@
 - **详细技术架构与版本日志**：[docs/DEVELOPER_CONTEXT.md](docs/DEVELOPER_CONTEXT.md)
 - **协作、复核与交接**：[docs/AI_COLLABORATION.md](docs/AI_COLLABORATION.md)
 - **专题规则与工作流技能**：`.agents/rules/*.md` 与 `.agents/skills/*/SKILL.md`
+- **同花顺账本 MCP 交割单**　同步或对账时按 [交割单同步技能](.agents/skills/sync-tzzb-trades/SKILL.md) 处理。当日费用待核，下次同步回查。
 
 ## 2. 本机配置与状态消费协议（Agent / Gemini / 脚本必读）
 
