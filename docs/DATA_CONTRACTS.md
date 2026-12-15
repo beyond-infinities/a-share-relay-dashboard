@@ -1,6 +1,6 @@
 # 数据结构、模型与接口契约手册 (DATA CONTRACTS)
 
-> **单一事实来源 (Single Source of Truth)** · 当前契约基线：**`v1.14.0-phase4a`**（2026-12-11）  
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线 **`v1.14.0`**（2026-12-15）
 > **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
 
 ---
@@ -146,6 +146,8 @@
 - **K 线单连接聚合读**：`src/history_store.py::load_stock_kline_duckdb_payload(code, benchmark_index=...)` → `src/kline_engine.py::load_stock_kline_bundle(...)` → `ui/common.py::cached_stock_kline_bundle(..., db_fp)` → `ui/stock_viewer.py::render_stock_kline_panel(...)`
 - **异动监管扫描**：`src/anomaly_monitor.py::scan_market_severe_anomalies(...)` → `ui/common.py::cached_scan_severe_anomalies(..., db_fp)`（高标/连板页共享指纹缓存）
 - **后台异步任务与审计日志**：`ui/common.py::get_sync_job_manager()` → `SyncJobManager.submit_pipeline(...)` / `submit_task(...)` → `src/job_logger.py::persist_job_log(...)`（SQLite + JSONL）
+- **后台任务通知**由同一个 `SyncJobManager` 的所有页面共享。`poll_notification() -> tuple[SyncJobSnapshot | None, bool]` 优先返回运行中进度，否则返回本实例最近一次尚未确认的完成或失败快照，无待处理项时返回 `(None, False)`。锁内仅首次取得该终态的调用返回 `True`，用于一次性 Toast。新任务结束会替换旧通知。`acknowledge_notification(job_id: str) -> None` 只确认匹配的任务，重复或过期确认无效。通知不写库，重启恢复的日志仅供 `get_history()` 和 `get_latest_snapshot()` 查询。
+- **页面就绪提示**由 `app.main()` 在连板、简报、情绪、异动、题材轮动、龙头及策略页通过 `bind_render_readiness_report()` 共享本次渲染的报告。`render_readiness_banner()` 只在有缺项时展示，补齐操作由用户主动提交。连板与简报空库快捷操作分别补近 15 个和 1 个交易日的盘后数据，均关闭交割单归因。同步中心提供分档向导，K 线弹窗独立检查缺口。
 - **盘后同步与交割单归因**：直接调用 `src/sync.py` 的 `sync_latest_n_days` 或 `sync_trade_dates` 时，关键字参数 `refresh_trades=True` 保留成功写入快照后刷新归因的默认行为。统一流水线在第 1 阶段传入 `False`，仅第 5 阶段按 `PipelineOptions.refresh_trades` 使用任务指定的双库刷新一次。关闭时不触发归因，盘后阶段仍尝试更新监管基准指数与候选股前复权缓存。
 - **UI 导航单一事实来源**：`ui/common.py::WORKSPACE_NAV`、`VIEW_LABELS`、`PAGE_TOC_MAP` 与 `app.py` 路由、`ui/tab_*.py` 签名由 `tests/test_ui_navigation.py` 强校验。
 - **版本化 Schema 迁移与只读体检**：`src/migrations.py::run_sqlite_migrations` / `run_duckdb_migrations` / `get_*_schema_status`（由 `tests/test_migrations.py` 守护 3 代历史老库升级）；`src/diagnostics.py::collect_readonly_diagnostics` / `compare_diagnostic_fingerprints`（严格只读，零写库零联网，用于重构前后指纹对比）。
@@ -159,6 +161,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.14.0` | 2026-12-15 | 后台任务通知与页面引导 | 新增 `SyncJobManager.poll_notification()` 和 `acknowledge_notification(job_id)`，分离当前通知与审计历史。补记页面就绪提示的复用范围。快照、双库和 JSONL 格式均不变。 |
 | `v1.14.0-phase4b` | 2026-12-15 | 盘后同步接口 | 两个盘后同步函数新增可选关键字参数 `refresh_trades`，统一流水线消除第 1 阶段隐式归因刷新。无表结构变更。 |
 | `v1.14.0-phase4a` | 2026-12-11 | Data Readiness Engine / Sync Center 3-Tier Wizard (Zero Schema Change) | **新增** `src/data_readiness.py`（6 个结构化模型：`DataHealthMetrics`、`ReadinessStepStatus`、`ReadinessAction`、`ReadinessHint`、`StarterPackSpec`、`DataReadinessReport`；单连接严格只读探针 `evaluate_data_readiness()` 与 3 档冷启动包 `get_starter_packs()` / `get_starter_pack()`）；**抽出** `src/history_sync.py::compute_daily_bars_gap_from_coverage()` 供 `detect_daily_bars_gap()` 与就绪度引擎复用零漂移；**新增** `ui/common.py::cached_data_readiness(db_fp)` 与 `PAGE_TOC_MAP["sync_center"]` 锚点 `sync-wizard`；**升级** `ui/tab_sync.py` 健康卡片合并为单次 WAL 缓存只读探针，并新增数据就绪后自动折叠的「新手 3 档冷启动向导」；**零表结构变更**。 |
 | `v1.13.0` | 2026-12-11 | Pipeline / UI Gap Banner / Sync Center (Phase 3B, Zero Schema Change) | **扩展** `src/pipeline.py::PipelineOptions`（新增 `history_lookback_days=30`、`history_repair_gaps=False`、`history_max_auto_gap_days=7`，支持 `none`/`smart_gap`/`today_tx`/`recent_n_days`/`active_core`/`trades_only`/`full_market` 7 种 `history_mode` 100% 向后兼容）与 Stage 2 分发（盘中跳过视作非致命告警，批全败才标失败）；**新增** `ui/common.py::cached_daily_bars_gap(db_fp)`（WAL 指纹缓存，严格只读离线优先）与 `ui/components/sync_actions.py::render_daily_bars_gap_banner()`（`>7` 天断档顶部黄条 + 可调 N 天一键后台回溯）；**升级** `app.py` 侧边栏一键盘后快同步与 `ui/tab_sync.py` `daily_eod` 预设默认开启 `history_mode="smart_gap"`，升级同步中心②卡片支持当日全市场 / 近 N 天回溯（5/7/15/30/60/90 天）/ 核心活跃股快补 / 1–3 年完整底座；**零表结构变更**。 |

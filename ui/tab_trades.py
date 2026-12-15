@@ -80,9 +80,9 @@ def render_trades_tab() -> None:
             f"（{fmt_date(hist_stats['min_date'])} ~ {fmt_date(hist_stats['max_date'])}） | "
             f"已重建全市场历史情绪 **{hist_stats['rebuilt_days']}** 天 · 如需补齐 K 线或刷新归因请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」**"
         )
-    else:
+    elif not exec_df.empty:
         st.info(
-            "🗄️ **历史行情底座 (`data/history.duckdb`) 尚未初始化**：请前往 **「⚙️ 数据与系统 → 🔄 数据同步与任务」** 一键补齐交割单个股 K 线或全市场近 3 年日线与历史大盘情绪。"
+            "已导入成交，当前还没有日线。请在「数据与系统 → 数据同步与任务」补齐交割单个股日线并刷新归因。"
         )
 
     render_section_anchor("tr-import")
@@ -180,7 +180,10 @@ def render_trades_tab() -> None:
                             st.info("该笔完全相同的成交记录已存在（已自动去重）。")
 
     if trips_df.empty:
-        st.info("暂无成交记录。请在上方上传券商导出的 CSV/Excel 交割单，或下载示例模板试跑效果。")
+        if exec_df.empty:
+            st.info("暂无成交记录。请在上方上传券商导出的 CSV/Excel 交割单，或手工录入成交。可下载示例模板查看格式。")
+        else:
+            st.info("已导入成交，暂无可展示的交易回合。可到「数据与系统 → 数据同步与任务」刷新交割单归因。")
         return
 
     trips_df = attach_concept_tags(trips_df, max_tags=5)

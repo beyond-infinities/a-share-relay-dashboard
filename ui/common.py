@@ -378,11 +378,24 @@ def get_sync_job_manager() -> SyncJobManager:
     )
 
 
+def _request_sync_refresh(job_id: str) -> None:
+    """Preserve this page's click even if another tab has already dismissed its banner."""
+    st.session_state["_sync_refresh_job_id"] = job_id
+
+
 @st.fragment(run_every=3)
 def render_async_sync_banner() -> None:
     """Poll background sync job status every 3s without rerunning the main page; fire Toast on completion."""
     mgr = get_sync_job_manager()
-    snap = mgr.get_latest_snapshot()
+    # Handle the clicked job before polling, so a newer job keeps its first alert.
+    refresh_id = st.session_state.pop("_sync_refresh_job_id", None)
+    if refresh_id is not None:
+        mgr.acknowledge_notification(refresh_id)
+        bump_data_cache_version()
+        st.rerun(scope="app")
+        return
+
+    snap, first_alert = mgr.poll_notification()
     if snap is None:
         return
 
@@ -397,33 +410,28 @@ def render_async_sync_banner() -> None:
             )
         return
 
-    # Job finished: fire one-time toast notification per job_id
-    toasted_id = st.session_state.get("_toasted_sync_job_id")
-    if toasted_id != snap.job_id:
+    if first_alert:
         if snap.status == "completed":
             st.toast(f"✅ 后台同步「{snap.title}」已完成（耗时 {snap.elapsed_sec:.1f}s）！", icon="✅")
         else:
             st.toast(f"⚠️ 后台任务「{snap.title}」结束（存在异常，请到同步中心查看详情）", icon="⚠️")
-        st.session_state["_toasted_sync_job_id"] = snap.job_id
 
-    # Show non-disruptive manual refresh banner until user clicks refresh or dismisses
-    ack_id = st.session_state.get("_ack_sync_job_id")
-    if ack_id != snap.job_id:
-        with st.container(border=True):
-            c_msg, c_ref, c_cls = st.columns([3.2, 1.0, 0.7])
-            if snap.status == "completed":
-                c_msg.success(
-                    f"✅ 后台任务 **「{snap.title}」** 已于 `{snap.finished_at}` 完成（耗时 {snap.elapsed_sec:.1f}s），"
-                    "点击右侧按钮刷新加载最新数据。"
-                )
-            else:
-                c_msg.warning(
-                    f"⚠️ 后台任务 **「{snap.title}」** 结束但存在异常（{snap.error or '详见同步中心日志'}）。"
-                )
-            if c_ref.button("🔄 刷新最新数据", type="primary", use_container_width=True, key=f"banner_ref_{snap.job_id}"):
-                st.session_state["_ack_sync_job_id"] = snap.job_id
-                bump_data_cache_version()
-                st.rerun(scope="app")
-            if c_cls.button("✖️ 稍后", use_container_width=True, key=f"banner_cls_{snap.job_id}"):
-                st.session_state["_ack_sync_job_id"] = snap.job_id
-                st.rerun()
+    with st.container(border=True):
+        c_msg, c_ref, c_cls = st.columns([3.2, 1.0, 0.7])
+        if snap.status == "completed":
+            c_msg.success(
+                f"✅ 后台任务 **「{snap.title}」** 已于 `{snap.finished_at}` 完成（耗时 {snap.elapsed_sec:.1f}s），"
+                "点击右侧按钮刷新加载最新数据。"
+            )
+        else:
+            c_msg.warning(
+                f"⚠️ 后台任务 **「{snap.title}」** 结束但存在异常（{snap.error or '详见同步中心日志'}）。"
+            )
+        c_ref.button(
+            "🔄 刷新最新数据", type="primary", use_container_width=True, key=f"banner_ref_{snap.job_id}",
+            on_click=_request_sync_refresh, args=(snap.job_id,),
+        )
+        c_cls.button(
+            "✖️ 稍后", use_container_width=True, key=f"banner_cls_{snap.job_id}",
+            on_click=mgr.acknowledge_notification, args=(snap.job_id,),
+        )

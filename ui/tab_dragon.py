@@ -43,8 +43,8 @@ def render_custom_themes_tab() -> None:
     """Render dedicated Custom Curated Themes (CUSTOM_*) manager sub-view."""
     st.subheader("📌 自定义 / 导入开盘啦精选题材库")
     st.caption(
-        "粘贴股票中文简称或 6 位代码即可永久写入本地 `CUSTOM_*` 精选题材，全站置顶排序且**永远不会被 F10 自动同步覆盖**；"
-        "底层日线与交易数据依然单副本存储。"
+        "保存时按本地股票代码表匹配中文简称或 6 位代码。匹配成功的成分股会写入本地 `CUSTOM_*` 精选题材，"
+        "全站置顶展示，**F10 自动同步不会覆盖**。"
     )
 
     ct_l, ct_r = st.columns([1.1, 1.05])
@@ -93,7 +93,8 @@ def render_custom_themes_tab() -> None:
         ct_df = load_custom_themes()
         if ct_df.empty:
             st.info(
-                "暂无自定义精选题材。你可以随时把开盘啦 / 同花顺里的主线核心股粘贴到左侧入库，永远不会被自动同步覆盖。"
+                "暂无自定义精选题材。若尚未初始化股票代码表，请先到「数据与系统 → 数据同步与任务」"
+                "运行新手向导的「极速上手包」。任务完成后刷新页面，再在左侧导入成分股。"
             )
         else:
             st.dataframe(

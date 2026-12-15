@@ -161,6 +161,9 @@ def test_sync_job_manager_async_lifecycle_and_concurrency_guard():
     assert ok is True
     assert snap.status == "running"
     assert started.wait(timeout=2.0)
+    progress, first_alert = mgr.poll_notification()
+    assert progress.job_id == snap.job_id and progress.status == "running"
+    assert not first_alert
 
     # Concurrent submission must be rejected cleanly while running
     ok2, msg2 = mgr.submit_task("重复任务", lambda cb: PipelineReport())
@@ -180,6 +183,8 @@ def test_sync_job_manager_async_lifecycle_and_concurrency_guard():
     assert final.progress == 1.0
     assert final.report is not None and final.report.all_ok is True
     assert len(mgr.get_history()) == 1
+    assert mgr.poll_notification() == (final, True)
+    assert mgr.poll_notification() == (final, False)
 
     # Verify exception handling marks job as failed cleanly
     def _boom(_cb):
@@ -196,6 +201,11 @@ def test_sync_job_manager_async_lifecycle_and_concurrency_guard():
     assert err_snap is not None
     assert err_snap.status == "failed"
     assert "boom" in (err_snap.error or "")
+    mgr.acknowledge_notification(final.job_id)
+    assert mgr.poll_notification() == (err_snap, True)
+    mgr.acknowledge_notification(err_snap.job_id)
+    assert mgr.poll_notification() == (None, False)
+    assert mgr.get_latest_snapshot() == err_snap
 
 
 def test_sync_job_manager_submit_pipeline_uses_instance_db_paths(tmp_path):

@@ -139,6 +139,9 @@ class SyncJobManager:
         self._active_job: SyncJobSnapshot | None = None
         self._active_start_ts: float = 0.0
         self._history: list[SyncJobSnapshot] = []
+        # Only a live completion can publish a notification. Restored logs are audit history.
+        self._pending_notification: SyncJobSnapshot | None = None
+        self._notification_announced = False
 
         if self._persist:
             try:
@@ -183,6 +186,23 @@ class SyncJobManager:
             if self._history:
                 return self._clone(self._history[0])
             return None
+
+    def poll_notification(self) -> tuple[SyncJobSnapshot | None, bool]:
+        """Return progress or the latest pending result, claiming its first alert atomically."""
+        with self._lock:
+            if self._active_job is not None:
+                return self._clone(self._active_job), False
+            if self._pending_notification is None:
+                return None, False
+            first_alert = not self._notification_announced
+            self._notification_announced = True
+            return self._clone(self._pending_notification), first_alert
+
+    def acknowledge_notification(self, job_id: str) -> None:
+        """Dismiss only the result displayed to the caller, even if a newer job has finished."""
+        with self._lock:
+            if self._pending_notification is not None and self._pending_notification.job_id == job_id:
+                self._pending_notification = None
 
     def get_history(self) -> list[SyncJobSnapshot]:
         with self._lock:
@@ -295,6 +315,8 @@ class SyncJobManager:
             cloned = self._clone(self._active_job)
             self._history.insert(0, cloned)
             self._history = self._history[: self._max_history]
+            self._pending_notification = cloned
+            self._notification_announced = False
             self._active_job = None
             self._active_start_ts = 0.0
 

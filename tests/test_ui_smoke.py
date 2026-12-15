@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 import functools
 import inspect
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,7 @@ from src.config import LocalConfig
 from src.db import DEFAULT_DB_PATH, init_db, load_daily_summaries, load_day_data, record_usage_event
 from src.history_store import DEFAULT_HISTORY_DB_PATH, init_history_db
 from src.job_logger import JobLogRecord, capture_db_state_snapshot, persist_job_log, record_standalone_job_log
+from src.pipeline import PipelineReport
 from src.sync_jobs import SyncJobManager
 from tests.test_golden_regression import _seed_golden_market
 import ui.common as ui_common
@@ -60,6 +62,7 @@ class _DummyStreamlit:
         self.messages: list[tuple[str, str]] = []
         self.expanders: list[tuple[str, bool]] = []
         self.buttons: list[dict[str, Any]] = []
+        self.button_callbacks: dict[str, functools.partial] = {}
         self.selectboxes: list[dict[str, Any]] = []
         self.metrics: list[tuple[str, str, str]] = []
         self.clicked_keys: set[str] = set()
@@ -188,6 +191,8 @@ class _DummyStreamlit:
         )
         if bool(disabled):
             return False
+        if kwargs.get("on_click"):
+            self.button_callbacks[key or label] = functools.partial(kwargs["on_click"], *kwargs.get("args", ()))
         return (key or label) in self.clicked_keys
 
     def form_submit_button(self, *args, **kwargs):
@@ -464,6 +469,76 @@ def _file_stat_sig(path: Path) -> tuple[int, int] | None:
     return (s.st_mtime_ns, s.st_size)
 
 
+@pytest.mark.parametrize("action", ["ref", "cls"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_sync_banner_once_across_sessions(monkeypatch, action, failed):
+    mgr = SyncJobManager(persist=False)
+    monkeypatch.setattr(ui_common, "get_sync_job_manager", lambda: mgr)
+    render = inspect.unwrap(ui_common.render_async_sync_banner)
+
+    def finish_job():
+        def runner(cb):
+            if failed:
+                raise RuntimeError("测试异常")
+            return PipelineReport()
+
+        ok, job = mgr.submit_task("同名任务", runner)
+        assert ok
+        deadline = time.monotonic() + 3
+        while mgr.is_running() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not mgr.is_running()
+        return job.job_id
+
+    ui = _DummyStreamlit()
+    monkeypatch.setattr(ui_common, "st", ui)
+    job_id = finish_job()
+    render()
+    render()
+    assert len(ui.toasts) == 1 and "同名任务" in ui.toasts[0]
+    assert ("异常" in ui.toasts[0]) == failed
+    kind, message = ui.messages[-1]
+    assert kind == ("warning" if failed else "success")
+    assert ("测试异常" in message) == failed
+    assert not ui.reruns
+
+    # A second tab can still act on the banner without another toast.
+    other = _DummyStreamlit()
+    monkeypatch.setattr(ui_common, "st", other)
+    render()
+    assert other.messages == [(kind, message)] and not other.toasts
+    # Streamlit invokes the callback from the previous render before redrawing the fragment.
+    other.button_callbacks[f"banner_{action}_{job_id}"]()
+    render()
+    assert other.reruns == (["app"] if action == "ref" else [])
+    assert other.session_state.get("_data_cache_ver", 0) == int(action == "ref")
+
+    reopened = _DummyStreamlit()
+    monkeypatch.setattr(ui_common, "st", reopened)
+    render()
+    assert not (reopened.messages or reopened.toasts or reopened.buttons or reopened.reruns)
+    assert mgr.get_latest_snapshot().job_id == job_id
+    assert mgr.get_history()[0].status == ("failed" if failed else "completed")
+
+    # The original tab clicks its still-visible refresh button after the other tab's
+    # dismissal, either while idle or after the next job has already completed.
+    next_id = finish_job() if action == "ref" else None
+    monkeypatch.setattr(ui_common, "st", ui)
+    ui.button_callbacks[f"banner_ref_{job_id}"]()
+    render()
+    assert ui.reruns == ["app"] and ui.session_state["_data_cache_ver"] == 1
+    assert "_sync_refresh_job_id" not in ui.session_state
+    next_id = next_id or finish_job()
+    monkeypatch.setattr(ui_common, "st", reopened)
+    render()
+    assert len(reopened.toasts) == 1
+    assert [b["key"] for b in reopened.buttons] == [f"banner_ref_{next_id}", f"banner_cls_{next_id}"]
+    monkeypatch.setattr(ui_common, "st", ui)
+    render()
+    assert ui.reruns == ["app"] and ui.session_state["_data_cache_ver"] == 1
+    assert len(ui.toasts) == 1
+
+
 def test_all_11_subviews_render_cleanly_on_empty_databases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Cold-start empty-DB smoke test: every single UI sub-view must render gracefully with zero crashes."""
     real_sql_before = _file_stat_sig(Path(DEFAULT_DB_PATH))
@@ -556,6 +631,11 @@ def test_all_11_subviews_and_kline_render_cleanly_on_populated_databases(tmp_pat
 
     dummy_st = _DummyStreamlit()
     _wire_ui_to_temp_dbs(monkeypatch, dummy_st, sql_db, duck_db, log_dir)
+
+    # A hydrated audit record must stay visible in history without becoming a new alert.
+    assert ui_common.get_sync_job_manager().get_history()[0].job_id == "smoke12345"
+    inspect.unwrap(ui_common.render_async_sync_banner)()
+    assert not (dummy_st.toasts or dummy_st.messages or dummy_st.buttons)
 
     day_data = load_day_data(latest_td, db_path=sql_db)
     history_df = load_daily_summaries(limit=30, db_path=sql_db)
@@ -3041,6 +3121,95 @@ def readiness_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         ui=ui, app=app, sql=sql, duck=duck, days=days, render=render,
         submitted=submitted, seed=functools.partial(_seed_duckdb, duck),
     )
+
+
+def _seed_ready_market(sql_db: Path, duck_db: Path) -> None:
+    """Extend the golden sample to cover the strategy window and the EOD history views."""
+    from tests.test_data_readiness import _seed_duckdb, _weekdays
+
+    dates = _seed_golden_market(sql_db, duck_db)
+    _seed_extra_eod_summaries(sql_db, dates[-20:-1])
+    earlier = _weekdays(30, end=datetime.strptime(dates[0], "%Y%m%d").date() - timedelta(days=1))
+    _seed_duckdb(
+        duck_db, codes=["600410", "000158", "300339"], bar_dates=earlier,
+        emotion_days=earlier, index_dates=earlier, f10_codes=["600410", "000158"],
+    )
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["empty", "ready"])
+def test_all_11_views_through_app_navigation(readiness_page, monkeypatch, ready):
+    """Check actual entrypoint dispatch and per-page guidance, including views without sync actions."""
+    p = readiness_page
+    ui = p.ui
+    if ready:
+        _seed_ready_market(p.sql, p.duck)
+    report = ui_common.cached_data_readiness(ui_common.get_db_cache_fingerprint())
+    assert report.is_cold_start is not ready
+    if ready:
+        assert report.ready_view_count == report.total_view_count == 11
+    monkeypatch.setattr(p.app, "render_async_sync_banner", inspect.unwrap(ui_common.render_async_sync_banner))
+    content = {
+        "relay": "梯队晋级漏斗与接力溢价",
+        "journal": "本地复盘笔记与明日预案",
+        "anomaly": "严重异动监管预警",
+        "emotion": "情绪周期与冰点监控趋势",
+        "theme_rotation": "题材主线与行业轮动",
+        "dragon_radar": "主线概念波段与龙头辨识度雷达",
+        "strategy": "策略回测实验室",
+    }
+    visited = set()
+    for index, (workspace, views) in enumerate(ui_common.WORKSPACE_NAV.items()):
+        for view, _ in views:
+            visited.add(view)
+            ui.session_state["nav_workspace"] = workspace
+            ui.session_state[f"nav_subview_{index}"] = view
+            ui.messages.clear()
+            ui.buttons.clear()
+            ui.expanders.clear()
+            p.app.main()
+            text = "\n".join(msg for _, msg in ui.messages)
+            keys = {b["key"] for b in ui.buttons if b["key"] and not b["disabled"]}
+            assert not [msg for kind, msg in ui.messages if kind == "error"], view
+            assert not (p.submitted or ui.toasts or ui.reruns), view
+            if ready:
+                assert "欢迎使用" not in text and "待初始化" not in text, view
+                assert not any(k.startswith(("readiness_", "top_gap_")) for k in keys), view
+            if view in content:
+                if ready:
+                    assert content[view] in text
+                else:
+                    assert f"readiness_{view}_submit" in keys
+            elif view == "custom_themes":
+                assert "已入库精选题材清单" in text and "ct_save_btn" in keys
+                if not ready:
+                    assert "股票代码表" in text and "极速上手包" in text
+            elif view == "trades":
+                assert "交割单与交易情绪归因分析" in text
+                assert [opened for t, opened in ui.expanders if "导入券商交割单" in t] == [not ready]
+                if not ready:
+                    assert "暂无成交记录" in text and "补齐交割单个股" not in text
+            elif view == "sync_center":
+                assert [opened for t, opened in ui.expanders if "新手 3 档冷启动向导" in t] == [not ready]
+                assert {k for k in keys if k.startswith("sc_wizard_run_")} == {
+                    "sc_wizard_run_quick_start", "sc_wizard_run_short_term_standard", "sc_wizard_run_full_quant_3y",
+                }
+            elif view == "usage_settings":
+                assert "本地使用频次统计" in text and "本机配置与网络环境" in text
+            else:
+                pytest.fail(f"Missing checks for {view}")
+    assert len(visited) == 11
+
+
+def test_trades_imported_without_round_trips_or_bars(readiness_page):
+    from tests.test_data_readiness import _seed_trade_execution
+
+    p = readiness_page
+    _seed_trade_execution(p.sql)
+    ui_tab_trades.render_trades_tab()
+    messages = "\n".join(msg for _, msg in p.ui.messages)
+    assert "暂无成交记录" not in messages
+    assert "暂无可展示的交易回合" in messages and "补齐交割单个股日线" in messages
+    assert not p.submitted
 
 
 @pytest.fixture
