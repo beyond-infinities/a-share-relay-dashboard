@@ -8,6 +8,8 @@ description: >-
 
 # Import Custom Curated Themes (Skeleton)
 
+Apply [the session roles](../../../docs/AI_COLLABORATION.md#roles). Only the authorized sync role may import or rebuild. Read-only requests stop at preview. Route engineering changes through `request sync`.
+
 > Status: Minimal scaffold — expand with OCR/parsing helpers if recurring screenshot imports are automated later.
 
 ## Outline

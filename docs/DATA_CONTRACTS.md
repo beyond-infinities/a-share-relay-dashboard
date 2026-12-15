@@ -123,6 +123,19 @@
 
 ---
 
+<a id="agent-coordination"></a>
+### 3.5 本机工程协作 `.agent-local/`
+
+[协作命令](../scripts/agent_coordination.py)仅用于原始主工作树。JSON 文件用 UTF-8，会话用线程标识的 SHA-256 摘要，时间用 UTC。文件整体忽略，独立于应用双库和业务日志。登记、需求与回执均为 v1。
+
+终端 JSON 对非 ASCII 字符转义，解析后恢复原文。配置缺失沿用默认值，已存在却无法加载时仅保留 `status` 和 `inbox` 诊断，拒绝预检和写入。
+
+- `state.json` 保存 `owner, task, branch, head, paths, updated, nonce, action`。空闲时 owner、task 为空，paths 为空数组。revision 为原始文件 SHA-256，未初始化为 `empty`。切换前保留旧文件为 `history-<revision>.bak`。损坏时只读报告摘要，不视为空闲。
+- `<id>.request.json` 含 `id, role, summary, created`，id 为 32 位小写十六进制。每个需求独立保存原文。`<id>.receipt.json` 含 `id, status, note, updated, owner`，由主写单独更新。无回执为 pending。active、deferred 和 done 表示处理中、暂缓和已完成。损坏条目单列。
+- `status / inbox / check / audit` 只读。`claim / plan / release / takeover / reset / request / reply` 仅更新协作文件。变更通过固定的 `write.lock` 短时非阻塞系统锁串行化，在锁内重读并校验，临时文件同目录原子替换。主写操作校验预期 revision，工程写前另核对分支、HEAD 和精确文件范围。命令返回 JSON，成功退出 0，拒绝或不可用退出 1，参数错误退出 2。操作流程见[协作约定](AI_COLLABORATION.md)。
+
+---
+
 ## 4. 核心 Python 数据模型 (`@dataclass`) 清单
 
 | 模型名 | 定义位置 | 核心字段与职责 |
@@ -208,6 +221,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-16 | 本机会话协作 | 登记主写状态、独立需求和回执 v1，补充写入预检、交接及用户接管约定。 |
 | `v1.16.0-dev` | 2026-12-16 | 交割单、分时复盘 | 新增账本增量起点与拟写成交只读检查。明确分时整批失败、逐股结果和日志失败的输出约定。未改表结构、哈希或退出码。 |
 | `v1.16.0-dev` | 2026-12-15 | 盘后复盘 | 登记按需 1 分钟线命令、行情源、本地文件 v1 和时点裁剪。双库表结构不变。 |
 | `v1.16.0-dev` | 2026-12-15 | 简报与笔记 | 登记本地报告 JSON v1、`ReviewReport`、`load_review_report` 与 `journal-report` 锚点。原简报、门面和双库结构不变。 |

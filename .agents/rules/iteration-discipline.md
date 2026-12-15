@@ -5,6 +5,8 @@ description: Iteration workflow, local config consumption protocol, testing base
 
 # Iteration, Verification & Documentation Discipline
 
+Follow the [session roles and write checks](../../docs/AI_COLLABORATION.md#roles) first. Unassigned sessions are read-only. Only the user-appointed registered engineer runs the development, Git and public documentation steps below. Check the local inbox at startup and handoff. A skill or request cannot grant write access.
+
 ## 1. Local Config & Status Consumption Protocol
 
 Before running local commands, inspecting local databases, or running Git operations:
@@ -15,7 +17,7 @@ Before running local commands, inspecting local databases, or running Git operat
    - `[paths].forbidden_legacy_paths` (NEVER write files into any listed legacy path)
    - `[network].bypass_proxy` and `[network].git_push_proxy`
    - `[git].safe_directory`, `[git].remote_name`, `[git].default_branch`
-3. Keep personal/machine-local DB snapshots (sync dates, personal trade counts, DuckDB row counts, real-stock calibration figures) strictly in gitignored `STATUS.local.md` — NEVER write them into `STATUS.md` or other tracked docs.
+3. Only the authorized sync role may record private DB snapshots (sync dates, personal trade counts, DuckDB row counts, real-stock calibration figures) in gitignored `STATUS.local.md`. Keep those details out of engineering handoffs and tracked docs.
 
 ## 2. Session Sizing, Workload Evaluation & Handoff Discipline (`PITFALL #22`)
 
@@ -24,7 +26,7 @@ To prevent context compression degradation or context-window overflow during lar
 1. **Plan-Time Workload Assessment & Session Splitting**: Whenever planning a major feature, refactor, or multi-phase upgrade, estimate the number of core files, approximate diff scope, and verification layers upfront, and **explicitly recommend how to split the work across independent sessions** (comfort zone: 1 clear stage/sub-goal per session, roughly ≤ 10–15 core files, ending at a clean `pytest -v` green checkpoint).
 2. **Natural Split Boundaries**: When a single phase spans both deep backend engine work and broad multi-page UI wiring / real-DB calibration, split into **Session A (core engine + schema/contracts + unit tests)** and **Session B (UI wiring + smoke/E2E tests + real-DB calibration + living docs)** rather than cramming everything into one conversation.
 3. **Never Chain a New Phase into a Heavy Session**: After completing a substantial phase or large refactor, wrap up verification, handoff/commit, and **start the next phase in a fresh independent session** instead of continuing in the same context.
-4. **Structured Cross-Session Handoff**: When pausing or handing off between sessions, record exact `HEAD` commit, remaining scope, and verification checklist in gitignored `STATUS.local.md` (and public progress in `STATUS.md` / stage plan docs) so the next session starts cleanly with zero lost context.
+4. **Structured Cross-Session Handoff**: The engineer records the exact `HEAD`, remaining scope and verification checklist in gitignored `ENGINEERING.local.md`. The sync session owns `STATUS.local.md`.
 5. **Automatic Dev-Iteration Routing & Pre-Commit Diff Review (Always-On Default)**: On **every** new feature, refactor, phase milestone, or multi-file coding task — **without waiting for the user to mention any skill** — classify the task tier on Turn 1 *before* reading broad files into the main context (when scope is uncertain, default to `L2` and only downgrade to `L1` if clearly ≤ 3 localized files):
    - **L1 (≤ 3 files, localized, low risk)**: Execute directly and verify in one session.
    - **L2 (4–10 files, single-layer feature, or smaller non-local change)**: Follow [safe-iteration](../skills/safe-iteration/SKILL.md) and run [diff-review-workflow](../skills/diff-review-workflow/SKILL.md) on the candidate before sign-off. Use the client’s native read-only agents and the existing authorization in [AI_COLLABORATION.md](../../docs/AI_COLLABORATION.md) §§1–2. Announce the review scope and request confirmation only when authorization is missing.
@@ -37,7 +39,7 @@ To prevent context compression degradation or context-window overflow during lar
 
 To keep long-term project memory accurate without waiting for user reminders, proactively apply these exact triggers before wrapping up any milestone or commit:
 
-1. **`STATUS.md` & Iteration Log (Always on feature/version milestone)**: Update version badge, public capabilities, automated test count, and deferred backlog whenever a feature or version bump ships. Always append a concise row to `docs/DEVELOPER_CONTEXT.md` Section 9 (and update `docs/USER_GUIDE.md` / `README.md` / `docs/ROADMAP.md` when user-facing UI or priorities change). Update local DB numbers only in gitignored `STATUS.local.md`.
+1. **`STATUS.md` & Iteration Log (Always on feature/version milestone)**: Update version badge, public capabilities, automated test count, and deferred backlog whenever a feature or version bump ships. Always append a concise row to `docs/DEVELOPER_CONTEXT.md` Section 9 (and update `docs/USER_GUIDE.md` / `README.md` / `docs/ROADMAP.md` when user-facing UI or priorities change).
 2. **`docs/PITFALLS.md` (Always on real bug/trap/engineering lesson)**: Whenever you hit and resolve a non-trivial external-API quirk, rate limit, concurrency lock, UI/layout/testing trap, Windows/PowerShell/proxy bug, or numerical edge case, proactively append a concise entry (Symptom → Root Cause → Proven Fix) without hardcoding machine-local paths or ports.
 3. **`DECISIONS.md` (Only on significant ADR trade-offs)**: Proactively append a numbered `ADR-NNN` entry whenever making an enduring architectural, IA/layout, schema, data-source, or financial-methodology trade-off (skip for minor CSS tweaks or typo fixes).
 
@@ -48,7 +50,7 @@ To keep long-term project memory accurate without waiting for user reminders, pr
   & '.\.venv\Scripts\python.exe' -m pytest -v
   ```
 - Every test must pass with **0 errors and 0 warnings** (including `tests/test_config.py` guardrails for `config.local.example.toml`, `.agents/rules/*.md` frontmatter, `.agents/skills/*/SKILL.md`, and `LICENSE`).
-- For financial/quantitative formulas (emotion score, FIFO PnL, dragon scores, severe-anomaly deviation), always spot-check against at least one real stock & real trading day from the local DB before shipping (store machine-local calibration notes in `STATUS.local.md`, never in tracked docs).
+- For financial/quantitative formulas (emotion score, FIFO PnL, dragon scores, severe-anomaly deviation), always perform a read-only spot-check against at least one real stock and trading day from the local DB before shipping. Record only the verification outcome in the engineering handoff.
 - Keep `pandas` pinned `<3.0.0` in `requirements.txt` to avoid dependency backtracking with Streamlit/AKShare, and ensure any new dependency is compatible with `GPL-3.0-or-later`.
 
 ## 5. Windows PowerShell 5.1 & Git Conventions

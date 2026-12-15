@@ -12,6 +12,8 @@ description: >-
 
 ## Outline
 
+Only the registered engineer may perform an authorized delivery. Follow [the session checks](../../../docs/AI_COLLABORATION.md#roles), inspect `inbox` and run `audit` before each delivery. Reconcile the new HEAD and renew the plan after each commit. Leave private sync records to the sync role.
+
 1. **Local Config & Scope**: Inspect `config.local.toml` via `python -m src.config` for `[git].safe_directory` and `[network].git_push_proxy`. Confirm the requested scope. Perform only the actions explicitly authorized by the user (commit, push, release).
 2. **Governance Docs**: Update `STATUS.md` (public milestone only; keep machine-local DB stats in gitignored `STATUS.local.md`) and `docs/DEVELOPER_CONTEXT.md` (plus `DECISIONS.md` / `docs/PITFALLS.md` / `docs/USER_GUIDE.md` per `.agents/rules/iteration-discipline.md`).
 3. **Privacy Audit**: Run `git status -uall` (passing `-c safe.directory=<REPO_ROOT>` from `config.local.toml` if Windows Git reports dubious ownership) and confirm ZERO files under `data/`, `.venv/`, `config.local.toml`, `STATUS.local.md`, `*.local.*`, or broker exports are staged; scan tracked docs to ensure no hardcoded local drive paths, proxy ports, webhook URLs, or personal trade counts leaked.

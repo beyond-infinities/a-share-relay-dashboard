@@ -8,6 +8,8 @@ description: >-
 
 # Calibrate Anomaly & Post-Close Data (Skeleton)
 
+Apply [the session roles](../../../docs/AI_COLLABORATION.md#roles). Read-only checks stop before any refresh or record update. Only the authorized sync role may run step 3 or update its handoff after `check sync STATUS.local.md`. Route engineering changes through `request sync`.
+
 > Status: Minimal scaffold — expand with concrete diagnostic scripts/checklists as edge cases arise.
 
 ## Outline

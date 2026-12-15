@@ -18,6 +18,7 @@ review_intraday/
 *.sqlite3
 
 # Local machine-specific configuration & personal status snapshots (never commit)
+/.agent-local/
 config.local.toml
 *.local.toml
 STATUS.local.md

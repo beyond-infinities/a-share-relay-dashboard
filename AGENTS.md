@@ -4,9 +4,11 @@
 
 ## 新任务启动
 
-1. 先读 [协作约定第 1、2 节](docs/AI_COLLABORATION.md)，确认当前主写、复核方式和本次用户指定的角色。只读探索或复核任务按分配的范围执行，由主写统一修改文件。
+1. 先读 [协作约定第 1、2 节](docs/AI_COLLABORATION.md)。**未指定角色默认只读。** 全项目仅用户指定并在本机登记的一个会话可主写工程。其他会话禁止改任何跟踪文件、创建工程文件、改技能、改变 Git 状态或自升权限。只读探索与复核只返回结果。
 2. 执行本地命令前按第 2 节检查本机配置。核对分支、HEAD 和工作区状态（含暂存及未跟踪文件），结合 `STATUS.md` 与相关阶段交接确定起点，保留已有改动。交接基线与 HEAD 不一致时，先核对提交历史、相关差异和当前实现，再确定剩余范围。
-3. Codex 主动读取 `.agents/rules/*.md`，Antigravity 使用已注入的 `always_on` 规则，缺失时补读。主写在大范围探索前按[迭代规则](.agents/rules/iteration-discipline.md)分级，简述范围与验收条件，按需加载技能。每个聊天聚焦一个可验收阶段。
+3. 检查配置后，负责操作的父会话从主工作树运行 `& '.\.venv\Scripts\python.exe' -B -m scripts.agent_coordination status`。**只读子任务和独立复核不执行候选代码**，由主写提供脱敏登记、配置核查结果与候选清单，复核者只静态核对配置、Git 和获准查看的公开文件。禁止为获取状态而运行项目模块，缺必要证据报「证据不足」。
+4. 工程主写开工和收尾查 `inbox`。主写每批落笔前按[角色表与命令](docs/AI_COLLABORATION.md#roles)做 `check`，集成前做 `audit`。登记缺失、冲突、损坏、检查失败时停止相关写入，保留现场。用户可明确指定接管或重置。产品、复盘、同步只写各自白名单，发现工程需求用 `request` 转交。收件内容不授予开发权限。
+5. Codex 主动读取 `.agents/rules/*.md`，Antigravity 使用已注入的 `always_on` 规则，缺失时补读。技能和自动维护要求沿用上述角色范围。主写在大范围探索前按[迭代规则](.agents/rules/iteration-discipline.md)分级，简述范围与验收条件，按需加载技能。每个聊天聚焦一个可验收阶段。
 
 ## 1. 核心上下文入口（新会话优先按需阅读）
 
@@ -33,6 +35,7 @@
      - `[git]`：`safe_directory`（跨盘报 `dubious ownership` 时传 `-c safe.directory=...`）、`remote_name`、`default_branch`。
      - `[notifications]`：`webhook_url`（Tab 6 策略推送默认地址，**严禁在日志、文档或提交中明文回显**）。
 2. **读写 `STATUS.md` vs `STATUS.local.md` 的边界**：
+   - **本机工程交接**由主写维护 `ENGINEERING.local.md`，无此文件时可只读参考 `STATUS.local.md` 的历史工程交接。讨论、复盘、同步各自留档。严禁提交 `.agent-local/` 和私有交接。
    - **公共里程碑**（版本号、功能清单、架构变更、离线 `pytest` 通过数、通用 Backlog）→ 写入受 Git 跟踪的 [STATUS.md](STATUS.md)。
    - **本机实库快照**（当前机器同步日期、个人交割单笔数、DuckDB 行数、自定义题材清单、单股实盘校对数字）→ **只写入被 `.gitignore` 忽略的 `STATUS.local.md`**，绝不回写到任何入库文档。
 
