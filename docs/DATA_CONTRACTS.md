@@ -1,6 +1,6 @@
 # 数据结构、模型与接口契约手册 (DATA CONTRACTS)
 
-> **单一事实来源 (Single Source of Truth)** · 当前契约基线 **`v1.15.0-dev`**（2026-12-15）
+> **单一事实来源 (Single Source of Truth)** · 当前契约基线 **`v1.16.0-dev`**（2026-12-16）
 > **维护纪律**：遵循 `.agents/rules/dev-standards-and-contracts.md`，任何新增或修改 SQLite/DuckDB 表结构、Python `@dataclass` 模型、本地结构化文件格式、外部数据源接口或跨模块公开函数签名，**必须同步更新本文件并在文末「契约变更留痕 (Contract Changelog)」追加记录**；离线测试套件 `tests/test_contracts.py` 会自动拦截遗漏。
 
 ---
@@ -93,12 +93,32 @@
 ```
 > 扩展约定：新增非破坏性字段时优先放入 `extra` 或以带默认值的可选字段加入并保持 `schema_version = 1`；若发生破坏性结构变更，必须递增 `LOG_SCHEMA_VERSION` 并提供 `JobLogRecord.from_dict()` 向后兼容解析。
 
+<a id="review-report"></a>
+### 3.3 会话生成的本地 AI 复盘报告 `<data_dir>/review_reports/YYYYMMDD.json`
+
+每个复盘日一份。会话按用户要求在本机写入，页面只读。根目录沿用 `load_local_config().data_dir`，使用本机普通目录和文件，不支持 UNC、报告目录或文件链接。无需建表、注册任务或配置模型。仅[模板](review_report.template.json)与[合成示例](review_report.example.json)入库。
+
+文件为 UTF-8（可带 BOM），含 BOM 最多 64 KiB。根对象仅含下列七个键，禁止重复键。五段正文均为去除首尾空白后非空的纯文本字符串，不能含 NUL 或孤立的代理码位，可用 JSON 的 `\n` 分行。请在资料缺失时直接说明缺项，避免将未知写成零。
+
+| 字段 | v1 约定 |
+| --- | --- |
+| `schema_version` | 整数 `1` |
+| `trade_date` | 八位 ASCII 数字字符串，必须是有效日历日，与文件名和所选复盘日相同 |
+| `market` | 市场整体，注明样本与时点 |
+| `relay` | 短线接力，分清观察与推断 |
+| `themes` | 题材龙头，区分高度和带动性证据 |
+| `trades` | 个人交易复盘，标明可核对的成交和缺项 |
+| `outlook` | 次日思考。若有空仓、买入或卖出计划，逐项记录事前理由和可观察的失效条件 |
+
+只校验结构与日期，不自动判断内容、交易信号或计划成败。正文仅以纯文本呈现，不解析链接、图片或 HTML，不进入简报、剪贴板按钮、笔记、日志或推送。
+
 ---
 
 ## 4. 核心 Python 数据模型 (`@dataclass`) 清单
 
 | 模型名 | 定义位置 | 核心字段与职责 |
 | :--- | :--- | :--- |
+| `ReviewReport` | `src/review_report.py` | `status` 与按 §3.3 顺序排列的 `sections`（标题、正文对）。仅 `ready` 携带正文。 |
 | `LocalConfig` | `src/config.py` | `repo_root`, `venv_python`, `data_dir`, `market_db_path`, `history_db_path`, `log_dir`, `forbidden_legacy_paths`, `bypass_proxy`, `git_push_proxy`, `git_safe_directory`, `git_remote_name`, `git_default_branch`, `webhook_url`, `config_file`, `config_loaded` |
 | `SyncResult` | `src/sync.py` | `synced_dates`, `skipped_dates`, `warnings`（盘后 EOD 同步返回） |
 | `HistorySyncReport` | `src/history_sync.py` | `total_stocks`, `synced_stocks`, `skipped_stocks`, `bars_written`, `rebuilt_days`, `errors` |
@@ -144,6 +164,8 @@
 | 现代概念多标签 | `emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax` | `src/concept_sync.py` | 仅取 `IS_PRECISE is not None`；禁用 `push2` 概念分页 |
 
 ### 5.2 核心跨模块公开接口约定
+
+- **本地复盘报告**　`src/review_report.py::load_review_report(trade_date: str, *, data_dir: Path | None = None) -> ReviewReport`。只在「简报与笔记」有匹配快照时按日读取，无缓存、不建目录、不回退到其他日期。状态为 `ready`、`missing`（目录或文件缺失）、`invalid`（日期参数、编码、结构、版本或大小不合约）、`date_mismatch`（报告日期与所选日不同）或 `unreadable`（路径不支持或读取失败）。异常仅在报告区提示。编辑器草稿按日保留在当前会话，只有显式保存笔记才更新该日 `daily_summary.notes`。
 - **K 线单连接聚合读**：`src/history_store.py::load_stock_kline_duckdb_payload(code, benchmark_index=...)` → `src/kline_engine.py::load_stock_kline_bundle(...)` → `ui/common.py::cached_stock_kline_bundle(..., db_fp)` → `ui/stock_viewer.py::render_stock_kline_panel(...)`
 - **异动监管扫描**：`src/anomaly_monitor.py::scan_market_severe_anomalies(...)` → `ui/common.py::cached_scan_severe_anomalies(..., db_fp)`（高标/连板页共享指纹缓存）
 - **后台异步任务与审计日志**：`ui/common.py::get_sync_job_manager()` → `SyncJobManager.submit_pipeline(...)` / `submit_task(...)` → `src/job_logger.py::persist_job_log(...)`（SQLite + JSONL）
@@ -169,6 +191,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-15 | 简报与笔记 | 登记本地报告 JSON v1、`ReviewReport`、`load_review_report` 与 `journal-report` 锚点。原简报、门面和双库结构不变。 |
 | `v1.15.0-dev` | 2026-12-15 | 情绪周期 | 新增 `MarketBreadth`、`load_market_breadth`、`cached_market_breadth`。情绪页增加可选复盘日期参数及 `emo-market` 目录锚点。无待执行迁移时仅修复落后的 SQLite 版本号。双库结构和同步流程不变。 |
 | `v1.14.0` | 2026-12-15 | 后台任务通知与页面引导 | 新增 `SyncJobManager.poll_notification()` 和 `acknowledge_notification(job_id)`，分离当前通知与审计历史。补记页面就绪提示的复用范围。快照、双库和 JSONL 格式均不变。 |
 | `v1.14.0-phase4b` | 2026-12-15 | 盘后同步接口 | 两个盘后同步函数新增可选关键字参数 `refresh_trades`，统一流水线消除第 1 阶段隐式归因刷新。无表结构变更。 |

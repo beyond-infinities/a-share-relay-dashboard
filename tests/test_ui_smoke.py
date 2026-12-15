@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 import functools
 import inspect
+import json
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -63,6 +64,7 @@ class _DummyStreamlit:
         self.expanders: list[tuple[str, bool]] = []
         self.buttons: list[dict[str, Any]] = []
         self.button_callbacks: dict[str, functools.partial] = {}
+        self.text_callbacks: dict[str, functools.partial] = {}
         self.selectboxes: list[dict[str, Any]] = []
         self.metrics: list[tuple[str, str, str]] = []
         self.clicked_keys: set[str] = set()
@@ -171,6 +173,8 @@ class _DummyStreamlit:
         return val
 
     def text_area(self, label, value="", key=None, **kwargs):
+        if callable(kwargs.get("on_change")):
+            self.text_callbacks[key] = functools.partial(kwargs["on_change"], *kwargs.get("args", ()))
         return self.text_input(label, value=value, key=key, **kwargs)
 
     def date_input(self, label, value=None, min_value=None, max_value=None, key=None, **kwargs):
@@ -217,6 +221,9 @@ class _DummyStreamlit:
 
     def markdown(self, body, *args, **kwargs):
         self.messages.append(("markdown", str(body)))
+
+    def text(self, body, *args, **kwargs):
+        self.messages.append(("text", str(body)))
 
     def title(self, body, *args, **kwargs):
         self.messages.append(("title", str(body)))
@@ -330,6 +337,10 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         webhook_url="",
     )
     monkeypatch.setattr(ui_tab_sync, "load_local_config", lambda: tmp_cfg)
+    monkeypatch.setattr(
+        ui_tab_journal, "load_review_report",
+        functools.partial(ui_tab_journal.load_review_report, data_dir=tmp_cfg.data_dir),
+    )
 
     # Redirect ui.common fingerprint & cached_* helpers directly to tmp DBs (bypassing Streamlit's cache_data)
     from src.anomaly_monitor import scan_market_severe_anomalies
@@ -3354,6 +3365,7 @@ def test_eod_empty_entry_and_safe_shortcuts(readiness_page, monkeypatch, view, d
     pack = get_starter_pack("quick_start")
     monkeypatch.setattr(p.app, "get_starter_pack", lambda pack_id: pack)
     monkeypatch.setattr(p.app, "load_day_data", lambda *a: pytest.fail("No date to load"))
+    monkeypatch.setattr(ui_tab_journal, "load_review_report", lambda *a: pytest.fail("No date to load"))
     monkeypatch.setattr(ui_tab_journal, "generate_daily_brief", lambda *a: pytest.fail("No snapshot"))
     monkeypatch.setattr(ui_tab_relay, "cached_scan_severe_anomalies", lambda *a: pytest.fail("No date to scan"))
     ui.session_state["cfg_bypass_proxy"] = bypass = view == "journal"
@@ -3604,6 +3616,7 @@ def test_journal_one_day_brief_explicit_save_and_date_switch(readiness_page, mon
     assert "top_gap_submit" in {b["key"] for b in ui.buttons}
     assert ui.session_state[f"note_editor_{latest}"] == "当日原文"
     ui.session_state[f"note_editor_{latest}"] = "未保存草稿"
+    ui.text_callbacks[f"note_editor_{latest}"]()
     p.render("journal")
     assert load_day_data(latest, db_path=p.sql)["summary"]["notes"] == "当日原文"
 
@@ -3611,20 +3624,99 @@ def test_journal_one_day_brief_explicit_save_and_date_switch(readiness_page, mon
     update_daily_note(earlier, "前日原文", db_path=p.sql)
     selected = earlier
     p.render("journal")
+    # Streamlit removes widgets absent from the current page after a rerun.
+    ui.session_state.pop(f"note_editor_{latest}")
     assert code_blocks[-1][0].startswith(f"### {ui_common.fmt_date(earlier)} 盘后接力简报")
     assert ui.session_state[f"note_editor_{earlier}"] == "前日原文"
     ui.session_state[f"note_editor_{earlier}"] = "前日修订"
-    messages, _ = p.render("journal", "💾 保存复盘笔记")
+    ui.text_callbacks[f"note_editor_{earlier}"]()
+    messages, _ = p.render("journal", f"save_note_{earlier}")
     assert f"已保存 {ui_common.fmt_date(earlier)}" in messages
+    assert f"note_draft_{earlier}" not in ui.session_state
     assert load_daily_summaries(db_path=p.sql).set_index("trade_date")["notes"].to_dict() == {
         earlier: "前日修订", latest: "当日原文",
     }
-    for td in (latest, earlier):
-        ui.session_state.pop(f"note_editor_{td}")
     selected = latest
+    p.render("journal")
+    assert ui.session_state[f"note_editor_{latest}"] == "未保存草稿"
+    # A new session only sees the last explicitly saved notes.
+    ui.session_state.clear()
     p.render("journal")
     assert ui.session_state[f"note_editor_{latest}"] == "当日原文"
     assert not p.submitted
+
+
+def test_journal_report_is_plain_text_date_bound_and_never_copied_or_saved(readiness_page, monkeypatch):
+    from src.config import REPO_ROOT
+    from src.db import update_daily_note
+
+    p = readiness_page
+    ui = p.ui
+    earlier, latest = p.days[-2:]
+    _seed_extra_eod_summaries(p.sql, [earlier, latest])
+    update_daily_note(latest, "原笔记", db_path=p.sql)
+    monkeypatch.setattr(ui_tab_journal, "update_daily_note", lambda *a: pytest.fail("Unexpected write"))
+    copied = []
+    monkeypatch.setattr(ui, "code", lambda text, language: copied.append(text))
+    folder = p.sql.parent / "review_reports"
+    folder.mkdir()
+    path = folder / f"{latest}.json"
+    source = json.loads((REPO_ROOT / "docs" / "review_report.example.json").read_bytes())
+    payload = "私密正文 ![图](https://example.invalid/image) <img src='network'>"
+    source.update(trade_date=latest, market=payload)
+    path.write_text(json.dumps(source), encoding="utf-8")
+    messages, _ = p.render("journal")
+    assert ("text", payload) in ui.messages
+    assert messages.count("私密正文") == 1 and "次日思考" in messages
+    assert len(copied) == 1 and "私密正文" not in copied[0]
+    assert ui.session_state[f"note_editor_{latest}"] == "原笔记"
+    ui.session_state[f"note_editor_{latest}"] = ""
+    ui.text_callbacks[f"note_editor_{latest}"]()
+
+    monkeypatch.setattr(p.app, "list_synced_dates", lambda: [earlier, latest])
+    messages, _ = p.render("journal")
+    assert "暂无报告" in messages and "私密正文" not in messages
+    assert ui_common.fmt_date(earlier) in copied[-1]
+    ui.session_state.pop(f"note_editor_{latest}")
+    path = folder / f"{earlier}.json"
+    for raw, expected in (
+        (json.dumps(source), "报告日期与复盘日不符"),
+        ("{", "报告格式无效"),
+        (json.dumps(source | {"trade_date": earlier, "market": "前日正文"}), "前日正文"),
+    ):
+        path.write_text(raw, encoding="utf-8")
+        messages, _ = p.render("journal", "reload_review_report")
+        assert expected in messages and "私密正文" not in messages
+        assert copied[-1] == copied[1] and "前日正文" not in copied[-1]
+        assert f"save_note_{earlier}" in {b["key"] for b in ui.buttons}
+    path.unlink()
+    messages, _ = p.render("journal", "reload_review_report")
+    assert "暂无报告" in messages and "前日正文" not in messages
+    monkeypatch.setattr(p.app, "list_synced_dates", lambda: [latest, earlier])
+    p.render("journal")
+    assert ui.session_state[f"note_editor_{latest}"] == ""
+    assert load_day_data(latest, db_path=p.sql)["summary"]["notes"] == "原笔记"
+    assert not p.submitted
+
+
+def test_journal_broken_report_keeps_explicit_save_working(readiness_page, monkeypatch):
+    p = readiness_page
+    day = p.days[-1]
+    _seed_extra_eod_summaries(p.sql, [day])
+    folder = p.sql.parent / "review_reports"
+    folder.mkdir()
+    path = folder / f"{day}.json"
+    path.write_bytes(b"broken")
+    with monkeypatch.context() as other_view:
+        other_view.setattr(ui_tab_journal, "load_review_report", lambda *a: pytest.fail("Unexpected report read"))
+        p.render("relay")
+    p.render("journal")
+    p.ui.session_state[f"note_editor_{day}"] = "手工修订"
+    p.ui.text_callbacks[f"note_editor_{day}"]()
+    messages, _ = p.render("journal", f"save_note_{day}")
+    assert "报告格式无效" in messages and "已保存" in messages
+    assert load_day_data(day, db_path=p.sql)["summary"]["notes"] == "手工修订"
+    assert path.read_bytes() == b"broken" and not p.submitted
 
 
 @pytest.mark.parametrize("view", ["relay", "journal"])
@@ -3634,6 +3726,7 @@ def test_eod_missing_selected_summary_is_not_a_cold_start(readiness_page, monkey
     _seed_extra_eod_summaries(p.sql, [existing])
     # Simulate a stale date picker. Let the actual SQLite read return the absent summary.
     monkeypatch.setattr(p.app, "list_synced_dates", lambda: [missing, existing])
+    monkeypatch.setattr(ui_tab_journal, "load_review_report", lambda *a: pytest.fail("No matching snapshot"))
     monkeypatch.setattr(ui_tab_journal, "update_daily_note", lambda *a: pytest.fail("Unexpected note write"))
     monkeypatch.setattr(ui_tab_journal, "generate_daily_brief", lambda *a: pytest.fail("No matching summary"))
     monkeypatch.setattr(ui_tab_relay, "cached_scan_severe_anomalies", lambda *a: pytest.fail("No matching summary"))

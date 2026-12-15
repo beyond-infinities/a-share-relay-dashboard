@@ -8,6 +8,8 @@ __pycache__/
 
 # Local SQLite / DuckDB databases (contain personal journal notes & cached market history)
 data/
+# Session-generated reports also stay private with a custom data_dir.
+review_reports/
 *.db
 *.duckdb
 *.duckdb.wal

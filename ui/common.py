@@ -82,6 +82,7 @@ PAGE_TOC_MAP: dict[str, list[tuple[str, str]]] = {
         ("emo-table", "📋 历史日度对比表"),
     ],
     "journal": [
+        ("journal-report", "📄 本地 AI 复盘报告"),
         ("journal-brief", "📋 系统盘后简报（飞书复制）"),
         ("journal-note", "📝 本地复盘笔记与预案"),
     ],
