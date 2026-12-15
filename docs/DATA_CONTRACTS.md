@@ -126,13 +126,15 @@
 <a id="agent-coordination"></a>
 ### 3.5 本机工程协作 `.agent-local/`
 
-[协作命令](../scripts/agent_coordination.py)仅用于原始主工作树。JSON 文件用 UTF-8，会话用线程标识的 SHA-256 摘要，时间用 UTC。文件整体忽略，独立于应用双库和业务日志。登记、需求与回执均为 v1。
+[协作命令](../scripts/agent_coordination.py)仅用于原始主工作树。JSON 文件用 UTF-8，会话用线程标识的 SHA-256 摘要，时间用 UTC。文件整体忽略，独立于应用双库和业务日志。登记仍用 v1，需求与回执新增 v2。
 
 终端 JSON 对非 ASCII 字符转义，解析后恢复原文。配置缺失沿用默认值，已存在却无法加载时仅保留 `status` 和 `inbox` 诊断，拒绝预检和写入。
 
 - `state.json` 保存 `owner, task, branch, head, paths, updated, nonce, action`。空闲时 owner、task 为空，paths 为空数组。revision 为原始文件 SHA-256，未初始化为 `empty`。切换前保留旧文件为 `history-<revision>.bak`。损坏时只读报告摘要，不视为空闲。
-- `<id>.request.json` 含 `id, role, summary, created`，id 为 32 位小写十六进制。每个需求独立保存原文。`<id>.receipt.json` 含 `id, status, note, updated, owner`，由主写单独更新。无回执为 pending。active、deferred 和 done 表示处理中、暂缓和已完成。损坏条目单列。
-- `status / inbox / check / audit` 只读。`claim / plan / release / takeover / reset / request / reply` 仅更新协作文件。变更通过固定的 `write.lock` 短时非阻塞系统锁串行化，在锁内重读并校验，临时文件同目录原子替换。主写操作校验预期 revision，工程写前另核对分支、HEAD 和精确文件范围。命令返回 JSON，成功退出 0，拒绝或不可用退出 1，参数错误退出 2。操作流程见[协作约定](AI_COLLABORATION.md)。
+- `<id>.request.json` 原文不可变。v1 含 `id, role, summary, created`，id 为 32 位小写十六进制。v2 增加 `proposer, kind, priority, blocking, steps, expected, criteria`。来源、提议值与后续评审结果分开。短格式可先留空，评审必须补齐类型、优先级、阻塞、预期、验收标准和目标版本。
+- `<id>.receipt.json` v1 的 `id, status, note, updated, owner` 仍可读，标记历史来源，旧 done 不补造用户验收，旧 active 和 deferred 重新评审后再开发。读取不迁移。v2 含 `id, request_hash, legacy, events`，保留旧回执和顺序历史。每个事件记录 `status, role, actor, note, updated, by_user`，评审附 `plan`，重复项附 `duplicate_of`。读取时校验原文摘要和流转规则。无回执为 pending。损坏条目单列，不覆盖或隐藏其他需求。
+- `status / inbox / check / audit` 只读。`claim / plan / release / takeover / reset / request / triage / confirm / duplicate / verdict / reply` 仅写本机协作文件。固定 `write.lock` 短时非阻塞系统锁内重读，原子替换单个文件。需求更新核对 `ticket`（原文与当前回执摘要合成的 SHA-256），工程操作另核对登记 revision、会话、分支和 HEAD。命令返回 JSON，成功退出 0，拒绝或不可用退出 1，参数错误退出 2。详见[协作约定](AI_COLLABORATION.md)和[需求流程](REQUESTS.md)。
+- `inbox` 返回 items 和 damaged。每项提供原文、当前 plan、receipt、ticket，重复项含主单当前结果。按 ID 查询附 history 和 legacy。`--brief` 只读摘要，`--open` 排除已关闭及已归并项。缺原文的孤立回执列入 damaged，不自动重建。PM 可用 `verdict` 记录用户验收或退回，主写据此关闭或返工。用户当面向主写验收时可直接留证关闭。
 
 ---
 
@@ -221,6 +223,7 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-16 | 需求管理 | 增加需求和历史回执 v2，支持分类、排期、确认、重复关联与验收。保留 v1 数据和原主写登记。 |
 | `v1.16.0-dev` | 2026-12-16 | 本机会话协作 | 登记主写状态、独立需求和回执 v1，补充写入预检、交接及用户接管约定。 |
 | `v1.16.0-dev` | 2026-12-16 | 交割单、分时复盘 | 新增账本增量起点与拟写成交只读检查。明确分时整批失败、逐股结果和日志失败的输出约定。未改表结构、哈希或退出码。 |
 | `v1.16.0-dev` | 2026-12-15 | 盘后复盘 | 登记按需 1 分钟线命令、行情源、本地文件 v1 和时点裁剪。双库表结构不变。 |

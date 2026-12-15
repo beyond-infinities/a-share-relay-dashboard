@@ -13,14 +13,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from scripts import request_flow as flow
 from src.config import DEFAULT_CONFIG_FILENAME, load_local_config
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ".agent-local"
 NOTES = {"product": "DISCUSSIONS.local.md", "review": "TRADING_PRINCIPLES.local.md",
          "sync": "STATUS.local.md", "engineer": "ENGINEERING.local.md"}
-SOURCES = ("product", "review", "sync")
-STATES = ("active", "deferred", "done")
 
 
 class Denied(Exception):
@@ -240,31 +239,109 @@ def register(args):
     return {"revision": digest(record), "owner": session() if binding else ""}
 
 
-def inbox():
+def request_item(key):
+    require(flow.valid_id(key), "invalid request id")
+    raw = file(f"{key}.request.json").read_bytes()
+    item = json.loads(raw)
+    require(isinstance(item, dict) and item.get("id") == key, "mismatched request")
+    journal = dict(version=2, id=key, request_hash=digest(raw), legacy=None, events=[])
+    try:
+        data = file(f"{key}.receipt.json").read_bytes()
+    except FileNotFoundError:
+        data = b""
+    else:
+        obj = json.loads(data)
+        require(isinstance(obj, dict) and obj.get("id") == key, "mismatched receipt")
+        if obj.get("version") == 1:
+            journal["legacy"] = obj
+        else:
+            require(obj.get("version") == 2 and obj.get("request_hash") == digest(raw)
+                    and "legacy" in obj and obj.get("events"), "invalid receipt history")
+            journal = obj
+    row = flow.replay(item, journal)
+    row["ticket"] = digest((digest(raw) + digest(data)).encode())
+    return row, journal
+
+
+def primary(key, source):
+    """Follow duplicate chains without recursive calls or changing a second file."""
+    seen = {source}
+    while True:
+        require(key not in seen, "duplicate cycle")
+        seen.add(key)
+        row, _ = request_item(key)
+        if row["receipt"]["status"] != "duplicate":
+            return {"id": key, "status": row["receipt"]["status"],
+                    "note": row["receipt"].get("note", ""), "target": row["plan"]["target"]}
+        key = row["receipt"]["duplicate_of"]
+
+
+def inbox(args):
     items, damaged = [], []
-    for path in sorted((ROOT / LOCAL).glob("*.request.json")):
+    if args.id:
+        require(flow.valid_id(args.id), "invalid request id")
+        paths = [file(f"{args.id}.request.json")]
+    else:
+        folder = ROOT / LOCAL
+        paths = sorted(folder.glob("*.request.json"))
+        # A missing original must never silently hide its surviving history.
+        for receipt in sorted(folder.glob("*.receipt.json")):
+            key = receipt.name.removesuffix(".receipt.json")
+            if not flow.valid_id(key) or not (folder / f"{key}.request.json").exists():
+                damaged.append(receipt.name)
+    for path in paths:
         key = path.name.split(".")[0]
         try:
-            item = request_item(key)
-            receipt = file(f"{key}.receipt.json")
-            if receipt.exists():
-                reply = parse(receipt.read_bytes(), ("id", "status", "note", "updated", "owner"))
-                if reply["id"] != key or reply["status"] not in STATES:
-                    raise ValueError("invalid receipt")
-                item["receipt"] = reply
-            else:
-                item["receipt"] = {"status": "pending"}
-            items.append(item)
+            require(path.name == f"{key}.request.json", "invalid request filename")
+            row, journal = request_item(key)
+            stage = row["receipt"]["status"]
+            if stage == "duplicate":
+                row["primary"] = primary(row["receipt"]["duplicate_of"], key)
+            if args.id:
+                row.update(history=journal["events"], legacy=journal["legacy"])
+            if args.open and stage in ("done", "duplicate"):
+                continue
+            if (args.source and args.source != row["role"]) or (args.stage and args.stage != stage):
+                continue
+            if any(getattr(args, f) and getattr(args, f) != row["plan"][f]
+                   for f in (*flow.CHOICES, "target")):
+                continue
+            items.append(row)
         except (OSError, ValueError, Denied, RecursionError):
+            if args.id:
+                raise Denied("missing or damaged request or primary") from None
             damaged.append(path.name)
-    return {"items": sorted(items, key=lambda row: row["created"]), "damaged": damaged}
+    items.sort(key=lambda row: (row["plan"]["priority"] or "Z", row["created"], row["id"]))
+    if args.brief:
+        items = [dict(id=r["id"], role=r["role"], summary=r["summary"][:100],
+                      stage=r["receipt"]["status"],
+                      **{k: r["plan"][k] for k in (*flow.CHOICES, "target")}) for r in items]
+    return {"items": items, "damaged": damaged}
 
 
-def request_item(key):
-    require(re.fullmatch("[0-9a-f]{32}", key), "invalid request id")
-    item = parse(file(f"{key}.request.json").read_bytes(), ("id", "role", "summary", "created"))
-    require(item["id"] == key and item["role"] in SOURCES, "invalid request")
-    return item
+def update_request(args):
+    actor = session()
+    require(actor, "session required")
+    if getattr(args, "role", "engineer") == "engineer":
+        owner(args)
+    if args.command == "request":
+        key = uuid.uuid4().hex
+        save(f"{key}.request.json", encode(flow.intake(args, key, actor, now())))
+    else:
+        key = args.id
+        row, journal = request_item(key)
+        require(args.ticket == row["ticket"], "ticket changed, reload inbox --id")
+        change = flow.event(args, row, actor, now())
+        journal["events"].append(change)
+        flow.replay(row, journal)
+        if args.command == "duplicate":
+            primary(args.primary, key)
+        if args.command == "triage":
+            for related in change["plan"]["related"]:
+                request_item(related)
+        save(f"{key}.receipt.json", encode(journal))
+    result, _ = request_item(key)
+    return {"id": key, "ticket": result["ticket"], "status": result["receipt"]["status"]}
 
 
 def run(args):
@@ -275,7 +352,7 @@ def run(args):
     if cmd == "status":
         return {"self": session(), **status()}
     if cmd == "inbox":
-        return inbox()
+        return inbox(args)
     cfg = write_config()
     check_location(local_path(LOCAL), cfg)
     if cmd == "check":
@@ -300,45 +377,70 @@ def run(args):
         require(session() and args.task.strip(), "session and task required")
         check_paths("engineer", args.paths, cfg)
     with exclusive():
-        if cmd == "request":
-            require(args.summary.strip(), "empty request")
-            key = uuid.uuid4().hex
-            save(f"{key}.request.json", encode(dict(id=key, role=args.role,
-                                                     summary=args.summary, created=now())))
-            return {"id": key}
-        if cmd == "reply":
-            owner(args)
-            request_item(args.id)
-            require(args.note.strip(), "receipt needs a note")
-            save(f"{args.id}.receipt.json", encode(dict(id=args.id, status=args.status,
-                 note=args.note, updated=now(), owner=session())))
-            return {"id": args.id, "status": args.status}
+        if cmd in ("request", "triage", "confirm", "duplicate", "verdict", "reply"):
+            return update_request(args)
         return register(args)
+
+
+def request_commands(sub):
+    for cmd in ("inbox", "request", "triage", "confirm", "duplicate", "verdict", "reply"):
+        p = sub.add_parser(cmd)
+        if cmd == "inbox":
+            view = p.add_mutually_exclusive_group()
+            view.add_argument("--id", help="show one ticket and its full history")
+            view.add_argument("--brief", action="store_true", help="compact list for handoffs")
+            p.add_argument("--open", action="store_true", help="omit done and duplicate items")
+            p.add_argument("--source", choices=flow.SOURCES)
+            p.add_argument("--stage", choices=("pending", *flow.FROM))
+        elif cmd == "verdict":
+            p.add_argument("role", choices=("product",))
+        elif cmd != "reply":
+            p.add_argument("role", choices=flow.SOURCES if cmd == "request" else flow.PLANNERS)
+        if cmd != "inbox":
+            p.add_argument("--expect", help="mandatory registration revision for engineer")
+        if cmd in ("request", "triage", "inbox"):
+            for field, choices in flow.CHOICES.items():
+                p.add_argument("--" + field, choices=choices)
+        if cmd in ("inbox", "triage"):
+            p.add_argument("--target", help="version, hotfix identifier or backlog")
+        if cmd in ("request", "triage"):
+            for field in ("steps", "expected", "criteria"):
+                p.add_argument("--" + field)
+        if cmd == "triage":
+            p.add_argument("--related", nargs="*", help="replace linked IDs, omit IDs to clear")
+        if cmd == "request":
+            p.add_argument("summary")
+        elif cmd != "inbox":
+            p.add_argument("id")
+            if cmd == "reply":
+                p.add_argument("status", choices=flow.REPLIES)
+            if cmd == "verdict":
+                p.add_argument("status", choices=("accepted", "returned"))
+            if cmd == "duplicate":
+                p.add_argument("primary")
+            p.add_argument("note")
+            p.add_argument("--ticket", help="required current ticket from inbox")
+            p.add_argument("--by-user", action="store_true", help="only for explicit user decisions")
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
-    for cmd in ("status", "inbox", "check", "audit", "request", "reply",
+    request_commands(sub)
+    for cmd in ("status", "check", "audit",
                 "claim", "plan", "release", "takeover", "reset"):
         p = sub.add_parser(cmd)
         if cmd in ("claim", "takeover", "reset"):
             p.add_argument("--by-user", required=True, action="store_true",
                            help="use only on explicit user appointment or reset")
-        if cmd not in ("status", "inbox", "request"):
+        if cmd != "status":
             p.add_argument("--expect", required=cmd != "check", help="previous revision")
         if cmd in ("claim", "plan", "takeover"):
             p.add_argument("--task", required=True)
-        if cmd in ("request", "check"):
-            p.add_argument("role", choices=SOURCES if cmd == "request" else (*NOTES, "readonly"))
+        if cmd == "check":
+            p.add_argument("role", choices=(*NOTES, "readonly"))
         if cmd in ("check", "claim", "plan", "takeover"):
             p.add_argument("paths", nargs="+", help="exact repository-relative paths with /")
-        if cmd == "request":
-            p.add_argument("summary")
-        if cmd == "reply":
-            p.add_argument("id")
-            p.add_argument("status", choices=STATES)
-            p.add_argument("note")
     return cli
 
 
@@ -349,7 +451,7 @@ def main():
         print(json.dumps(run(args)))
         return 0
     except (Denied, OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
-        message = str(exc) if isinstance(exc, Denied) else "check local paths, data and Git status"
+        message = str(exc) if isinstance(exc, (Denied, flow.Invalid)) else "check local paths, data and Git status"
         print(json.dumps({"error": message}), file=sys.stderr)
         return 1
 

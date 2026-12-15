@@ -200,10 +200,11 @@ def test_inbox_only_owner_can_reply_and_no_auto_execution(checkout, monkeypatch)
     monkeypatch.setenv("CODEX_THREAD_ID", "a")
     with pytest.raises(desk.Denied):
         invoke("reply", "../x", "active", "no", "--expect", rev)
-    for progress in ("active", "deferred", "done"):
-        invoke("reply", key, progress, "note", "--expect", rev)
-        statuses = {t["id"]: t["receipt"]["status"] for t in invoke("inbox")["items"]}
-        assert statuses == {key: progress, another: "pending"}
+    with pytest.raises(desk.Denied, match="ticket"):
+        invoke("reply", key, "done", "old command", "--expect", rev)
+    change(key, "reply", "deferred", "note", "--expect", rev)
+    statuses = {t["id"]: t["receipt"]["status"] for t in invoke("inbox")["items"]}
+    assert statuses == {key: "deferred", another: "pending"}
     assert path.read_bytes() == original
     desk.file(another + ".request.json").write_bytes(b"{")
     queue = invoke("inbox")
@@ -287,6 +288,7 @@ def test_racing_sessions_and_concurrent_requests(checkout):
 
 
 def test_primary_checkout_and_real_git_exclusions(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_THREAD_ID", "simulation")
     monkeypatch.setattr(desk, "ROOT", tmp_path)
     monkeypatch.setenv("ASHARE_CONFIG_PATH", str(tmp_path / "config.local.toml"))
     for key in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
@@ -321,3 +323,224 @@ def test_role_boundaries_are_linked_from_skills():
     assert "check product" in read(".agents/skills/relay-discussion/SKILL.md")
     assert "check review" in read(".agents/skills/relay-discussion/SKILL.md")
     assert "ENGINEERING.local.md" in read(".agents/skills/safe-iteration/SKILL.md")
+
+
+def details(key):
+    item, = invoke("inbox", "--id", key)["items"]
+    return item
+
+
+def change(key, action, *args):
+    role = () if action == "reply" else ("product",)
+    return invoke(action, *role, key, *args, "--ticket", details(key)["ticket"])
+
+
+def example(role="review", kind="BUG"):
+    return invoke("request", role, "example", "--kind", kind, "--priority", "P1",
+                  "--blocking", "partial", "--steps", "switch days", "--expected", "correct day",
+                  "--criteria", "no stale title")["id"]
+
+
+def test_product_to_engineering_and_acceptance_with_rework(checkout, monkeypatch):
+    rev = appoint()
+    monkeypatch.setenv("CODEX_THREAD_ID", "review-day-1")
+    key = example()
+    monkeypatch.setenv("CODEX_THREAD_ID", "product-version")
+    change(key, "triage", "scope agreed", "--target", "fix-1")
+    with pytest.raises(desk.flow.Invalid):
+        change(key, "confirm", "not authorized")
+    change(key, "confirm", "user approved fix-1", "--by-user")
+    with pytest.raises(desk.Denied):
+        change(key, "reply", "active", "wrong writer", "--expect", rev)
+    monkeypatch.setenv("CODEX_THREAD_ID", "a")
+    for state, note in (("active", "start"), ("verify", "tests"), ("active", "failed acceptance"),
+                        ("verify", "retested")):
+        change(key, "reply", state, note, "--expect", rev)
+    with pytest.raises(desk.flow.Invalid):
+        change(key, "reply", "done", "no user decision", "--expect", rev)
+    change(key, "reply", "done", "accepted", "--expect", rev, "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", "review-day-2")
+    row = details(key)
+    assert [e["status"] for e in row["history"]] == [
+        "proposed", "ready", "active", "verify", "active", "verify", "done"]
+    assert row["receipt"]["note"] == "accepted" and row["role"] == "review"
+    assert row["plan"]["criteria"] == "no stale title"
+    assert row["proposer"] != row["history"][0]["actor"] != row["receipt"]["actor"]
+
+
+def test_pm_records_decision_without_asking_user_to_relay_it(checkout, monkeypatch):
+    key = example()
+    rev = appoint()
+    change(key, "triage", "scope", "--target", "v2")
+    change(key, "confirm", "approved", "--by-user")
+    for verdict in ("returned", "accepted"):
+        monkeypatch.setenv("CODEX_THREAD_ID", "a")
+        change(key, "reply", "active", "implement", "--expect", rev)
+        change(key, "reply", "verify", "tests green", "--expect", rev)
+        monkeypatch.setenv("CODEX_THREAD_ID", "pm")
+        with pytest.raises(desk.flow.Invalid):
+            change(key, "verdict", verdict, "no decision")
+        change(key, "verdict", verdict, "explicit feedback", "--by-user")
+        with pytest.raises(desk.Denied):
+            change(key, "reply", "done", "not the owner", "--expect", rev)
+        row, = invoke("inbox", "--target", "v2", "--brief", "--open")["items"]
+        assert row["stage"] == verdict and "history" not in row
+        if verdict == "returned":
+            monkeypatch.setenv("CODEX_THREAD_ID", "a")
+            with pytest.raises(desk.flow.Invalid):
+                change(key, "reply", "done", "premature", "--expect", rev, "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", "a")
+    change(key, "reply", "done", "see prior acceptance", "--expect", rev)
+    assert not invoke("inbox", "--open")["items"]
+    assert details(key)["history"][-2]["status"] == "accepted"
+
+
+def test_replanning_revokes_confirmation_and_stale_ticket(checkout):
+    key = example("product", "FEATURE")
+    rev = appoint()
+    old = change(key, "triage", "planning", "--target", "backlog")["ticket"]
+    with pytest.raises(desk.flow.Invalid):
+        change(key, "confirm", "not scheduled", "--by-user")
+    change(key, "triage", "schedule", "--target", "v2")
+    with pytest.raises(desk.Denied):
+        invoke("confirm", "product", key, "outdated", "--ticket", old, "--by-user")
+    change(key, "confirm", "approved", "--by-user")
+    change(key, "triage", "reschedule", "--target", "v3", "--criteria", "new acceptance")
+    assert not invoke("inbox", "--target", "v2")["items"]
+    assert details(key)["receipt"]["status"] == "proposed"
+    with pytest.raises(desk.flow.Invalid):
+        change(key, "reply", "active", "try previous approval", "--expect", rev)
+    with pytest.raises(desk.flow.Invalid):
+        invoke("triage", "engineer", key, "override", "--expect", rev,
+               "--ticket", details(key)["ticket"])
+
+
+def test_engineer_fast_path_and_new_owner(checkout, monkeypatch):
+    rev = appoint()
+    key = example("sync")
+    for cmd in ("triage", "confirm"):
+        extra = ("--target", "hotfix-7") if cmd == "triage" else ("--by-user",)
+        invoke(cmd, "engineer", key, "user requested bugfix", "--expect", rev,
+               "--ticket", details(key)["ticket"], *extra)
+    monkeypatch.setenv("CODEX_THREAD_ID", "next")
+    new = appoint(rev, "takeover")
+    with pytest.raises(desk.Denied):
+        change(key, "reply", "active", "stale", "--expect", rev)
+    change(key, "reply", "active", "picked up", "--expect", new)
+    with pytest.raises(desk.flow.Invalid):
+        change(key, "reply", "done", "skip verification", "--expect", new, "--by-user")
+    change(key, "reply", "deferred", "missing test data", "--expect", new)
+    change(key, "triage", "new scope", "--target", "fix-8")
+    assert details(key)["plan"]["target"] == "fix-8"
+    with pytest.raises(desk.Denied):
+        invoke("request", "engineer", "maintenance")
+    invoke("request", "engineer", "maintenance", "--expect", new, "--kind", "TECH")
+
+
+def test_independent_priority_blocking_filters_and_metadata(checkout):
+    low = example()
+    high = invoke("request", "product", "requires priority", "--kind", "DATA",
+                  "--priority", "P0", "--blocking", "none")["id"]
+    assert [r["id"] for r in invoke("inbox")["items"]] == [high, low]
+    for field, value in (("source", "review"), ("priority", "P1"), ("kind", "BUG"),
+                         ("blocking", "partial")):
+        assert [r["id"] for r in invoke("inbox", "--" + field, value)["items"]] == [low]
+    with pytest.raises(desk.flow.Invalid):
+        change(high, "triage", "missing acceptance criteria", "--target", "hotfix")
+    with pytest.raises(SystemExit):
+        invoke("triage", "review", high, "not a PM")
+    with pytest.raises(SystemExit):
+        invoke("request", "review", "bad kind", "--kind", "OTHER")
+    change(low, "triage", "related", "--related", high, high, "--target", "v2")
+    item, = invoke("inbox", "--target", "v2", "--stage", "proposed")["items"]
+    assert item["plan"]["related"] == [high]
+    assert details(high)["receipt"]["status"] == "pending"
+
+
+def test_duplicate_chains_cycles_and_primary_result(checkout):
+    a, b, c = example(), example(), example()
+    for wrong in (a, "0" * 32, "../other"):
+        with pytest.raises((desk.flow.Invalid, OSError, desk.Denied)):
+            change(a, "duplicate", wrong, "bad")
+    change(a, "duplicate", b, "same issue")
+    change(b, "duplicate", c, "same issue")
+    with pytest.raises(desk.Denied, match="cycle"):
+        change(c, "duplicate", a, "cycle")
+    change(c, "triage", "planned", "--target", "fix-2")
+    change(c, "confirm", "approved", "--by-user")
+    rev = appoint()
+    for state in ("active", "verify", "done"):
+        flags = ["--by-user"] if state == "done" else []
+        change(c, "reply", state, "verified", "--expect", rev, *flags)
+    view = details(a)
+    assert view["receipt"]["status"] == "duplicate"
+    assert view["primary"] == dict(id=c, status="done", note="verified", target="fix-2")
+    change(a, "triage", "undo merge", "--target", "fix-3")
+    assert "primary" not in details(a)
+
+
+def test_legacy_read_is_non_migrating_and_first_change_retains_receipt(checkout):
+    rev = appoint()
+    for i, stage in enumerate(("pending", "active", "deferred", "done")):
+        key = f"{i:032x}"
+        req = desk.file(key + ".request.json")
+        req.write_bytes(desk.encode(dict(id=key, role="sync", summary="original", created="date")))
+        receipt = desk.file(key + ".receipt.json")
+        if stage != "pending":
+            receipt.write_bytes(desk.encode(dict(id=key, status=stage, note="v1",
+                                                 owner="previous", updated="date")))
+        before = req.read_bytes()
+        row = details(key)
+        assert row["receipt"]["status"] == stage and not row["history"]
+        assert receipt.exists() == (stage != "pending")
+        with pytest.raises(desk.flow.Invalid):
+            change(key, "reply", "done", "skip", "--by-user", "--expect", rev)
+        if stage == "done":
+            assert row["receipt"]["legacy"] and "by_user" not in row["receipt"]
+            continue
+        change(key, "triage", "adopt", "--target", "v2", "--kind", "TECH", "--priority", "P3",
+               "--blocking", "none", "--expected", "clean", "--criteria", "tests")
+        assert req.read_bytes() == before
+        assert details(key)["legacy"] == row["legacy"]
+
+
+def test_mixed_version_priority_does_not_break_inbox_sorting(checkout):
+    good = example()
+    bad = desk.file("a" * 32 + ".request.json")
+    bad.write_bytes(desk.encode(dict(id="a" * 32, role="review", summary="bad",
+                                     created="date", priority=1)))
+    for options in ((), ("--brief", "--open")):
+        data = invoke("inbox", *options)
+        assert [r["id"] for r in data["items"]] == [good]
+        assert data["damaged"] == [bad.name]
+
+
+def test_orphaned_receipt_is_reported_and_never_reconstructed(checkout):
+    good, missing = example(), example()
+    change(missing, "triage", "schedule", "--target", "v2")
+    receipt = desk.file(missing + ".receipt.json")
+    before = receipt.read_bytes()
+    original = desk.file(missing + ".request.json")
+    original.unlink()
+    data = invoke("inbox", "--open", "--brief")
+    assert data["damaged"] == [receipt.name]
+    assert [r["id"] for r in data["items"]] == [good]
+    assert receipt.read_bytes() == before and not original.exists()
+
+
+def test_invalid_receipt_and_tampered_original_are_isolated(checkout):
+    first, second, other = example(), example(), example()
+    change(first, "triage", "schedule", "--target", "v2")
+    change(second, "triage", "schedule", "--target", "v2")
+    req = desk.file(first + ".request.json")
+    req.write_bytes(req.read_bytes() + b" ")
+    receipt = desk.file(second + ".receipt.json")
+    edited = json.loads(receipt.read_bytes())
+    edited["events"][0]["plan"]["priority"] = "unrecognized"
+    raw = desk.encode(edited)
+    receipt.write_bytes(raw)
+    queue = invoke("inbox")
+    assert len(queue["damaged"]) == 2 and [t["id"] for t in queue["items"]] == [other]
+    with pytest.raises((desk.flow.Invalid, desk.Denied)):
+        invoke("confirm", "product", second, "overwrite", "--ticket", "x", "--by-user")
+    assert receipt.read_bytes() == raw
