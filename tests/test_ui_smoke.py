@@ -341,6 +341,12 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         ui_tab_journal, "load_review_report",
         functools.partial(ui_tab_journal.load_review_report, data_dir=tmp_cfg.data_dir),
     )
+    monkeypatch.setattr(
+        ui_tab_journal, "load_review_discussion",
+        functools.partial(ui_tab_journal.load_review_discussion, data_dir=tmp_cfg.data_dir),
+    )
+    monkeypatch.setattr(ui_tab_journal, "_render_review_report", inspect.unwrap(ui_tab_journal._render_review_report))
+    monkeypatch.setattr(ui_tab_journal, "render_review_home", inspect.unwrap(ui_tab_journal.render_review_home))
 
     # Redirect ui.common fingerprint & cached_* helpers directly to tmp DBs (bypassing Streamlit's cache_data)
     from src.anomaly_monitor import scan_market_severe_anomalies
@@ -482,8 +488,8 @@ def _file_stat_sig(path: Path) -> tuple[int, int] | None:
 
 @pytest.mark.parametrize("action", ["ref", "cls"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_sync_banner_once_across_sessions(monkeypatch, action, failed):
-    mgr = SyncJobManager(persist=False)
+def test_sync_banner_once_across_sessions(monkeypatch, action, failed, tmp_path):
+    mgr = SyncJobManager(db_path=tmp_path / "a.db", history_db_path=tmp_path / "b.duckdb", persist=False)
     monkeypatch.setattr(ui_common, "get_sync_job_manager", lambda: mgr)
     render = inspect.unwrap(ui_common.render_async_sync_banner)
 
@@ -548,6 +554,64 @@ def test_sync_banner_once_across_sessions(monkeypatch, action, failed):
     render()
     assert ui.reruns == ["app"] and ui.session_state["_data_cache_ver"] == 1
     assert len(ui.toasts) == 1
+
+
+@pytest.mark.parametrize(
+    "previous, expected_value, expected_delta",
+    [
+        ([(1, 6.25)], "无可用样本", ""),
+        ([], "无可用样本", ""),
+        ([(1, -5.0), (2, 2.5)], "+2.50%", "红盘率 100%"),
+        ([(2, -4.0), (3, 1.5)], "-1.25%", "红盘率 50%"),
+        ([(2, 0.0)], "+0.00%", "红盘率 0%"),
+    ],
+)
+def test_kpi_header_previous_boards(monkeypatch, previous, expected_value, expected_delta):
+    from src.analytics import build_daily_summary
+
+    ui = _DummyStreamlit()
+    monkeypatch.setattr(ui_tab_relay, "st", ui)
+    today = pd.DataFrame({"name": ["高标", "首板"], "lianban_count": [3, 1]})
+    prev = pd.DataFrame(previous, columns=["yesterday_lianban", "pct_chg"])
+    prev["today_promoted"] = 0
+    summary = build_daily_summary(today, prev, pd.DataFrame(index=[0]), pd.DataFrame(), pd.DataFrame())
+    if previous and all(tier == 1 for tier, _ in previous):
+        # 首板回填仍供汇总使用，但不能作为昨日连板的反馈展示。
+        assert summary["prev_lb_count"] == 0
+        assert (summary["prev_lb_avg_pct"], summary["prev_lb_win_rate"]) == (6.25, 100.0)
+    earlier = {"zt_count": 1, "zb_rate": 40.0, "dt_count": 2}
+    ui_tab_market.render_kpi_header("20261210", summary, earlier, today)
+    assert ui.metrics == [
+        ("空间高度 (最高板)", "3 板", "高标"),
+        ("涨停 / 连板家数", "2 / 1", "+1.0 家"),
+        ("炸板率 (炸板数)", "33.3% (1)", "-6.7%"),
+        ("昨日连板均幅", expected_value, expected_delta),
+        ("1进2 / 2进3 晋级", "--", "总连板晋级 0.0%"),
+        ("跌停家数", "0 家", "-2.0 家"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"prev_lb_count": None},
+        {"prev_lb_count": pd.NA},
+        {"prev_lb_count": float("nan")},
+        {"prev_lb_count": float("inf")},
+        {"prev_lb_count": -1},
+        {"prev_lb_count": 1.5},
+        {"prev_lb_count": True},
+        {"prev_lb_count": "2"},
+        {"prev_lb_count": "未知"},
+    ],
+)
+def test_kpi_header_unverified_previous_board_count(monkeypatch, fields):
+    ui = _DummyStreamlit()
+    monkeypatch.setattr(ui_tab_relay, "st", ui)
+    summary = {"prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100.0, **fields}
+    ui_tab_market.render_kpi_header("20261210", summary, None, pd.DataFrame())
+    assert ui.metrics[3] == ("昨日连板均幅", "样本数待核", "")
 
 
 def test_all_11_subviews_render_cleanly_on_empty_databases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -922,6 +986,7 @@ def _load_and_wire_app_module(
     monkeypatch.setattr(app_mod, "cached_f10_stats", ui_common.cached_f10_stats)
     monkeypatch.setattr(app_mod, "_get_cached_stock_catalog", lambda: ([], {}))
     monkeypatch.setattr(app_mod, "render_async_sync_banner", lambda: None)
+    monkeypatch.setattr(app_mod, "render_review_home", ui_tab_journal.render_review_home)
     monkeypatch.setattr(app_mod, "render_active_kline_dialog", ui_stock_viewer.render_active_kline_dialog)
     for fn_name in ("list_synced_dates", "load_daily_summaries", "load_day_data", "record_usage_event"):
         monkeypatch.setattr(
@@ -930,6 +995,29 @@ def _load_and_wire_app_module(
             _wrap_db_path(getattr(app_mod, fn_name), sql_db=sql_db, duck_db=duck_db, db_is_duck=False),
         )
     return app_mod
+
+
+def test_sidebar_click_uses_quick_sync_preset(tmp_path, monkeypatch):
+    from src.pipeline import quick_sync_options
+
+    st = _DummyStreamlit()
+    st.clicked_keys.add("🚀 一键盘后快同步 (后台异步)")
+    st.session_state["cfg_bypass_proxy"] = False
+    stores = (tmp_path / "m.db", tmp_path / "h.duckdb", tmp_path / "logs")
+    _wire_ui_to_temp_dbs(monkeypatch, st, *stores)
+    app = _load_and_wire_app_module(monkeypatch, st, *stores)
+    calls = []
+
+    def submit(title, options, **kwargs):
+        calls.append((options, kwargs))
+        return False, "测试拦截"
+
+    monkeypatch.setattr(app.get_sync_job_manager(), "submit_pipeline", submit)
+    monkeypatch.setattr(app, "submit_async_feedback", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app, "get_db_cache_fingerprint", lambda: ())
+    app.render_sidebar([])
+    assert calls == [(quick_sync_options(), dict(bypass_proxy=False, job_type="pipeline",
+                                                trigger_source="sidebar_quick_sync", target_date=None))]
 
 
 def _seed_extra_eod_summaries(sql_db: Path, dates: list[str]) -> None:
@@ -3696,6 +3784,85 @@ def test_journal_report_is_plain_text_date_bound_and_never_copied_or_saved(readi
     p.render("journal")
     assert ui.session_state[f"note_editor_{latest}"] == ""
     assert load_day_data(latest, db_path=p.sql)["summary"]["notes"] == "原笔记"
+    assert not p.submitted
+
+
+def test_discussion_home_and_report_refresh_one_question_at_a_time(readiness_page, monkeypatch):
+    from src.review_discussion import append_change
+    from tests.test_review_discussion import DAY, EXAMPLE, THREAD, minute, question, start
+
+    p, ui = readiness_page, readiness_page.ui
+    earlier, latest = p.days[-2:]
+    _seed_extra_eod_summaries(p.sql, [earlier, latest])
+    folder = p.sql.parent / "review_reports"
+    folder.mkdir()
+    for day in (latest, earlier):
+        (folder / f"{day}.json").write_bytes(EXAMPLE.replace(DAY.encode(), day.encode()))
+    links, copies = [], []
+    monkeypatch.setattr(ui, "link_button", lambda label, url: links.append(url), raising=False)
+    monkeypatch.setattr(ui, "code", lambda text, language: copies.append(text))
+    monkeypatch.setattr(ui_tab_journal, "update_daily_note", lambda *a: pytest.fail("unexpected write"))
+
+    def save(change, day=latest):
+        report = ui_tab_journal.load_review_report(day)
+        state = ui_tab_journal.load_review_discussion(day, report)
+        raw = append_change(day, report.revision, state, change, thread=THREAD if day == latest else "",
+                            by_user=change["op"] == "confirm")
+        (folder / f"{day}.discussion.json").write_bytes(raw)
+        return report.revision
+
+    def tick():
+        # Only the on-screen fragment runs again. No click, data reload or note callback.
+        ui.messages.clear()
+        ui_tab_journal._render_review_report(latest)
+        return "\n".join(msg for _, msg in ui.messages)
+
+    rev = save(start(source="screenshot"))
+    assert "暂没有待讨论" in p.render("relay")[0] and "追加" in copies[-1]
+    save(dict(op="add", question=question("b", 3)))
+    save(dict(op="add", question=question("a", 2)))
+    messages, _ = p.render("relay")
+    assert "仅有截图" in messages and "缺少成交记录不代表没有交易" in messages
+    assert links[-1] == f"codex://threads/{THREAD}"
+    assert all(s in copies[-1] for s in [latest, "短线接力", "题号 a", rev])
+    assert "同名题" not in copies[-1]
+    assert "已讨论 0/2" in p.render("journal")[0]
+    note = f"note_editor_{latest}"
+    ui.session_state[note] = "用户暂未保存的笔记"
+    ui.text_callbacks[note]()
+    save(minute("a"))
+    messages = tick()
+    assert "已讨论 1/2" in messages and "a · 已讨论 · 证据待核" in messages
+    assert "b · 待讨论" in messages and "分歧保留" in messages and "第一条纪要" in messages
+    assert messages.count("未确认") == 3
+    save(dict(op="priority", id="b", priority=1))
+    assert "第一条纪要" in tick() and "题号 a" in copies[-1]
+    save(minute("b", summary="另一题 <b>原文</b>", pending=False))
+    save(dict(op="confirm", target="report", decision="仅确认此稿"))
+    messages = tick()
+    assert tick() == messages and "已讨论 2/2" in messages and messages.count("第一条纪要") == 1
+    assert any(kind == "text" and "另一题 <b>原文</b>" in msg for kind, msg in ui.messages)
+    assert "报告定稿 · 已确认" in messages and messages.count("未确认") == 2
+    assert ui.session_state[note] == "用户暂未保存的笔记"
+    assert not load_day_data(latest, db_path=p.sql)["summary"]["notes"]
+    save(dict(op="add", question=question("t", 4, "trades")))
+    save(dict(op="source", source="checked"))
+    save(minute("t", "trades", summary="核对时的记录", pending=False))
+    assert "t · 已讨论 · 证据待核" not in tick()
+    save(dict(op="source", source="screenshot"))
+    assert "t · 已讨论 · 证据待核" in tick()
+    save(dict(op="source", source="checked"))
+    assert "t · 已讨论 · 证据待核" in tick() and "核对时的记录" in tick()
+
+    links.clear()
+    save(start(question("a")), earlier)
+    monkeypatch.setattr(p.app, "list_synced_dates", lambda: [earlier, latest])
+    messages, _ = p.render("relay")
+    assert "第一条纪要" not in messages and "原会话不可用" in messages and not links
+    assert earlier in copies[-1] and rev not in copies[-1] and "题号 a" in copies[-1]
+    path = folder / f"{latest}.json"
+    path.write_bytes(path.read_bytes() + b" ")
+    assert "已隐藏纪要" in tick() and "第一条纪要" not in tick()
     assert not p.submitted
 
 

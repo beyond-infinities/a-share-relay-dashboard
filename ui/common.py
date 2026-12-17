@@ -66,6 +66,7 @@ VIEW_LABELS: dict[str, str] = {
 
 PAGE_TOC_MAP: dict[str, list[tuple[str, str]]] = {
     "relay": [
+        ("relay-discussion", "💬 当日复盘讨论"),
         ("relay-funnel", "1️⃣ 梯队晋级漏斗"),
         ("relay-ladder", "2️⃣ 今日连板梯队墙"),
         ("relay-risk", "3️⃣ 高标断板与炸板跌停"),

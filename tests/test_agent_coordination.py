@@ -80,7 +80,14 @@ def test_scoped_roles_config_and_links(checkout, monkeypatch, tmp_path):
     invoke("check", "review", "data/review_reports/20261216.json")
     monkeypatch.setenv("ASHARE_DATA_DIR", "alt")
     invoke("check", "review", "alt/review_reports/20261216.json")
+    invoke("check", "review", "alt/review_reports/20261216.discussion.json")
+    for role in ("engineer", "product", "sync", "readonly"):
+        with pytest.raises(desk.Denied):
+            invoke("check", role, "alt/review_reports/20261216.discussion.json")
+    with pytest.raises(ValueError):
+        invoke("check", "review", "alt/review_reports/20260230.discussion.json")
     for path in ("data/review_reports/20261216.json", "alt/review_reports/20261216.md",
+                 "alt/review_reports/20261216.discussion.json.bak", "alt/review_reports/20261216Xdiscussion.json",
                  "alt/review_reports/20261216.json.bak", "alt/review_reports/20261216/../x"):
         with pytest.raises(desk.Denied):
             invoke("check", "review", path)

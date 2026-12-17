@@ -74,12 +74,17 @@ def render_kpi_header(
         delta=_delta("zb_rate", "%"),
         delta_color="inverse",
     )
-    c4.metric(
-        "昨日连板均幅",
-        f"{summary.get('prev_lb_avg_pct', 0):+.2f}%",
-        delta=f"红盘率 {summary.get('prev_lb_win_rate', 0):.0f}%",
-        delta_color="off",
-    )
+    # 无连板样本时汇总会回填全部昨日涨停股的表现，不能用回填值判断有无样本。
+    lb_count = summary.get("prev_lb_count")
+    lb_delta = None
+    if not pd.api.types.is_integer(lb_count) or lb_count < 0:
+        lb_value = "样本数待核"
+    elif lb_count == 0:
+        lb_value = "无可用样本"
+    else:
+        lb_value = f"{summary.get('prev_lb_avg_pct', 0):+.2f}%"
+        lb_delta = f"红盘率 {summary.get('prev_lb_win_rate', 0):.0f}%"
+    c4.metric("昨日连板均幅", lb_value, delta=lb_delta, delta_color="off")
     p12 = summary.get("promo_1_to_2_rate")
     p23 = summary.get("promo_2_to_3_rate")
     c5.metric(

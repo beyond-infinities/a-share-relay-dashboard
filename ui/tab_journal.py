@@ -6,27 +6,104 @@ import streamlit as st
 
 from src.analytics import build_broken_high_boards, generate_daily_brief
 from src.db import update_daily_note
-from src.review_report import load_review_report
+from src.review_discussion import DECISIONS, TRADE_SOURCES, ReviewDiscussion, load_review_discussion
+from src.review_report import SECTION_TITLES, load_review_report
 from ui.common import fmt_date, render_section_anchor, track_action
 
 
+def _progress(item: dict) -> str:
+    if not item["minutes"]:
+        return "待讨论"
+    return "已讨论 · 证据待核" if item["pending"] else "已讨论"
+
+
+def _render_minutes(item: dict) -> None:
+    st.text(f"{item['id']} · {_progress(item)}　{item['title']}")
+    for number, minute in enumerate(item["minutes"], 1):
+        pending = " · 待核" if minute["pending"] else ""
+        st.text(f"纪要 {number}{pending}　{minute['summary']}")
+        if minute["disagreement"]:
+            st.text("分歧　" + minute["disagreement"])
+
+
+def _render_discussion(day: str, state: ReviewDiscussion, *, home: bool) -> None:
+    if state.status == "missing":
+        if home:
+            st.caption("💬 当日暂无复盘讨论。可在 Codex 复盘会话中整理问题。")
+        return
+    if state.status != "ready":
+        st.warning("讨论与当前原稿不匹配或无法读取，已隐藏纪要。请在复盘会话中核对版本。")
+        return
+    questions = state.questions
+    done = sum(bool(q["minutes"]) for q in questions)
+    st.caption(f"{fmt_date(day)} · 已讨论 {done}/{len(questions)} 题　{TRADE_SOURCES[state.source]}")
+    if state.source != "checked":
+        st.caption("缺少成交记录不代表没有交易。成交时间不能确定决策时点，行情仍可独立复盘。")
+    if questions:
+        index = {q["id"]: q for q in questions}
+
+        def label(key: str) -> str:
+            q = index[key]
+            return f"{SECTION_TITLES[q['section']]} · {key} · {_progress(q)}　{q['title']}"
+
+        key = f"review_question_{day}_{state.draft}"
+        selected = st.selectbox("按重要程度选择讨论题", list(index), format_func=label, key=key)
+        item = index[selected]
+        if home:
+            _render_minutes(item)
+        thread = item["thread"]
+        prompt = (f"请用 $relay-discussion 接续 {day} 的{SECTION_TITLES[item['section']]}，"
+                  f"题号 {selected}。先核对原稿版本和最新纪要。\n原稿 {state.draft}")
+    else:
+        st.caption("今天暂没有待讨论的问题。随时可以在复盘会话里追加临时问题。")
+        thread = state.thread
+        prompt = f"请用 $relay-discussion 接续 {day}，读取当日清单，我想追加一个问题。\n原稿 {state.draft}"
+    if thread:
+        st.link_button("在 Codex 打开复盘会话", f"codex://threads/{thread}")
+    st.caption("复制接续语到 Codex。原会话不可用时，可在本项目新开复盘会话，授权保存当日讨论后继续。")
+    st.code(prompt, language="text")
+    if not home:
+        confirmed = {decision["target"] for decision in state.decisions}
+        st.caption("　".join(f"{label} · {'已确认' if target in confirmed else '未确认'}"
+                             for target, label in DECISIONS.items()))
+        for decision in state.decisions:
+            st.text(f"{DECISIONS[decision['target']]}　{decision['decision']}")
+
+
+@st.fragment(run_every=3)
+def render_review_home(trade_date: str) -> None:
+    """Only the on-screen discussion refreshes. No full-page rerun or background job."""
+    render_section_anchor("relay-discussion")
+    state = load_review_discussion(trade_date)
+    if state.status == "ready":
+        with st.expander(f"💬 当日复盘讨论 · {fmt_date(trade_date)}", expanded=True):
+            _render_discussion(trade_date, state, home=True)
+    else:
+        _render_discussion(trade_date, state, home=True)
+
+
+@st.fragment(run_every=3)
 def _render_review_report(trade_date: str) -> None:
     render_section_anchor("journal-report")
     report = load_review_report(trade_date)
     content, refresh = st.columns([5, 1])
     with refresh:
-        # The button's normal rerun picks up external edits without a browser reload.
         st.button("重新读取报告", key="reload_review_report")
     with content:
         title = f"📄 本地 AI 复盘报告 · {fmt_date(trade_date)}"
         if report.status == "ready":
             with st.expander(f"{title} · 只读", expanded=True):
-                for heading, body in report.sections:
+                state = load_review_discussion(trade_date, report)
+                _render_discussion(trade_date, state, home=False)
+                for section, (heading, body) in zip(SECTION_TITLES, report.sections):
                     st.markdown(f"**{heading}**")
                     # Even Markdown without unsafe HTML can load remote images.
                     st.text(body)
+                    for item in state.questions:
+                        if item["section"] == section:
+                            _render_minutes(item)
         elif report.status == "missing":
-            st.caption(f"{title}　暂无报告。可在会话中生成 `review_reports/{trade_date}.json` 后重新读取。")
+            st.caption(f"{title}　暂无报告。会话生成 `review_reports/{trade_date}.json` 后将自动显示。")
         elif report.status == "date_mismatch":
             st.warning(f"{title}　报告日期与复盘日不符，已隐藏内容。请核对文件名和 trade_date。")
         elif report.status == "invalid":

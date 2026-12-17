@@ -43,6 +43,8 @@ def _retry_call(
     label: str,
     max_retries: int = 3,
     bypass_proxy: bool = False,
+    *,
+    allow_empty_dt: bool = False,
 ) -> tuple[pd.DataFrame, str | None, bool]:
     """Execute an AKShare fetch with retries.
 
@@ -59,7 +61,7 @@ def _retry_call(
             return pd.DataFrame(), f"{label}: {exc}", False
         except TypeError as exc:
             # AKShare's stock_zt_pool_dtgc_em raises TypeError if Eastmoney returns data=None (0 limit-downs).
-            if "NoneType" in str(exc):
+            if allow_empty_dt and "NoneType" in str(exc):
                 return pd.DataFrame(), None, False
             last_exc = exc
         except Exception as exc:
@@ -229,11 +231,12 @@ def _verify_eastmoney_qdate(trade_date: str, bypass_proxy: bool = False) -> str 
         if not data:
             return f"{trade_date}: 东财涨停池暂无该日数据"
         qdate = str(data.get("qdate") or "")
-        if qdate and qdate != trade_date:
+        if not qdate:
+            return f"{trade_date}: 东财涨停池未返回行情日期，已跳过"
+        if qdate != trade_date:
             return f"{trade_date}: 东财接口返回的是 {qdate} 的数据（可能尚未开盘/收盘），已跳过"
     except Exception:
-        # Let downstream _retry_call handle/report actual fetch issues if endpoint is flaky.
-        return None
+        return f"{trade_date}: 无法核对东财涨停池行情日期，已跳过"
     return None
 
 
@@ -310,7 +313,7 @@ def fetch_day_pools(
 ) -> tuple[dict[str, pd.DataFrame], list[str], bool]:
     """Fetch all four limit-board pools for a single trade_date (YYYYMMDD).
 
-    Returns (pools_dict, warnings, has_transient_failure).
+    Returns (pools_dict, warnings, unsafe_to_replace_snapshot).
     """
     warnings: list[str] = []
     qdate_err = _verify_eastmoney_qdate(trade_date, bypass_proxy=bypass_proxy)
@@ -353,7 +356,8 @@ def fetch_day_pools(
     time.sleep(0.2)
 
     dt_raw, err, failed = _retry_call(
-        lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), f"{trade_date} 跌停股池", bypass_proxy=bypass_proxy
+        lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), f"{trade_date} 跌停股池",
+        bypass_proxy=bypass_proxy, allow_empty_dt=True,
     )
     if err:
         warnings.append(err)
@@ -367,5 +371,7 @@ def fetch_day_pools(
             "dt_pool": normalize_dt_pool(dt_raw),
         },
         warnings,
-        has_failure,
+        # Out-of-window ValueError is not transient, but its empty frame must
+        # never replace a retained pool. A legitimate empty DT has no warning.
+        has_failure or bool(warnings),
     )

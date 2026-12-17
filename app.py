@@ -18,7 +18,7 @@ from src.data_readiness import ReadinessHint, get_starter_pack
 from src.db import DEFAULT_DB_PATH, list_synced_dates, load_daily_summaries, load_day_data, record_usage_event
 from src.history_store import load_stock_search_catalog
 from src.history_sync import DailyBarsGapStatus
-from src.pipeline import PipelineOptions
+from src.quick_sync import submit_quick_sync
 from ui.common import (
     PAGE_TOC_MAP,
     VIEW_LABELS,
@@ -42,6 +42,7 @@ from ui.components.readiness_banner import (
 from ui.components.sync_actions import render_daily_bars_gap_banner, submit_async_feedback
 from ui.stock_viewer import render_active_kline_dialog, request_stock_kline_dialog
 from ui.tab_dragon import render_custom_themes_tab, render_dragon_radar_tab
+from ui.tab_journal import render_review_home
 from ui.tab_market import (
     render_anomaly_tab,
     render_emotion_tab,
@@ -214,26 +215,7 @@ def render_sidebar(synced_dates: list[str]) -> tuple[str | None, bool, str]:
                 "近15天增量F10多标签、交割单归因（耗时第四步已拆出，不阻塞浏览）"
             ),
         ):
-            opts = PipelineOptions(
-                sync_eod=True,
-                eod_days=1,
-                eod_force=True,
-                history_mode="smart_gap",
-                history_lookback_days=30,
-                history_max_auto_gap_days=7,
-                sync_concepts=True,
-                concept_lookback_days=15,
-                rebuild_waves=False,
-                sync_5m=False,
-                refresh_trades=True,
-            )
-            ok, info = mgr.submit_pipeline(
-                "⚡ 每日盘后快同步",
-                opts,
-                bypass_proxy=bypass_proxy,
-                job_type="pipeline",
-                trigger_source="sidebar_quick_sync",
-            )
+            ok, info = submit_quick_sync(mgr, bypass_proxy=bypass_proxy)
             submit_async_feedback(
                 ok,
                 info,
@@ -520,6 +502,7 @@ def main() -> None:
         if active_view_id in _EOD_VIEWS and not (selected_date and day_data and summary):
             _render_need_eod_notice(active_view_id, selected_date)
         elif active_view_id == "relay":
+            render_review_home(selected_date)
             render_relay_tab(day_data, trade_date=selected_date)
         elif active_view_id == "anomaly":
             render_anomaly_tab(

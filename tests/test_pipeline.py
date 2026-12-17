@@ -139,14 +139,14 @@ def test_run_unified_sync_pipeline_orchestration_and_error_isolation(tmp_path):
     assert "8 笔" in rep_err.steps[1].summary
 
 
-def test_sync_job_manager_async_lifecycle_and_concurrency_guard():
+def test_sync_job_manager_async_lifecycle_and_concurrency_guard(tmp_path):
     import threading
     import time
 
     from src.pipeline import PipelineReport, PipelineStepResult
     from src.sync_jobs import SyncJobManager
 
-    mgr = SyncJobManager(max_history=5)
+    mgr = SyncJobManager(max_history=5, db_path=tmp_path / "a.db", history_db_path=tmp_path / "b.duckdb", persist=False)
     gate = threading.Event()
     started = threading.Event()
 

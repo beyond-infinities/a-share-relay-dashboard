@@ -112,6 +112,30 @@
 
 只校验结构与日期，不自动判断内容、交易信号或计划成败。正文仅以纯文本呈现，不解析链接、图片或 HTML，不进入简报、剪贴板按钮、笔记、日志或推送。
 
+<a id="review-discussion"></a>
+#### 3.3.1 逐题讨论 `<data_dir>/review_reports/YYYYMMDD.discussion.json`
+
+原稿继续使用 §3.3 的七个字段。讨论单独保存，允许只有原稿。讨论文件为不带 BOM 的 UTF-8 JSON，最多 256 KiB。两种文件都限本机普通文件，拒绝重解析点、多重硬链接和重复字段。以下各层字段固定，正文为非空纯文本，允许明确留空的分歧。文字不得含 NUL 或无效 Unicode。
+
+- 顶层 `schema_version` 为整数 1，`trade_date` 同原稿，`draft` 为原稿原始字节的 SHA-256 小写十六进制，`events` 为按保存顺序排列的非空数组。任一条不合法就隐藏整份讨论。原稿或日期不匹配时禁止移植纪要。
+- 每条记录含 `thread` 和 `change`。前者取自保存会话的 `CODEX_THREAD_ID`，仅保留小写十六进制 8-4-4-4-12 格式，否则写空串。后者是下表的单项动作。题目沿用最近一次有会话标识的该题纪要或建题会话，追加时缺标识回退到起草会话。只在本机生成固定格式的会话链接，不拼接问题或正文。
+- 题目含 `id`（当日唯一的 1–36 位 ASCII 字母、数字、下划线或短横线）、`section`（§3.3 五个正文键之一）、`priority`（正整数，越小越优先，同级按加入顺序）和 `title`。允许同章多题、重名和零题。定位使用日期、原稿指纹、章节与题号，顺序和题名只用于展示。
+
+| `change.op` | 除 `op` 外的字段 | 效果 |
+| --- | --- | --- |
+| `start` | `source, questions` | 只允许第一条，保存起草时按重要程度整理的题目数组，可为空。 |
+| `add` | `question` | 追加用户的临时题，使用新题号。 |
+| `priority` | `id, priority` | 只调整顺序，已有纪要保留。 |
+| `minute` | `id, section, summary, disagreement, pending` | 章节须匹配。逐题追加结论和证据、分歧（可用空串）、证据待核布尔值。拒绝同题连续相同纪要。首条即为已讨论，每条记录保存当时的判断，历史全部保留。 |
+| `source` | `source` | 成交资料退回未核对或仅截图时，已讨论的交易题恢复待核，其他章节不变。恢复已核账来源不能解除待核，须逐题补核并追加新纪要。 |
+| `confirm` | `target, decision` | 仅在用户明确确认后单独记录 `report` 定稿、`principles` 修改原则或 `plan` 采纳预案中的一项及适用范围。不会改写原稿、原则文件或个人笔记。 |
+
+成交资料 `source` 分为 `unverified`（未核对）、`screenshot`（仅截图线索）、`checked`（已核对报告列明的范围）。前两种允许继续复盘行情，`trades` 纪要必须待核。缺记录不能认定零成交，委托不能认定成交，成交时间无法证明决策时点。已有资料的可用范围由复盘会话据实标明。
+
+获授权的[复盘父会话](../.agents/skills/relay-discussion/SKILL.md)用 `python -B -m scripts.review_discussion --date YYYYMMDD` 读取，按题接续时加 `--question=ID --draft SHA256` 并核对章节。用等号连接以兼容短横线开头的题号。输出含 `trade_date, draft, revision, status, source, questions, decisions`。题目附 `thread`、历史 `minutes` 数组和当前 `pending`（未讨论为 null，之后由纪要和来源变化共同决定）。首次保存用原稿指纹作为 `revision`，以后用当前讨论文件原始字节的 SHA-256。回执含私人内容，只在本地核对。
+
+每题收束即用 `--expect REVISION` 从 UTF-8 标准输入提交一个动作，只有 `confirm` 必须且可以同时传 `--by-user`。命令从主工作树进行路径及角色范围预检，共用本机协作短锁，在同目录写临时文件并刷新，复查版本后原子替换并回读。退出码 0 且回读符合预期才算成功。失败时返回非零和简短错误码，先重读，核对版本、是否已写和内容冲突，不能盲目重试。授权和用户决定由父会话核实，命令行标识不提供身份认证。
+
 <a id="review-intraday"></a>
 ### 3.4 盘后个股分时 `<data_dir>/review_intraday/YYYYMMDD/六位代码.json`
 
@@ -136,6 +160,26 @@
 - `status / inbox / check / audit` 只读。`claim / plan / release / takeover / reset / request / triage / confirm / duplicate / verdict / reply` 仅写本机协作文件。固定 `write.lock` 短时非阻塞系统锁内重读，原子替换单个文件。需求更新核对 `ticket`（原文与当前回执摘要合成的 SHA-256），工程操作另核对登记 revision、会话、分支和 HEAD。命令返回 JSON，成功退出 0，拒绝或不可用退出 1，参数错误退出 2。详见[协作约定](AI_COLLABORATION.md)和[需求流程](REQUESTS.md)。
 - `inbox` 返回 items 和 damaged。每项提供原文、当前 plan、receipt、ticket，重复项含主单当前结果。按 ID 查询附 history 和 legacy。`--brief` 只读摘要，`--open` 排除已关闭及已归并项。缺原文的孤立回执列入 damaged，不自动重建。PM 可用 `verdict` 记录用户验收或退回，主写据此关闭或返工。用户当面向主写验收时可直接留证关闭。
 
+#### 3.5.1 原主写一次只读查收试发
+
+[独立命令](INBOX_NOTIFICATION.md) `python -B -m scripts.inbox_trial` 只在原主工作树运行，复用本机配置、禁写路径、Git 排除检查、协作短锁及原子替换。两份记录均为本机私有 UTF-8 JSON v1。时间为 UTC，摘要为 SHA-256。本试验不改变需求或登记的结构与状态机。
+
+- `bind --expect REVISION --id ID --ticket TICKET --by-user` 仅由获授权的登记主写运行。新建 `inbox-trial.json`，字段为 `version, trial, thread, product, request, ticket, revision, root, cli, message, created`。试验编号为随机 32 位十六进制。目标 UUID 只在本机绑定文件中保存，用其摘要核对 owner。产品提案者、工作树根目录、CLI 路径及固定提示用摘要比对。分支和 HEAD 须与原登记一致。已有绑定或尝试记录时禁止重建。
+- `send --trial TRIAL --idle-confirmed` 仅由原产品提案者确认空闲后执行。锁内预留 `inbox-trial-attempt.json`（`version, binding, outcome, updated`），绑定摘要覆盖整份绑定。释放锁后复核身份、提案和登记，再调用本机 CLI。预留即消耗。即使中断、超时或恢复失败也没有自动重发。发送结果为 `queued / queued_resume_failed / failed / unknown / cancelled`。只有明确识别入队且无警告时发送命令返回 0，仍须独立核实接收。
+- `status` 只读返回 `trial, outcome, consumed`，含未用 `armed` 和已预留 `reserved`。原主写收到提示后运行 `receive`，只读重核登记和提案、查开放摘要，另返回 `identity_and_checkout_match, open_count, damaged_count, checked`。不写收件回执。命令不输出目标、原文、路径或异常详情。协作身份与人工空闲确认沿用项目的信任边界，不能防止本机用户绕过命令或在最后一次检查后改变状态。
+- 解析入队结果时检查两个输出流，只有目标匹配且仅有一行已知成功信息时才判为 `queued`。结果写回遇到锁竞争且确认仍为 `reserved` 时，发送端退出 1，另附本次观察到的 `transport`。不得根据退出码重新投递。
+
+<a id="inbox-events"></a>
+#### 3.5.2 单一试点需求事件
+
+`python -B -m scripts.inbox_events` 仅在主工作树使用。与一次只读试发相互独立。以下记录使用私有协作目录、版本 1、UTF-8 JSON、SHA-256 与 UTC 时间，沿用配置、Git 排除、禁写路径、短锁和原子替换。无轮询进程。完整的[操作与验收步骤](INBOX_NOTIFICATION.md)包括人工恢复。
+
+- `arm --controller ID --ticket ACTIVE_TICKET --pilot ID --proposal PROPOSED_TICKET --expect REVISION --by-user` 由已获用户直接授权的登记主写在试点确认前运行。要求原 PM 的机制单和试点互相关联且目标一致，前者为当前主写的 `active`，后者为原 PM 的 `proposed`。已有绑定或尝试记录时拒绝覆盖。
+- `inbox-events.json` 保存 `version, thread, product, revision, controller, controller_ticket, pilot, proposal, prefix, root, notice, cli, created`。目标线程标识只在本机保存。原 PM 身份、工作树根目录、固定提示和 CLI 路径使用摘要。登记版本绑定主写、分支和 HEAD。用 `prefix` 指明绑定前的事件数，从历史前缀复算原提案票据。仅接受该前缀之后依次发生的 `ready → active → verify → accepted → done` 或上述序列的前段。核对每步操作者，重新评审、退回、改期、换主写或更换登记均停止自动接续。
+- 产品端 `confirm / verdict` 成功保存并释放协作锁后，针对该试点检查当前票据和原 PM。锁内分别预留 `inbox-events-ready.json` 或 `inbox-events-accepted.json`，含 `version, binding, stage, ticket, outcome, updated`。再次核对当前状态后在锁外给原主写排入固定查收提示，无正文和票据。每阶段最多尝试一次，沿用 §3.5.1 的结果分类。写命令可附 `notice`（含 `already_reserved / check_required`），故障不回滚需求回执。写回失败保留预留，投递前中断时按当前业务回执人工核对。
+- `status` 只读返回 `controller, pilot, stage, registration_match, caller, transport_match, can_trigger, delivery`。只有原主写或原产品会话可核对，`can_trigger` 表示仍在绑定的待确认状态、CLI 路径匹配且未预留。两个阶段的 `delivery` 为独立结果，缺少记录为 null。发送工具不可用时可继续核对之前的回执。
+- `receive --expect REVISION --pilot ID --ticket CURRENT_TICKET --stage ready|accepted [--manual]` 仅限原主写。在短锁内重核绑定和当前票据，用原有研发回执流转作为唯一领取记录。成功时返回 `id, ticket, status, action, manual`。只有从 `ready` 转 `active` 时返回 `start`，从 `accepted` 转 `done` 只返回 `closed`。人工接续须显式记录，不能绕过身份、授权和状态检查。执行期间由父会话按用户授权核实实际范围。只读查收、入队结果、文件状态均不能代替用户授权或验收。
+
 ### 3.6 项目级 Codex 岗位（公开配置）
 
 仅 `.codex/agents/` 下的 `relay_pm.toml`、`relay_engineer.toml`、`relay_journal.toml`、`relay_sync.toml` 和 `relay_qa.toml` 纳入工程精确路径白名单。文件名与 `name` 一致，`description` 说明用途，`developer_instructions` 约束任务和交接，`features` 仅可关闭能力。不改变主写登记、角色授权、客户端信任或模型。五岗均只读返回给父会话。
@@ -148,7 +192,8 @@
 
 | 模型名 | 定义位置 | 核心字段与职责 |
 | :--- | :--- | :--- |
-| `ReviewReport` | `src/review_report.py` | `status` 与按 §3.3 顺序排列的 `sections`（标题、正文对）。仅 `ready` 携带正文。 |
+| `ReviewReport` | `src/review_report.py` | `status` 与按 §3.3 顺序排列的 `sections`（标题、正文对）。仅 `ready` 携带正文、原稿指纹 `revision` 和核对后的 `trade_date`。 |
+| `ReviewDiscussion` | `src/review_discussion.py` | §3.3.1 的 `status, revision, draft, trade_date, source, thread, questions, decisions, events`，仅 `ready` 携带讨论内容。 |
 | `LocalConfig` | `src/config.py` | `repo_root`, `venv_python`, `data_dir`, `market_db_path`, `history_db_path`, `log_dir`, `forbidden_legacy_paths`, `bypass_proxy`, `git_push_proxy`, `git_safe_directory`, `git_remote_name`, `git_default_branch`, `webhook_url`, `config_file`, `config_loaded` |
 | `SyncResult` | `src/sync.py` | `synced_dates`, `skipped_dates`, `warnings`（盘后 EOD 同步返回） |
 | `HistorySyncReport` | `src/history_sync.py` | `total_stocks`, `synced_stocks`, `skipped_stocks`, `bars_written`, `rebuilt_days`, `errors` |
@@ -187,7 +232,7 @@
 | 用途 | 接口 / 端点 | 消费模块 | 限流与防御约束 |
 | :--- | :--- | :--- | :--- |
 | 交易日历 | `ak.calendar_trade_date_hist_sina()` | `src/fetcher.py` | 需截断 `d <= today` 且 `09:30` 前不含当日 |
-| 涨停/昨涨/炸板/跌停池 | `ak.stock_zt_pool*_em(date)` (东财 `push2ex`) | `src/fetcher.py` | 校验 `_verify_eastmoney_qdate()`；`zb`/`dt` 仅支持近 30 天；空跌停池捕 `TypeError` |
+| 涨停/昨涨/炸板/跌停池 | `ak.stock_zt_pool*_em(date)` (东财 `push2ex`) | `src/fetcher.py` | `_verify_eastmoney_qdate()` 要求明确同日。日期缺失、错日、校验异常、子池失败或超出 `zb`/`dt` 近 30 天查询窗口的 `ValueError` 均令 `fetch_day_pools` 第三项为真，整日跳过保存。仅跌停池启用 `allow_empty_dt=True` 兼容合法空池的 `NoneType` 异常。 |
 | 大盘与 4 条监管基准指数 | 主源 `ak.index_zh_daily_tx` / 兜底 `ak.index_zh_daily_sina` | `src/fetcher.py`, `src/anomaly_monitor.py` | 禁用 `push2his`；对标 `sh000002`/`sz399107`/`sz399102`/`sh000688` |
 | 历史日线 / 前复权 / 5m 线 | Baostock `query_history_k_data_plus` (`adjustflag='3'/'2'`, `frequency='d'/'5'`) | `src/history_sync.py`, `src/theme_engine.py`, `src/anomaly_monitor.py`, `src/kline_engine.py` | 必须设 `socket.setdefaulttimeout(15-20s)` 并在 `finally` 恢复 + `bs.logout()` |
 | 盘后复盘按需 1 分钟线 | 新浪 `quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData`，`scale=1` | `src/review_intraday.py` | 近期滚动窗口，按目标日过滤。仅传行情代码和行情参数，独立 Session 遵循代理配置，有限超时。详见 [§3.4](#review-intraday)。 |
@@ -203,7 +248,8 @@
 - `check_execution_changes(conn, changes, *, same_account) -> None` 接收已逐笔配对后的拟写完整记录。补全带原 `id`，新增不带 `id`。无委托号用空字符串，预检拒绝预览占位值 `row-数字` 和 `nan`。用 `compute_execution_hash` 核对最终哈希，排查重复修改、批内冲突和与库中其他行的冲突。调用方负责核对成交要素、笔数和权限。
 - 账户不明、范围无效或冲突均以 `ValueError` 拒绝该操作。冲突组留待核实，不以 `INSERT OR IGNORE` 的跳过数认定重复成交。
 
-- **本地复盘报告**　`src/review_report.py::load_review_report(trade_date: str, *, data_dir: Path | None = None) -> ReviewReport`。只在「简报与笔记」有匹配快照时按日读取，无缓存、不建目录、不回退到其他日期。状态为 `ready`、`missing`（目录或文件缺失）、`invalid`（日期参数、编码、结构、版本或大小不合约）、`date_mismatch`（报告日期与所选日不同）或 `unreadable`（路径不支持或读取失败）。异常仅在报告区提示。编辑器草稿按日保留在当前会话，只有显式保存笔记才更新该日 `daily_summary.notes`。
+- **本地复盘报告**　`src/review_report.py::load_review_report(trade_date: str, *, data_dir: Path | None = None) -> ReviewReport`。有匹配快照时「简报与笔记」按日读原稿，首页有讨论时核对原稿。无缓存、不建目录、不回退到其他日期。状态为 `ready`、`missing`（目录或文件缺失）、`invalid`（日期参数、编码、结构、版本或大小不合约）、`date_mismatch`（报告日期与所选日不同）或 `unreadable`（路径不支持或读取失败）。编辑器草稿按日保留在当前会话，只有显式保存笔记才更新该日 `daily_summary.notes`。
+- **逐题讨论**　`src.review_discussion.load_review_discussion(day, report=None, *, data_dir=None) -> ReviewDiscussion` 只读，状态为 `missing / ready / invalid / stale / unreadable`。同模块 `append_change(day, draft, state, change, *, thread, by_user=False) -> bytes` 验证并编码下一版，写入由[讨论命令](#review-discussion)负责。首页 `ui.tab_journal.render_review_home`（`relay-discussion`）和五段报告（`journal-report`）在页面打开时每 3 秒局部重读。接续语只含固定指令和定位信息，正文不进入接续语或系统简报。
 - **K 线单连接聚合读**：`src/history_store.py::load_stock_kline_duckdb_payload(code, benchmark_index=...)` → `src/kline_engine.py::load_stock_kline_bundle(...)` → `ui/common.py::cached_stock_kline_bundle(..., db_fp)` → `ui/stock_viewer.py::render_stock_kline_panel(...)`
 - **异动监管扫描**：`src/anomaly_monitor.py::scan_market_severe_anomalies(...)` → `ui/common.py::cached_scan_severe_anomalies(..., db_fp)`（高标/连板页共享指纹缓存）
 - **后台异步任务与审计日志**：`ui/common.py::get_sync_job_manager()` → `SyncJobManager.submit_pipeline(...)` / `submit_task(...)` → `src/job_logger.py::persist_job_log(...)`（SQLite + JSONL）
@@ -215,6 +261,25 @@
 - **共享公共底座 (`src/common/*`) 与存储/界面门面兼容**：`src/common/stock_codes.py`（板块/涨跌幅/基准/ETF/符号转换）、`src/common/http_client.py`（线程安全 `http_session`）、`src/common/tx_quotes.py`（统一 `qt.gtimg.cn` 单股与批量行情客户端）、`src/common/baostock_client.py`（统一 `baostock_session` 超时保护与登出）；`src/db.py`、`src/history_store.py`、`ui/tab_market.py` 作为 100% 向后兼容的薄门面分别转发至 `src/storage/sqlite_*.py`、`src/storage/duckdb_*.py` 与 `ui/tab_{relay,anomaly,emotion,theme,journal}.py`。
 - **当日增量日K与分层断档回溯引擎 (`src/history_sync.py` → `src/pipeline.py` → `ui/`)**：`compute_daily_bars_gap_from_coverage()` / `detect_daily_bars_gap()`（离线优先 50% 覆盖口径检测尾端与内部断档）→ `ui/common.py::cached_daily_bars_gap(db_fp)`（WAL 指纹缓存，零写库零联网）→ `ui/components/sync_actions.py::render_daily_bars_gap_banner()`（`>7d` 顶部断档黄条一键回溯近 N 天）；`sync_daily_bars_today_tx()`（双层 15:00 收盘守卫 + 停牌 `tradestatus=0` 防零价 + `load_prev_lianban_map` 单 SQL 连板接续 + 断档感知 checkpoint 推进）、`sync_recent_gap_smart()`（`gap=0/1/2..7/>7` 最少接口分层同步）、`sync_baostock_history(lookback_days, start_date, scope, repair_gaps)`（仅按实际 `max_td` 推进 checkpoint，消除 17:30 前误推进缺陷）与 `rebuild_historical_emotion(incremental_days=...)`（15 日预热窗口原子增量重算），已全面接入 `src/pipeline.py::run_unified_sync_pipeline` 7 种 `history_mode`、侧边栏一键盘后快同步及 `ui/tab_sync.py` 同步中心②卡片。
 - **双库数据就绪度诊断与 3 档冷启动向导 (`src/data_readiness.py` → `ui/common.py` → `ui/tab_sync.py`)**：`evaluate_data_readiness()`（单 SQLite `?mode=ro` + 单 DuckDB `read_only=True` 连接、零联网零写库零建空文件、与 `detect_daily_bars_gap()` 共享 `compute_daily_bars_gap_from_coverage()` 同口径，输出 5 维健康指标与全部 11 个子视图结构化 `ReadinessHint`）+ `get_starter_packs()` / `get_starter_pack(pack_id)`（定义 3 档冷启动向导 `PipelineOptions`）→ `ui/common.py::cached_data_readiness(db_fp)`（WAL 指纹缓存）→ `ui/tab_sync.py::_render_cold_start_wizard()`（冷启动自动展开、数据就绪后自动折叠，锚点 `sync-wizard` 已纳入 `PAGE_TOC_MAP["sync_center"]`）。
+
+<a id="quick-sync"></a>
+### 单次盘后快同步与目标日核对
+
+- 侧栏和[快同步技能](../.agents/skills/quick-sync/SKILL.md)经 `src.quick_sync.submit_quick_sync(manager, *, bypass_proxy, target_date=None)` 提交同一 `src.pipeline.quick_sync_options()`。每次新建预设，强刷 1 日盘后池及指数，日线用 `smart_gap`（回看 30 天，自动缺口上限 7 天），增量 F10 回看 15 天，最后一次性刷新本地交割单归因。不重算波段，不补分钟线，不导入成交。
+- `sync_anomaly_candidates_qfq(as_of_date=...)` 从截至指定日的最近 32 个日线日和 3 个盘后汇总日选取候选。动量计算、连板筛选与前复权收盘价均受同一上界约束。未指定时沿用最新数据。
+- `SyncJobManager.submit_pipeline` 和 `run_unified_sync_pipeline` 增加可选关键字 `target_date`。省略时沿用原有日期选择。指定时仅接受快同步预设，按上海时间校验已收盘日期及近 40 个交易日的日历（截至目标日）。未确认交易日时不执行四个阶段。盘后池只请求目标日，监管基准及前复权以该日为截止日，智能日线使用同一日历和目标日。日线仍可能按原策略补缺。F10 与归因面向本地批次，不提供历史时点还原。
+- `SyncJobManager.submit_task` 对每个实际库文件及持久化审计库按解析后的路径取得非阻塞系统文件锁。相邻的 `<库文件名>.sync.lock` 只作锁载体，句柄关闭或进程退出后释放，不删文件。任一锁不可用时返回 `(False, 提示)`，不排队、不启动任务。持锁范围从首次快照至结果核对和日志落盘。仅协调经过该管理器的任务，外部脚本和普通页面读写须另行协调。新增构造参数 `restore_history=True`，历史恢复遇锁跳过。技能关闭历史恢复，按本次任务号取终态。
+- 从根目录运行 `python -B -m src.quick_sync --date YYYYMMDD --sync` 需要同步角色及联网写库授权。使用配置中的代理开关、双库和日志目录。配置或禁写路径检查失败时在标准错误提示。侧栏仍采用会话代理开关。触发来源分别为 `skill_quick_sync` 与 `sidebar_quick_sync`，沿用第 3.2 节日志，指定日写入 `params.target_date`。
+- 命令标准输出为一行 JSON。拒绝提交返回 `target_date / job_status=not_started / reason`。已提交返回 `target_date / job_id / job_status / imported_trades=false / steps / missing / warnings`。各阶段含 `stage / ok / warning_count / metrics`，不回显原始异常。日历失败时阶段为空，缺项为 `pipeline`，告警区分 `calendar_unavailable` 和 `date_not_in_calendar`。
+
+| 阶段 | 证据与边界 |
+| --- | --- |
+| `eod` | 本次 `synced_dates` 须含目标日，跳过或仅有旧快照时列出 `eod_refresh`。另查 `target_eod` 的同日汇总、上证收盘、缺失监管指数代码及前复权行数。无候选行时提示 `no_target_qfq`，不推断候选池应有多少股票。 |
+| `history` | 核对 `history_target_date` 和 `target_history` 中的实际日线数及既有 50% 覆盖阈值。错日或盘中跳过列出 `history_target`，未达阈值列出 `daily_bars`，需人工补缺提示 `manual_backfill`。 |
+| `concepts` | F10 处理量与 `target_concepts.daily_rows` 分开记录，目标日缺少概念日表记录时列出 `concept_daily`。 |
+| `attribution` | `trips_refreshed` 只表示本地回合刷新数。零回合提示 `no_local_trips`。失败时保留任务失败状态和 `attribution_failed` 告警，仍返回已核行情。 |
+
+`src.sync_target.read_target_evidence` 分别按日期等值查询，未核实字段为 `null`。阶段有告警或失败会附上阶段名和 `_warning` 或 `_failed`。任务状态仅表示流水线执行结果。命令退出码 0 表示任务完成且没有列出的缺项或审计失败，仍可有告警。退出码 1 表示未启动、执行失败、存在缺项或 `audit_failed`，已返回的分项证据仍可用。参数错误返回 2。
 
 ### 所选复盘日的市场广度与涨幅分布
 
@@ -229,6 +294,10 @@
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
+| `v1.16.0-dev` | 2026-12-17 | 工程协作 | 新增[一次只读试发](INBOX_NOTIFICATION.md)的本机绑定、尝试记录、产品端发送与原主写只读核对命令。日常需求命令不自动投递。 |
+| `v1.16.0-dev` | 2026-12-17 | 复盘讨论 | 增加[逐题讨论文件和读写命令](#review-discussion)、原稿指纹、按日接续与局部刷新。保留原稿 v1、双库和个人笔记写入方式。 |
+| `v1.16.0-dev` | 2026-12-17 | 盘后快同步 | 增加[同预设命令、按日证据与任务跨进程互斥](#quick-sync)。无法核实池日期或超窗时保留原快照，前复权候选按指定日截断。扩展任务参数和步骤指标，双库表结构与日志版本不变。 |
 | `v1.16.0-dev` | 2026-12-16 | 原生岗位 | 登记五份项目级 Agent 配置、角色对应关系与只读需求交接检查。 |
 | `v1.16.0-dev` | 2026-12-16 | 需求管理 | 增加需求和历史回执 v2，支持分类、排期、确认、重复关联与验收。保留 v1 数据和原主写登记。 |
 | `v1.16.0-dev` | 2026-12-16 | 本机会话协作 | 登记主写状态、独立需求和回执 v1，补充写入预检、交接及用户接管约定。 |

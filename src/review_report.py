@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,8 @@ from src.config import load_local_config
 
 
 _MAX_BYTES = 64 * 1024
-_SECTIONS = {
+DISCUSSION_LIMIT = 256 * 1024
+SECTION_TITLES = {
     "market": "市场整体",
     "relay": "短线接力",
     "themes": "题材龙头",
@@ -27,6 +29,8 @@ _SECTIONS = {
 class ReviewReport:
     status: Literal["ready", "missing", "invalid", "date_mismatch", "unreadable"]
     sections: tuple[tuple[str, str], ...] = ()
+    revision: str = ""
+    trade_date: str = ""
 
 
 def _valid_date(value: object) -> bool:
@@ -46,11 +50,12 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _read_local_file(root: Path, trade_date: str) -> bytes:
+def _read_local_file(root: Path, trade_date: str, *, discussion: bool = False) -> bytes:
     if root.as_posix().startswith("//"):
         raise OSError("Network path")
     folder = root / "review_reports"
-    path = folder / f"{trade_date}.json"
+    suffix = ".discussion.json" if discussion else ".json"
+    path = folder / (trade_date + suffix)
     # Inspect parents first so a report directory junction can't redirect the read.
     for entry in (root, folder, path):
         info = entry.lstat()
@@ -59,8 +64,10 @@ def _read_local_file(root: Path, trade_date: str) -> bytes:
         expected = stat.S_ISREG if entry == path else stat.S_ISDIR
         if not expected(info.st_mode):
             raise OSError("Unexpected file type")
+        if entry == path and info.st_nlink != 1:
+            raise OSError("Multiple links")
     with path.open("rb") as stream:
-        return stream.read(_MAX_BYTES + 1)
+        return stream.read((DISCUSSION_LIMIT if discussion else _MAX_BYTES) + 1)
 
 
 def load_review_report(trade_date: str, *, data_dir: Path | None = None) -> ReviewReport:
@@ -73,7 +80,7 @@ def load_review_report(trade_date: str, *, data_dir: Path | None = None) -> Revi
         if len(raw) > _MAX_BYTES:
             return ReviewReport("invalid")
         data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_fields)
-        if not isinstance(data, dict) or data.keys() != {"schema_version", "trade_date", *_SECTIONS}:
+        if not isinstance(data, dict) or data.keys() != {"schema_version", "trade_date", *SECTION_TITLES}:
             return ReviewReport("invalid")
         version = data["schema_version"]
         if type(version) is not int or version != 1 or not _valid_date(data["trade_date"]):
@@ -81,14 +88,14 @@ def load_review_report(trade_date: str, *, data_dir: Path | None = None) -> Revi
         if data["trade_date"] != trade_date:
             return ReviewReport("date_mismatch")
         sections = []
-        for key, title in _SECTIONS.items():
+        for key, title in SECTION_TITLES.items():
             body = data[key]
             if not isinstance(body, str) or not body.strip() or "\x00" in body:
                 return ReviewReport("invalid")
             # JSON escapes can introduce lone surrogates that Streamlit cannot send.
             body.encode("utf-8")
             sections.append((title, body.strip()))
-        return ReviewReport("ready", tuple(sections))
+        return ReviewReport("ready", tuple(sections), hashlib.sha256(raw).hexdigest(), trade_date)
     except FileNotFoundError:
         return ReviewReport("missing")
     except OSError:

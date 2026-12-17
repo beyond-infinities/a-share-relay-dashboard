@@ -12,13 +12,15 @@ from src.anomaly_monitor import sync_anomaly_candidates_qfq, sync_benchmark_indi
 from src.common.stock_codes import is_a_share_equity_code as _is_equity_code
 from src.concept_sync import rebuild_concept_daily, sync_f10_incremental_concepts
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, load_trade_executions
+from src.fetcher import get_recent_trade_dates
 from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection, init_history_db
 from src.history_sync import (
     sync_baostock_history,
     sync_daily_bars_today_tx,
     sync_recent_gap_smart,
 )
-from src.sync import sync_latest_n_days
+from src.sync import sync_latest_n_days, sync_trade_dates
+from src.sync_target import check_target_date, read_target_evidence
 from src.theme_engine import build_theme_waves_and_dragons, sync_pruned_5m_bars
 from src.trade_analytics import refresh_trade_round_trips
 
@@ -32,6 +34,9 @@ VALID_HISTORY_MODES: tuple[str, ...] = (
     "trades_only",
     "full_market",
 )
+
+CALENDAR_UNAVAILABLE = "交易日历不可用，未执行快同步"
+TARGET_NOT_IN_CALENDAR = "交易日历缺少目标日，未执行快同步"
 
 
 @dataclass
@@ -66,6 +71,16 @@ class PipelineOptions:
 
     # Stage 5: Trade round-trip FIFO matching & emotion/sector/K-line attribution
     refresh_trades: bool = True
+
+
+def quick_sync_options() -> PipelineOptions:
+    """Return a fresh sidebar preset for each submission."""
+    return PipelineOptions(
+        sync_eod=True, eod_days=1, eod_force=True,
+        history_mode="smart_gap", history_lookback_days=30, history_max_auto_gap_days=7,
+        sync_concepts=True, concept_lookback_days=15,
+        rebuild_waves=False, sync_5m=False, refresh_trades=True,
+    )
 
 
 @dataclass
@@ -146,9 +161,21 @@ def run_unified_sync_pipeline(
     db_path: Path | str = DEFAULT_DB_PATH,
     history_db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
     status_cb: Callable[[str, float, str], None] | None = None,
+    target_date: str | None = None,
 ) -> PipelineReport:
     """Execute selected post-close sync stages sequentially with unified progress callbacks."""
     report = PipelineReport()
+    calendar = None
+    if target_date is not None:
+        if options != quick_sync_options():
+            raise ValueError("指定交易日仅适用于盘后快同步预设")
+        check_target_date(target_date)
+        try:
+            calendar = get_recent_trade_dates(count=40, end_date=target_date, bypass_proxy=bypass_proxy)
+        except Exception:
+            return PipelineReport(errors=[CALENDAR_UNAVAILABLE])
+        if target_date not in calendar:
+            return PipelineReport(errors=[TARGET_NOT_IN_CALENDAR])
 
     def _emit(stage: str, pct: float, msg: str) -> None:
         if status_cb:
@@ -182,14 +209,17 @@ def run_unified_sync_pipeline(
             def _eod_cb(i: int, tot: int, td: str) -> None:
                 _emit(stage_name, _stage_pct(i / max(tot, 1)), f"正在拉取 {td} ({i}/{tot})...")
 
-            res = sync_latest_n_days(
-                days=max(1, int(options.eod_days)),
+            eod_args = dict(
                 db_path=db_path,
                 force=bool(options.eod_force),
                 bypass_proxy=bypass_proxy,
                 progress_cb=_eod_cb,
                 refresh_trades=False,  # Stage 5 alone owns attribution and uses both job DB paths.
             )
+            if target_date is None:
+                res = sync_latest_n_days(days=max(1, int(options.eod_days)), **eod_args)
+            else:
+                res = sync_trade_dates(dates=[target_date], **eod_args)
             idx_warns: list[str] = []
             idx_rows = 0
             qfq_stocks = 0
@@ -197,11 +227,13 @@ def run_unified_sync_pipeline(
                 _emit(stage_name, _stage_pct(0.85), "顺手更新 4 条严重异动监管基准指数...")
                 idx_rows, idx_warns = sync_benchmark_indices(
                     days=max(90, int(options.eod_days) + 45),
+                    end_date=target_date,
                     bypass_proxy=bypass_proxy,
                     db_path=history_db_path,
                 )
                 _emit(stage_name, _stage_pct(0.92), "快速补齐异动候选股前复权收盘价...")
                 qfq_stocks, _ = sync_anomaly_candidates_qfq(
+                    as_of_date=target_date,
                     bypass_proxy=bypass_proxy,
                     db_path=db_path,
                     history_db_path=history_db_path,
@@ -213,7 +245,7 @@ def run_unified_sync_pipeline(
             summary = (
                 f"更新 {len(res.synced_dates)} 天（{', '.join(res.synced_dates)}）"
                 if res.synced_dates
-                else f"跳过已存在 {len(res.skipped_dates)} 天（暂无新日更新）"
+                else f"跳过 {len(res.skipped_dates)} 天（暂无新日更新）"
             )
             if idx_rows > 0:
                 summary += f" | 基准指数 {idx_rows} 条"
@@ -249,6 +281,8 @@ def run_unified_sync_pipeline(
             _emit(stage_name, _stage_pct(0.02), "检测 DuckDB 日线覆盖缺口并选择最少接口策略...")
             try:
                 rep = sync_recent_gap_smart(
+                    target_date=target_date,
+                    recent_trade_dates=calendar,
                     max_auto_gap_days=max(1, int(options.history_max_auto_gap_days)),
                     default_backfill_days=max(5, int(options.history_lookback_days)),
                     bypass_proxy=bypass_proxy,
@@ -301,6 +335,7 @@ def run_unified_sync_pipeline(
 
                 step_metrics = {
                     "history_mode": mode,
+                    "history_target_date": rep.target_date,
                     "strategy_tier": rep.strategy_tier,
                     "gap_before": int(rep.gap_before),
                     "gap_after": int(rep.gap_after),
@@ -668,6 +703,15 @@ def run_unified_sync_pipeline(
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         stage_idx += 1
+
+    if target_date is not None:
+        # The quick preset always emits stages 1, 2, 3 and 5, including failed steps.
+        # Capture exact-day evidence while the job still owns both store locks.
+        eod, history, concepts, _ = report.steps
+        evidence = read_target_evidence(target_date, db_path, history_db_path)
+        eod.metrics["target_eod"] = evidence["eod"]
+        history.metrics["target_history"] = evidence["history"]
+        concepts.metrics["target_concepts"] = evidence["concepts"]
 
     _emit("完成", 1.0, "所有勾选同步步骤已执行完毕")
     return report

@@ -89,25 +89,28 @@ def sync_anomaly_candidates_qfq(
     Returns (stocks_synced, rows_written).
     """
     cand_codes: set[str] = set()
+    end_dt = pd.to_datetime(as_of_date) if as_of_date else pd.Timestamp.now()
+    cutoff = end_dt.strftime("%Y%m%d") if as_of_date else None
 
     if Path(history_db_path).exists():
         init_history_db(history_db_path)
         with get_history_connection(history_db_path, read_only=True) as conn:
-            max_td = conn.execute("SELECT MAX(trade_date) FROM daily_bars").fetchone()[0]
-            if max_td:
-                d_rows = conn.execute(
-                    "SELECT DISTINCT trade_date FROM daily_bars ORDER BY trade_date DESC LIMIT 32"
-                ).fetchall()
+            d_rows = conn.execute(
+                """SELECT DISTINCT trade_date FROM daily_bars
+                   WHERE trade_date <= COALESCE(?, trade_date) ORDER BY trade_date DESC LIMIT 32""",
+                [cutoff],
+            ).fetchall()
+            if d_rows:
                 dates_desc = [str(r[0]) for r in d_rows]
-                min_30d = dates_desc[-1] if dates_desc else str(max_td)
-                min_12d = dates_desc[min(11, len(dates_desc) - 1)] if dates_desc else str(max_td)
+                min_32d = dates_desc[-1]
+                min_12d = dates_desc[min(11, len(dates_desc) - 1)]
                 # Tight exact pre-filter: latest close >= 1.45x of 12d min OR >= 1.95x of 32d min (~40-120 stocks)
                 rows = conn.execute(
                     """
                     WITH w AS (
                         SELECT trade_date, code, close, is_st
                         FROM daily_bars
-                        WHERE trade_date >= ? AND tradestatus = 1
+                        WHERE trade_date BETWEEN ? AND ? AND tradestatus = 1
                     ),
                     agg AS (
                         SELECT code,
@@ -126,7 +129,7 @@ def sync_anomaly_candidates_qfq(
                           OR (min_32d_close > 0 AND latest_close / min_32d_close >= 1.95)
                       )
                     """,
-                    [min_30d, min_12d],
+                    [min_32d, dates_desc[0], min_12d],
                 ).fetchall()
                 cand_codes.update(str(r[0]).zfill(6) for r in rows if r[0])
 
@@ -134,7 +137,9 @@ def sync_anomaly_candidates_qfq(
         init_db(db_path)
         with get_connection(db_path) as conn:
             d_rows = conn.execute(
-                "SELECT trade_date FROM daily_summary ORDER BY trade_date DESC LIMIT 3"
+                """SELECT trade_date FROM daily_summary
+                   WHERE trade_date <= COALESCE(?, trade_date) ORDER BY trade_date DESC LIMIT 3""",
+                (cutoff,),
             ).fetchall()
             recent_ds = [str(r["trade_date"]) for r in d_rows]
             if recent_ds:
@@ -149,7 +154,6 @@ def sync_anomaly_candidates_qfq(
     if not valid_codes:
         return 0, 0
 
-    end_dt = pd.to_datetime(as_of_date) if as_of_date else pd.Timestamp.now()
     end_dash = end_dt.strftime("%Y-%m-%d")
     start_dash = (end_dt - timedelta(days=75)).strftime("%Y-%m-%d")
 
@@ -194,7 +198,7 @@ def sync_anomaly_candidates_qfq(
     # Top-up same-day closes via 1-shot batch qt.gtimg.cn (covers 15:35-17:30 before Baostock updates)
     spot_rows = _fetch_batch_tx_spot_closes(valid_codes, bypass_proxy=bypass_proxy)
     for td, c_s, cls_v in spot_rows:
-        if not as_of_date or td <= str(as_of_date):
+        if not cutoff or td <= cutoff:
             all_rows.append((td, c_s, cls_v))
             synced_set.add(c_s)
 
@@ -202,8 +206,8 @@ def sync_anomaly_candidates_qfq(
         return 0, 0
 
     df_qfq = pd.DataFrame(all_rows, columns=["trade_date", "code", "close"])
-    if as_of_date:
-        df_qfq = df_qfq[df_qfq["trade_date"] <= str(as_of_date)]
+    if cutoff:
+        df_qfq = df_qfq[df_qfq["trade_date"] <= cutoff]
     written = upsert_recent_qfq_bars(df_qfq, db_path=history_db_path)
     return len(synced_set), written
 

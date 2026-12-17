@@ -1,9 +1,11 @@
-"""In-process asynchronous single-queue SyncJobManager with dual-persistence audit logging."""
+"""Async job manager with per-store process locks and dual-persistence audit logging."""
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+import os
 from pathlib import Path
 import threading
 import time
@@ -25,6 +27,24 @@ from src.pipeline import (
     PipelineStepResult,
     run_unified_sync_pipeline,
 )
+
+
+def _lock_stores(*paths: Path | str) -> ExitStack:
+    """Reserve each store before launching a worker. Closing the handles releases the locks."""
+    with ExitStack() as locks:
+        for path in sorted({Path(p).resolve() for p in paths}):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = locks.enter_context(path.with_name(path.name + ".sync.lock").open("a+b"))
+            lock.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return locks.pop_all()
 
 
 @dataclass
@@ -127,6 +147,7 @@ class SyncJobManager:
         history_db_path: Path | str | None = None,
         log_dir: Path | str | None = None,
         persist: bool | None = None,
+        restore_history: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self._max_history = max(1, int(max_history))
@@ -143,9 +164,11 @@ class SyncJobManager:
         self._pending_notification: SyncJobSnapshot | None = None
         self._notification_announced = False
 
-        if self._persist:
+        if self._persist and restore_history and Path(self._db_path).exists():
             try:
-                persisted = load_persisted_job_logs(limit=self._max_history, db_path=self._db_path)
+                # History hydration can run SQLite initialization. Skip it during another job.
+                with _lock_stores(self._db_path):
+                    persisted = load_persisted_job_logs(limit=self._max_history, db_path=self._db_path)
                 self._history = [_snapshot_from_log_record(r) for r in persisted]
             except Exception:
                 self._history = []
@@ -230,6 +253,7 @@ class SyncJobManager:
         self,
         job_id: str,
         *,
+        locks: ExitStack,
         status: str,
         report: PipelineReport | None = None,
         error: str | None = None,
@@ -298,6 +322,7 @@ class SyncJobManager:
                 )
 
         # Persist audit record BEFORE flipping in-memory status to completed/failed so UI/restart hydration never races
+        audit_failed = False
         if record_to_persist is not None:
             try:
                 persist_job_log(
@@ -306,11 +331,15 @@ class SyncJobManager:
                     log_dir=self._log_dir,
                 )
             except Exception:
-                pass
+                audit_failed = True
 
+        # Release only after audit persistence, before advertising a terminal snapshot.
+        locks.close()
         with self._lock:
             if self._active_job is None or self._active_job.job_id != job_id:
                 return
+            if audit_failed:
+                self._active_job.extra["audit_failed"] = True
             self._active_job.status = status
             cloned = self._clone(self._active_job)
             self._history.insert(0, cloned)
@@ -333,6 +362,8 @@ class SyncJobManager:
         history_db_path: Path | str | None = None,
     ) -> tuple[bool, SyncJobSnapshot | str]:
         """Submit a background sync callable if no job is currently running."""
+        snap_db = db_path if db_path is not None else self._db_path
+        snap_hist = history_db_path if history_db_path is not None else self._history_db_path
         with self._lock:
             if self._active_job is not None and self._active_job.status == "running":
                 return False, f"后台已有任务「{self._active_job.title}」正在运行，请等待其完成后再启动新任务。"
@@ -352,47 +383,50 @@ class SyncJobManager:
                 params=dict(params or {}),
                 extra=dict(extra or {}),
             )
+            # A path override can still leave the manager's SQLite audit store in use.
+            try:
+                stores = [snap_db, snap_hist]
+                if self._persist:
+                    stores.append(self._db_path)
+                locks = _lock_stores(*stores)
+            except (OSError, RuntimeError):
+                return False, "同步库正被其他任务使用或无法加锁，本次未启动。请核对运行状态和目录权限。"
             self._active_job = snap
             self._active_start_ts = time.perf_counter()
             initial_copy = self._clone(snap)
 
-        snap_db = db_path if db_path is not None else self._db_path
-        snap_hist = history_db_path if history_db_path is not None else self._history_db_path
-
         def _worker() -> None:
-            before_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
-            try:
-                cb = lambda stage, pct, msg: self._update_progress(job_id, stage, pct, msg)
-                rep = runner(cb)
-                final_status = "completed" if rep.all_ok else "failed"
-                err_msg = "; ".join(rep.errors) if rep.errors else None
-                after_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
+            with locks:
+                before_snap = after_snap = None
+                try:
+                    before_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
+                    cb = lambda stage, pct, msg: self._update_progress(job_id, stage, pct, msg)
+                    rep = runner(cb)
+                except Exception as exc:
+                    rep = PipelineReport(steps=[PipelineStepResult(title, False, str(exc))], errors=[str(exc)])
+                if self._persist:
+                    try:
+                        after_snap = capture_db_state_snapshot(snap_db, snap_hist)
+                    except Exception:
+                        rep.warnings.append("未能采集任务结束时的库状态。")
                 self._finalize(
                     job_id,
-                    status=final_status,
+                    locks=locks,
+                    status="completed" if rep.all_ok else "failed",
                     report=rep,
-                    error=err_msg,
-                    before_snap=before_snap,
-                    after_snap=after_snap,
-                )
-            except Exception as exc:
-                err_txt = str(exc)
-                rep = PipelineReport(
-                    steps=[PipelineStepResult(title, False, err_txt)],
-                    errors=[err_txt],
-                )
-                after_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
-                self._finalize(
-                    job_id,
-                    status="failed",
-                    report=rep,
-                    error=err_txt,
+                    error="; ".join(rep.errors) if rep.errors else None,
                     before_snap=before_snap,
                     after_snap=after_snap,
                 )
 
-        t = threading.Thread(target=_worker, name=f"sync-job-{job_id}", daemon=True)
-        t.start()
+        try:
+            threading.Thread(target=_worker, name=f"sync-job-{job_id}", daemon=True).start()
+        except Exception:
+            locks.close()
+            with self._lock:
+                self._active_job = None
+                self._active_start_ts = 0.0
+            return False, "后台线程启动失败，本次未执行。"
         return True, initial_copy
 
     def submit_pipeline(
@@ -405,11 +439,14 @@ class SyncJobManager:
         history_db_path: Path | str | None = None,
         job_type: str = "pipeline",
         trigger_source: str = "ui",
+        target_date: str | None = None,
     ) -> tuple[bool, SyncJobSnapshot | str]:
         """Submit a PipelineOptions execution asynchronously on the background thread."""
         eff_db = db_path if db_path is not None else self._db_path
         eff_hist = history_db_path if history_db_path is not None else self._history_db_path
         params_dict = {**asdict(options), "bypass_proxy": bool(bypass_proxy)}
+        date_args = {"target_date": target_date} if target_date is not None else {}
+        params_dict.update(date_args)
         return self.submit_task(
             title,
             lambda cb: run_unified_sync_pipeline(
@@ -418,6 +455,7 @@ class SyncJobManager:
                 db_path=eff_db,
                 history_db_path=eff_hist,
                 status_cb=cb,
+                **date_args,
             ),
             job_type=job_type,
             trigger_source=trigger_source,

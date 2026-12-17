@@ -123,8 +123,8 @@ def check_paths(role, names, cfg):
         if name == NOTES[role]:
             private(name)
         elif (role == "review" and path.parent == cfg.data_dir / "review_reports"
-              and re.fullmatch(r"[0-9]{8}\.json", path.name)):
-            datetime.strptime(path.stem, "%Y%m%d")
+              and re.fullmatch(r"[0-9]{8}(?:\.discussion)?\.json", path.name)):
+            datetime.strptime(path.name[:8], "%Y%m%d")
             private(name)
         else:
             require(role == "engineer", "outside this role's scope")
@@ -418,8 +418,20 @@ def run(args):
         check_paths("engineer", args.paths, cfg)
     with exclusive():
         if cmd in ("request", "triage", "confirm", "duplicate", "verdict", "reply"):
-            return update_request(args)
-        return register(args)
+            result = update_request(args)
+        else:
+            return register(args)
+    if (cmd in ("confirm", "verdict") and args.role == "product"
+            and result["status"] in ("ready", "accepted")):
+        # The receipt is already committed. Notification failures never roll it back.
+        try:
+            from scripts import inbox_events
+            notice = inbox_events.after_save(args, result)
+        except Exception:
+            notice = "check_required"
+        if notice is not None:
+            result["notice"] = notice
+    return result
 
 
 def request_commands(sub):
