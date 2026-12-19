@@ -133,6 +133,23 @@ export type StockHistory = {
 };
 
 type ReadStatus = "ready" | "missing" | "unavailable";
+export type ScanStep = { ratio: number; pct: number; price: number; rule: "10日" | "30日" };
+export type ScanRow = {
+  code: string; name: string; industry: string; concept_tags: string[]; in_pool: boolean;
+  data_date: string; benchmark: string; close: number; limit_pct: number; observations: number;
+  dev_10d: number; dev_30d: number; dev_10d_days: number; dev_30d_days: number;
+  triggered_10d: boolean; triggered_30d: boolean; zt_tomorrow_triggers: boolean; steps: ScanStep[];
+};
+export type ScanPayload = {
+  kind: "anomaly_readonly"; trade_date: string; read_only: true; schema_version: 1; status: ReadStatus;
+  min10: number; min30: number; rows: ScanRow[];
+  totals: null | { scanned: number; near10: number; near30: number; hit10: number; hit30: number; next_limit: number };
+  coverage: null | {
+    daily_date: string; window_days: number; qfq_date: string | null; blended_dates: string[];
+    missing_indices: string[]; incomplete_indices: string[]; missing_daily_dates: string[];
+    pool_status: ReadStatus; changed?: boolean;
+  };
+};
 type RadarBase = { trade_date: string; read_only: true; schema_version: 1; status: ReadStatus };
 export type Wave = {
   wave_id: string; concept_name: string; launch_date: string; end_date: string; status: string;

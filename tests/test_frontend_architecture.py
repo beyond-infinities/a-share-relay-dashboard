@@ -91,3 +91,16 @@ def test_radar_loads_on_demand_and_binds_charts_to_candidate_day():
     assert "StockChartDialog stock={stock} date={day}" in page
     assert "connectNulls: false" in charts and "slice(0, 6)" in charts and "fetch(" not in charts
     assert "symbolSize" in charts and "values[i - 1]" in charts and "values[i + 1]" in charts
+
+
+def test_market_wide_scan_stays_separate_from_home_projection():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    page = (src / "components/AnomalyScanPage.tsx").read_text(encoding="utf-8")
+    client = (src / "api/client.ts").read_text(encoding="utf-8")
+    assert 'import("./components/AnomalyScanPage")' in app and 'href="#anomaly"' in app
+    assert 'href="#space"' in app and "AnomalyPanel rows={payload.anomaly_space.rows}" in app
+    assert "/api/v1/anomaly?" in client and "data.min10 !== min10" in client and "data.min30 !== min30" in client
+    assert "r.steps.length !== 5" in client and "r.data_date" in client
+    assert "controller.abort()" in page and "data.rows.filter(r => r.in_pool)" in page
+    assert "row.steps.map" in page and "StockChartDialog stock={stock} date={data.trade_date}" in page

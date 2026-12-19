@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from src.experience_anomaly import load_anomaly_readonly
 from src.experience_emotion import load_emotion_readonly
 from src.experience_radar import load_radar_day_readonly, load_radar_readonly
 from src.experience_rotation import load_rotation_readonly
@@ -320,6 +321,21 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path.startswith("/assets/") and self._send_frontend_asset(parsed.path):
+            return
+        if parsed.path == "/api/v1/anomaly":
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=3, strict_parsing=True)
+                if ("date" not in params or set(params) - {"date", "min10", "min30"}
+                        or any(len(values) != 1 for values in params.values())):
+                    raise ValueError
+                result = load_anomaly_readonly(
+                    params["date"][0], self.db_path, self.history_db_path,
+                    float(params.get("min10", ["65"])[0]), float(params.get("min30", ["150"])[0]),
+                )
+            except ValueError:
+                self._send_json({"error": "invalid_anomaly_query"}, 400)
+                return
+            self._send_json(result)
             return
         if parsed.path in {"/api/v1/radar", "/api/v1/radar-day"}:
             try:

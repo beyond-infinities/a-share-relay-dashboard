@@ -1,4 +1,26 @@
-import type { EmotionPayload, HomeRelayPayload, Filters, RadarCatalog, RadarDay, RotationPayload, StockHistory } from "../types";
+import type { EmotionPayload, HomeRelayPayload, Filters, RadarCatalog, RadarDay, RotationPayload, ScanPayload, StockHistory } from "../types";
+
+export async function fetchAnomalyScan(date: string, min10: number, min30: number, signal: AbortSignal) {
+  const params = new URLSearchParams({ date, min10: String(min10), min30: String(min30) });
+  const response = await fetch(`/api/v1/anomaly?${params}`, { cache: "no-store", signal });
+  if (!response.ok) throw new Error("无法读取异动扫描");
+  const data: ScanPayload = await response.json();
+  const valid = (d: string) => typeof d === "string" && /^\d{8}$/.test(d) && d <= date;
+  const c = data.coverage;
+  if (data.kind !== "anomaly_readonly" || data.schema_version !== 1 || data.read_only !== true ||
+      data.trade_date !== date || data.min10 !== min10 || data.min30 !== min30 ||
+      !["ready", "missing"].includes(data.status) || (data.status === "ready" && (!c || !data.totals)) ||
+      (c && (!valid(c.daily_date) || (c.qfq_date !== null && !valid(c.qfq_date)) || !c.blended_dates.every(valid) ||
+        !["ready", "missing", "unavailable"].includes(c.pool_status) ||
+        !Array.isArray(c.missing_indices) || !Array.isArray(c.incomplete_indices) || !c.missing_daily_dates.every(valid))) ||
+      !Array.isArray(data.rows) || data.rows.some(r => !valid(r.data_date) || !Array.isArray(r.concept_tags) ||
+        ![r.limit_pct, r.close, r.dev_10d, r.dev_30d].every(Number.isFinite) ||
+        !Array.isArray(r.steps) || r.steps.length !== 5 || r.steps.some(s =>
+          ![s.pct, s.price, s.ratio].every(Number.isFinite) || !["10日", "30日"].includes(s.rule)))) {
+    throw new Error("异动扫描日期或格式不匹配");
+  }
+  return data;
+}
 
 export async function fetchHomeRelay(filters: Filters & { date: string }, signal: AbortSignal): Promise<HomeRelayPayload> {
   const params = new URLSearchParams();

@@ -477,6 +477,10 @@ def _load_market_db_overlay_bars(
             )
             if not q.empty:
                 frames.append(q)
+    return _merge_overlay_bars(frames)
+
+
+def _merge_overlay_bars(frames: list[pd.DataFrame]) -> tuple[pd.DataFrame, list[str]]:
     if not frames:
         return pd.DataFrame(), []
     merged = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["trade_date", "code"], keep="first")
@@ -490,6 +494,42 @@ def _load_market_db_overlay_bars(
     )
     blended_dates = sorted(merged["trade_date"].astype(str).unique().tolist())
     return merged, blended_dates
+
+
+def _scan_bars(conn, min_window_date: str, duck_cutoff_td: str, min_10d_dev: float, min_30d_dev: float,
+               extra_codes: list[str] | None = None) -> pd.DataFrame:
+    """Shared SQL prefilter. Supplementary quotes never bypass the daily non-ST check."""
+    sql_min_gain = max(0.20, (min(float(min_10d_dev), float(min_30d_dev)) - 30.0) / 100.0)
+    return conn.execute(
+        """
+        WITH recent AS (
+            SELECT b.trade_date, b.code, b.close, b.preclose, b.pct_chg, b.is_st, b.lianban_count
+            FROM daily_bars b
+            WHERE b.trade_date >= ? AND b.trade_date <= ? AND b.tradestatus = 1
+              AND regexp_full_match(b.trade_date, '[0-9]{8}')
+              AND try_strptime(b.trade_date, '%Y%m%d') IS NOT NULL
+        ),
+        cand AS (
+            SELECT code
+            FROM recent
+            GROUP BY code
+            HAVING MAX(is_st) = 0
+               AND MIN(close) > 0
+               AND (
+                   (arg_max(close, trade_date) / MIN(close) - 1.0) >= ?
+                   OR (MAX(close) / MIN(close) - 1.0) >= 0.85
+                   OR code IN (SELECT unnest(?::VARCHAR[]))
+               )
+        )
+        SELECT r.trade_date, r.code, COALESCE(m.name, '') AS name, COALESCE(m.industry, '') AS industry,
+               r.close, r.preclose, r.pct_chg, r.lianban_count
+        FROM recent r
+        INNER JOIN cand c ON r.code = c.code
+        LEFT JOIN stock_meta m ON r.code = m.code
+        ORDER BY r.code ASC, r.trade_date ASC
+        """,
+        [min_window_date, duck_cutoff_td, sql_min_gain, extra_codes or []],
+    ).df()
 
 
 def scan_market_severe_anomalies(
@@ -534,34 +574,7 @@ def scan_market_severe_anomalies(
         # Fast current-state SQL pre-filter: use latest close (`arg_max`) vs 45d min close
         # with a generous -30% index-drop safety margin (plus MAX/MIN >= 0.85 fallback for extreme splits).
         # Cuts bull-market candidate scans from ~3,400 stocks down to ~200 stocks (>10x speedup) with 100% parity.
-        sql_min_gain = max(0.20, (min(float(min_10d_dev), float(min_30d_dev)) - 30.0) / 100.0)
-        bars_df = conn.execute(
-            """
-            WITH recent AS (
-                SELECT b.trade_date, b.code, b.close, b.preclose, b.pct_chg, b.is_st, b.lianban_count
-                FROM daily_bars b
-                WHERE b.trade_date >= ? AND b.trade_date <= ? AND b.tradestatus = 1
-            ),
-            cand AS (
-                SELECT code
-                FROM recent
-                GROUP BY code
-                HAVING MAX(is_st) = 0
-                   AND MIN(close) > 0
-                   AND (
-                       (arg_max(close, trade_date) / MIN(close) - 1.0) >= ?
-                       OR (MAX(close) / MIN(close) - 1.0) >= 0.85
-                   )
-            )
-            SELECT r.trade_date, r.code, COALESCE(m.name, '') AS name, COALESCE(m.industry, '') AS industry,
-                   r.close, r.preclose, r.pct_chg, r.lianban_count
-            FROM recent r
-            INNER JOIN cand c ON r.code = c.code
-            LEFT JOIN stock_meta m ON r.code = m.code
-            ORDER BY r.code ASC, r.trade_date ASC
-            """,
-            [min_window_date, duck_cutoff_td, sql_min_gain],
-        ).df()
+        bars_df = _scan_bars(conn, min_window_date, duck_cutoff_td, min_10d_dev, min_30d_dev)
 
         tot_non_st = conn.execute(
             "SELECT COUNT(DISTINCT code) FROM daily_bars WHERE trade_date = ? AND is_st = 0 AND tradestatus = 1",
@@ -666,7 +679,15 @@ def scan_market_severe_anomalies(
     if bars_df.empty:
         return res
 
-    # Evaluate each candidate stock
+    return _evaluate_candidates(res, bars_df, qfq_by_code, idx_map, min_10d_dev, min_30d_dev)
+
+
+def _evaluate_candidates(
+    res: AnomalyScanResult, bars_df: pd.DataFrame, qfq_by_code: dict[str, pd.DataFrame],
+    idx_map: dict[str, dict[str, float]], min_10d_dev: float, min_30d_dev: float,
+    *, calendar: list[str] | None = None, suspended: set[tuple[str, str]] | None = None,
+) -> AnomalyScanResult:
+    """Score and sort in one place. With a calendar use only continuous, dated evidence."""
     alert_rows: list[dict[str, Any]] = []
     badge_map: dict[str, str] = {}
 
@@ -704,11 +725,20 @@ def scan_market_severe_anomalies(
             raw_pct = pd.to_numeric(g_bars["pct_chg"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
 
         # Align stock dates to available benchmark index dates
-        last_known_idx = sorted(bench_series.items())[-1][1]
         idx_vals = np.array([bench_series.get(td, np.nan) for td in tds], dtype=float)
-        if np.isnan(idx_vals[-1]) and blended_dates and tds[-1] in blended_dates:
-            idx_vals[-1] = last_known_idx
+        if calendar is None and np.isnan(idx_vals[-1]) and tds[-1] in res.blended_dates:
+            idx_vals[-1] = bench_series[max(bench_series)]
         valid_mask = np.isfinite(idx_vals) & (idx_vals > 0) & np.isfinite(raw_closes) & (raw_closes > 0)
+        if calendar is not None:
+            # Stop at the first unverified session. Dropping interior gaps changes rolling windows.
+            positions = {td: i for i, td in enumerate(tds)}
+            for td in reversed(calendar):
+                if td > tds[-1] or (suspended and (code_s, td) in suspended):
+                    continue
+                pos = positions.get(td)
+                if pos is None or not valid_mask[pos]:
+                    valid_mask &= np.asarray(tds) > td
+                    break
         if valid_mask.sum() < 2:
             continue
 
@@ -728,6 +758,9 @@ def scan_market_severe_anomalies(
         )
         if m is None:
             continue
+        if calendar is not None:
+            # The read-only adapter tracks evaluable candidates separately from universe size.
+            res.scanned_stocks += 1
 
         near_10 = m["dev_10d"] >= float(min_10d_dev)
         near_30 = m["dev_30d"] >= float(min_30d_dev)
@@ -762,6 +795,7 @@ def scan_market_severe_anomalies(
                 "benchmark": idx_name,
                 "limit_pct": lim_pct,
                 "data_date": tds_v[-1],
+                **({"observations": len(tds_v)} if calendar is not None else {}),
                 "urgency": urgency,
                 **m,
             }

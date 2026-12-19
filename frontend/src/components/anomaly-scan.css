@@ -1,0 +1,40 @@
+.scan-filter form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-left: auto; margin-right: 18px; }
+.scan-filter input[type=number] { width: 80px; padding: 4px 6px; text-align: right; }
+.scan-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 2px 18px 14px; border-radius: 7px; background: #f4f7fc; }
+.scan-summary > div { font-size: 13px; padding: 12px 18px; color: #445b78; }
+.scan-summary strong { display: block; color: #173561; font-size: 21px; margin-block: 3px; }
+.scan-coverage { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--sub); padding: 0 18px 13px; }
+.scan-coverage p { width: 100%; }
+.scan-table :is(th, td) { padding: 9px; }
+.scan-table :is(th, td):first-child { position: sticky; left: 0; padding-left: 16px; box-shadow: 1px 0 var(--line); }
+.scan-table th:first-child { z-index: 2; }
+.scan-table td:first-child { background: white; }
+.scan-table .watching td { background: #f3f8ff; }
+.scan-table .label-cell { min-width: 135px; max-width: 170px; }
+.scan-table .table-wrap { max-height: 372px; }
+.scan-curve .panel-head { justify-content: flex-start; gap: 12px; }
+.scan-curve select { max-width: 100%; color: #1c539f; }
+.scan-curve .panel-head small { margin-left: auto; }
+.scan-detail { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(420px, 1fr); gap: 14px; padding: 0 18px 12px; }
+.scan-detail > div { min-width: 0; }
+.scan-detail .chart { height: 220px; }
+.scan-legend { display: flex; align-items: center; justify-content: space-between; color: var(--sub); font-size: 12px; }
+.scan-legend span::before { content: ""; display: inline-block; margin: 0 6px 3px 0; width: 18px; border-bottom: 2px dashed #238ec7; }
+@media(max-width: 970px) {
+  .scan-detail { grid-template-columns: minmax(0, 1fr); }
+  .scan-filter form { order: 3; width: 100%; margin: 0; }
+}
+@media(max-width: 680px) {
+  .scan-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0 10px 12px; }
+  .scan-summary > div { padding: 8px; font-size: 12px; }
+  .scan-summary strong { font-size: 18px; }
+  .scan-summary small { font-size: 11px; }
+  .scan-coverage, .scan-detail { padding-inline: 10px; }
+  .scan-filter form { gap: 8px; justify-content: space-between; }
+  .scan-filter form label { font-size: 12px; gap: 3px; }
+  .scan-filter input[type=number] { width: 61px; }
+  .scan-filter .primary { flex-grow: 1; }
+  .scan-curve .panel-head small { margin-left: 0; }
+  .scan-table td:first-child, .scan-table th:first-child { padding-left: 10px; }
+  .scan-detail :is(th, td) { padding: 8px 5px; font-size: 12px; }
+}

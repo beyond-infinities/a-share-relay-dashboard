@@ -13,6 +13,8 @@ import "./styles.css";
 const EmotionPage = lazy(() => import("./components/EmotionPage"));
 const RotationPage = lazy(() => import("./components/RotationPage"));
 const RadarPage = lazy(() => import("./components/RadarPage"));
+const AnomalyScanPage = lazy(() => import("./components/AnomalyScanPage"));
+const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达", "#anomaly": "严重异动扫描" };
 const currentAnchor = () => window.location.hash || "#overview";
 const initial: Filters & { date: string } = {
   date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false,
@@ -29,7 +31,8 @@ export default function App() {
   const [anchor, setAnchor] = useState(currentAnchor);
   const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
   const radar = anchor === "#radar";
-  const page = emotion ? "emotion" : rotation ? "rotation" : radar ? "radar" : "home";
+  const scan = anchor === "#anomaly";
+  const page = Object.prototype.hasOwnProperty.call(pages, anchor) ? anchor as keyof typeof pages : "home";
 
   useEffect(() => {
     function navigate() {
@@ -83,13 +86,14 @@ export default function App() {
         <a href="#rotation" aria-current={rotation ? "page" : undefined}>题材轮动</a>
         <a href="#radar" aria-current={radar ? "page" : undefined}>龙头雷达</a>
         <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
+        <a href="#anomaly" aria-current={scan ? "page" : undefined}>异动扫描</a>
         <a href="#space" aria-current={anchor === "#space" ? "page" : undefined}>异动空间</a>
         <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a></nav>
       <span className="mode">本地只读</span>
     </div></header>
     <main id="overview">
       <section className="toolbar">
-        <div><h1>{emotion ? "情绪周期" : rotation ? "题材轮动" : radar ? "主线龙头雷达" : "盘后总览"}</h1>
+        <div><h1>{page === "home" ? "盘后总览" : pages[page]}</h1>
           {ready && <div className="snapshot muted">
             <span>交易日 {iso(date)}</span>
             <span>{payload.home.synced_at ? "同步于 " + payload.home.synced_at : "同步时间待核"}</span>
@@ -104,8 +108,8 @@ export default function App() {
       </section>
       {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query })}>重试</button></div>}
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
-      {payload?.status === "missing" && <div className="notice">{radar && date
-        ? "所选日期缺少盘后快照，雷达单独查询截至该日的波段存档。"
+      {payload?.status === "missing" && <div className="notice">{(radar || scan) && date
+        ? "所选日期缺少盘后快照，" + (radar ? "雷达单独查询截至该日的波段存档。" : "异动扫描仅使用本地可核行情。")
         : "所选日期没有可核实的盘后快照，请切换交易日。"}</div>}
       {ready && <MetricCards home={payload.home} />}
       {emotion && date && (payload || error) && <Suspense fallback={<div className="notice">载入情绪周期…</div>}>
@@ -116,6 +120,9 @@ export default function App() {
       </Suspense>}
       {radar && date && (payload || error) && <Suspense fallback={<div className="notice">载入龙头雷达…</div>}>
         <RadarPage key={date} date={date} />
+      </Suspense>}
+      {scan && date && (payload || error) && <Suspense fallback={<div className="notice">载入异动扫描…</div>}>
+        <AnomalyScanPage key={date} date={date} />
       </Suspense>}
       {page === "home" && ready && <>
         <div className="primary-grid">
