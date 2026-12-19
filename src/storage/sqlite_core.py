@@ -95,6 +95,7 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 limit_stat TEXT,
                 lianban_count INTEGER NOT NULL DEFAULT 1,
                 industry TEXT,
+                daily_attribution TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (trade_date, code)
             );
 

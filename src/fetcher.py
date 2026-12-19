@@ -110,6 +110,19 @@ def normalize_zt_pool(raw: pd.DataFrame) -> pd.DataFrame:
     """Normalize ak.stock_zt_pool_em output to internal schema."""
     if raw.empty:
         return pd.DataFrame()
+    attribution_field = next(
+        (
+            name
+            for name in ("涨停原因", "涨停原因/概念", "涨停原因及概念", "原因")
+            if name in raw.columns
+        ),
+        None,
+    )
+    daily_attribution = (
+        raw[attribution_field].fillna("").astype(str).str.strip()
+        if attribution_field
+        else pd.Series("", index=raw.index, dtype="object")
+    )
     df = pd.DataFrame(
         {
             "code": raw["代码"].astype(str).str.zfill(6),
@@ -127,6 +140,9 @@ def normalize_zt_pool(raw: pd.DataFrame) -> pd.DataFrame:
             "limit_stat": raw["涨停统计"].astype(str),
             "lianban_count": pd.to_numeric(raw["连板数"], errors="coerce").fillna(1).astype(int),
             "industry": raw["所属行业"].fillna("").astype(str),
+            # The upstream pool may omit this field. Preserve the raw same-day
+            # evidence when present and keep an explicit blank otherwise.
+            "daily_attribution": daily_attribution,
         }
     )
     return df

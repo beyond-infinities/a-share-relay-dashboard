@@ -58,11 +58,17 @@ def save_day_snapshot(
         ).fetchone()
         existing_notes = existing_note_row["notes"] if existing_note_row else ""
 
+        zt_to_save = zt_df.copy()
+        if "daily_attribution" not in zt_to_save.columns:
+            zt_to_save["daily_attribution"] = ""
+        else:
+            zt_to_save["daily_attribution"] = zt_to_save["daily_attribution"].fillna("").astype(str)
+
         _replace_pool_rows(
             conn,
             "zt_pool",
             trade_date,
-            zt_df,
+            zt_to_save,
             [
                 "code",
                 "name",
@@ -79,6 +85,7 @@ def save_day_snapshot(
                 "limit_stat",
                 "lianban_count",
                 "industry",
+                "daily_attribution",
             ],
         )
         _replace_pool_rows(

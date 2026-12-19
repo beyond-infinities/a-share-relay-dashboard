@@ -49,10 +49,10 @@ def test_fresh_sqlite_and_duckdb_initialize_at_v1_without_spurious_backup(tmp_pa
     duck_st = get_duckdb_schema_status(duck_db)
 
     assert sql_st.exists is True
-    assert sql_st.current_version == SQLITE_SCHEMA_VERSION == 1
+    assert sql_st.current_version == SQLITE_SCHEMA_VERSION == 2
     assert sql_st.is_up_to_date is True
     assert sql_st.table_count >= 13
-    assert len(sql_st.migrations_applied) == 1
+    assert len(sql_st.migrations_applied) == len(SQLITE_MIGRATIONS) == 2
 
     assert duck_st.exists is True
     assert duck_st.current_version == DUCKDB_SCHEMA_VERSION == 1
@@ -142,7 +142,7 @@ def test_legacy_v1_0_sqlite_upgrades_safely_with_backup_and_preserves_notes(tmp_
     init_db(sql_db)
 
     post_status = get_sqlite_schema_status(sql_db)
-    assert post_status.current_version == 1
+    assert post_status.current_version == SQLITE_SCHEMA_VERSION
     assert post_status.is_up_to_date is True
     assert post_status.table_count >= 13
 
@@ -155,6 +155,7 @@ def test_legacy_v1_0_sqlite_upgrades_safely_with_backup_and_preserves_notes(tmp_
     assert day["summary"]["notes"] == "核心复盘笔记：聚焦前排换手龙头"
     assert len(day["zt_pool"]) == 1
     assert day["zt_pool"]["code"].iloc[0] == "000158"
+    assert day["zt_pool"]["daily_attribution"].iloc[0] == ""
 
 
 def test_legacy_v1_1_sqlite_adds_missing_round_trip_columns_and_preserves_subjective_tags(tmp_path: Path):
@@ -378,7 +379,7 @@ def test_sqlite_initialization_only_repairs_lagging_user_version(tmp_path: Path)
             conn.execute(f"PRAGMA user_version = {version}")
             init_db(sql_db)
             assert conn.execute("PRAGMA user_version").fetchone()[0] == max(SQLITE_SCHEMA_VERSION, version)
-    assert len(get_sqlite_schema_status(sql_db).migrations_applied) == 1
+    assert len(get_sqlite_schema_status(sql_db).migrations_applied) == len(SQLITE_MIGRATIONS)
     assert not (tmp_path / "backups").exists()
 
 
@@ -391,7 +392,7 @@ def test_migration_idempotency_backup_rotation_and_future_v2_class_a_step(tmp_pa
     init_history_db(duck_db)
     init_history_db(duck_db)
 
-    assert len(get_sqlite_schema_status(sql_db).migrations_applied) == 1
+    assert len(get_sqlite_schema_status(sql_db).migrations_applied) == len(SQLITE_MIGRATIONS)
     assert len(get_duckdb_schema_status(duck_db).migrations_applied) == 1
 
     # Test backup rotation keeps only newest 3 backups
@@ -401,12 +402,12 @@ def test_migration_idempotency_backup_rotation_and_future_v2_class_a_step(tmp_pa
     backups = list((tmp_path / "backups").glob("market_v*_*.db"))
     assert len(backups) == 3
 
-    # Test synthetic future V2 Class-A migration on both engines
+    # Test synthetic future V3 Class-A migration on both engines
     v2_sql = (
         *SQLITE_MIGRATIONS,
         MigrationStep(
-            version=2,
-            name="test_v2_add_optional_tag",
+            version=SQLITE_SCHEMA_VERSION + 1,
+            name="test_v3_add_optional_tag",
             compat_class="A",
             notes="Test additive column",
             apply_fn=lambda c: ensure_sqlite_columns(c, "daily_summary", {"market_regime": "TEXT NOT NULL DEFAULT ''"}),
@@ -414,10 +415,10 @@ def test_migration_idempotency_backup_rotation_and_future_v2_class_a_step(tmp_pa
     )
     with get_connection(sql_db) as conn:
         applied, bkp = run_sqlite_migrations(conn, sql_db, had_existing_tables=True, create_backup=True, migrations=v2_sql)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert applied == [2]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SQLITE_SCHEMA_VERSION + 1
+    assert applied == [SQLITE_SCHEMA_VERSION + 1]
     assert bkp is not None and bkp.exists()
-    assert get_sqlite_schema_status(sql_db).current_version == 2
+    assert get_sqlite_schema_status(sql_db).current_version == SQLITE_SCHEMA_VERSION + 1
 
     v2_duck = (
         *DUCKDB_MIGRATIONS,

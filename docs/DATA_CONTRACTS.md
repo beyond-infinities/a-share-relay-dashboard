@@ -12,7 +12,7 @@
 | 表名 | 主键 / 唯一约束 | 写入模块 | 核心字段与业务语义 | 数据保护红线 |
 | :--- | :--- | :--- | :--- | :--- |
 | `daily_summary` | `PK (trade_date)` | `src/db.py` (`save_day_snapshot` / `update_daily_note`) | `zt_count`, `lianban_count`, `dt_count`, `zb_count`, `zb_rate`, `max_height`, `prev_zt_*`, `prev_lb_*`, `promo_1_to_2_rate`, `promo_2_to_3_rate`, `promo_lb_rate`, `sh_index_close`, `sh_index_pct`, `total_amount`, `emotion_score`, `emotion_phase`, `notes`, `synced_at` | **重抓覆盖时必须无条件保留用户 `notes`** |
-| `zt_pool` | `PK (trade_date, code)` | `src/db.py` | 当日涨停池：`name`, `pct_chg`, `close_price`, `amount`, `float_mv`, `total_mv`, `turnover_rate`, `seal_amount`, `first_seal_time`, `last_seal_time`, `bomb_count`, `limit_stat`, `lianban_count`, `industry` | 单副本按日替换 |
+| `zt_pool` | `PK (trade_date, code)` | `src/db.py` | 当日涨停池：`name`, `pct_chg`, `close_price`, `amount`, `float_mv`, `total_mv`, `turnover_rate`, `seal_amount`, `first_seal_time`, `last_seal_time`, `bomb_count`, `limit_stat`, `lianban_count`, `industry`, `daily_attribution`（涨停接口提供时保存的当日原始原因，缺失时为空） | 单副本按日替换 |
 | `prev_zt_pool` | `PK (trade_date, code)` | `src/db.py` | 昨日涨停今日表现：`yesterday_lianban`, `yesterday_seal_time`, `pct_chg`, `close_price`, `limit_up_price`, `turnover_rate`, `speed`, `amplitude`, `today_promoted`, `today_lianban`, `industry` | 单副本按日替换 |
 | `zb_pool` | `PK (trade_date, code)` | `src/db.py` | 当日炸板池：`pct_chg`, `close_price`, `limit_up_price`, `amount`, `turnover_rate`, `first_seal_time`, `bomb_count`, `limit_stat`, `amplitude`, `industry` | 东财仅留 30 天，本地永久留存 |
 | `dt_pool` | `PK (trade_date, code)` | `src/db.py` | 当日跌停池：`pct_chg`, `close_price`, `amount`, `turnover_rate`, `seal_amount`, `last_seal_time`, `board_amount`, `continuous_dt`, `open_count`, `industry` | 网络异常时禁止写 0 覆盖 |
@@ -193,6 +193,18 @@
 - `status [--id ID]` 只读返回当前需求的 `requestStage, ticket, phase, mode, taskId` 和 runtime 的 `requestState, dispatchState, messageState, processState`。产品或复核会话可查看，不授予写入权限。`verify --id ID --ticket TICKET --expect REVISION --note TEXT` 仅限当前主写，先执行 `audit`，再将需求转为 `verify`，记录 runtime `request=verify, dispatch=completed, process=exited`。送验后的 runtime 或绑定保存失败可按当前 verify ticket 恢复。重复送验只返回已有送验摘要。用户验收后的 ticket 变化仍可在 status 中查看。
 - 任何一步保存失败、票据变化、登记变化或 runtime CAS 冲突都保留已落盘记录并返回错误。命令不自动重试、不自动验收、不自动关闭需求。用户仍需单独记录 `verdict`，主写再按回执关闭。
 
+<a id="experience-pilot"></a>
+#### 3.5.4 D16 首页与连板梯队只读窄接口
+
+`src.experience_readonly.build_home_relay_payload(day_data, trade_date, ...)` 将现有 `load_day_data` 结果转换为独立前端试点使用的 JSON-safe 字典。适配器不导入 Streamlit，不打开数据库，不写入本地文件，也不携带个人笔记正文。`load_day_data_readonly(trade_date, db_path)` 使用 SQLite `query_only` 读取已有快照，不创建数据库、不迁移表。`load_concept_tags_readonly(codes, history_db_path)` 使用 DuckDB `read_only=True` 读取现有多标签概念，保持一股多标签重叠，不初始化历史库。`scripts/experience_probe.py` 只用脱敏合成样例输出同一契约，用于离线比较和启动边界验证。
+
+- 顶层固定为 `schema_version=1`、`kind="home_relay_readonly"`、`trade_date`、`status`、`reason`、`read_only=true`、`source_tables`、`filters`、`home` 和 `relay`。`status` 为 `ready` 或 `missing`。缺少汇总或日期不匹配时保留前端外壳，返回固定 `reason="snapshot_missing_or_date_mismatch"` 和空的 relay 数组。
+- `home` 只允许展示盘面汇总、指数、情绪和同步时间等公开字段，明确排除 `daily_summary.notes`。`relay` 含 `funnel`、按过滤条件生成的 `ladder`、可选 `first_board` 以及 `risk.broken_high / limit_up_failed / limit_down`。梯队行的 `concept_tags` 是 DuckDB F10 长期概念，`daily_attribution` 是当日涨停接口的原因字段，两者并列且互不替代。没有接口字段时返回空数组，不从后续行情反推。
+- `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
+- `payload_json` 使用无 NaN 的规范 JSON，便于本地 HTTP 或静态前端传输。该阶段只验证接口、合成样例、空状态、状态保持和回退成本，不迁移写入、后台同步、账户体系或既有 Streamlit 入口。
+- `scripts/experience_frontend.py` 提供仅绑定 `127.0.0.1` 的本地 HTTP 试点。`GET /` 返回独立首页，`GET /api/home-relay` 返回同一 JSON 契约，`GET /healthz` 只回报服务存活和只读标记。查询参数沿用上述筛选字段，省略 `date` 时读取已有 `daily_summary` 的最新日期。服务不提供 POST、PUT、DELETE 或笔记接口。概念筛选只读现有 DuckDB 标签，标签可重叠，缺标签时保留空值。`zt_pool.daily_attribution` 通过 SQLite 只读查询带入页面。
+- 启动命令为 `& '.\\.venv\\Scripts\\python.exe' -B -m scripts.experience_frontend --host 127.0.0.1 --port 8765`，浏览器访问 `http://127.0.0.1:8765/`。这是本地试点入口，不替换 `streamlit run app.py`，也不代表其他页面已经迁移。
+
 ### 3.6 项目级 Codex 岗位（公开配置）
 
 仅 `.codex/agents/` 下的 `relay_pm.toml`、`relay_engineer.toml`、`relay_journal.toml`、`relay_sync.toml` 和 `relay_qa.toml` 纳入工程精确路径白名单。文件名与 `name` 一致，`description` 说明用途，`developer_instructions` 约束任务和交接，`features` 仅可关闭能力。不改变主写登记、角色授权、客户端信任或模型。五岗均只读返回给父会话。
@@ -311,6 +323,10 @@
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 新增[一次只读试发](INBOX_NOTIFICATION.md)的本机绑定、尝试记录、产品端发送与原主写只读核对命令。日常需求命令不自动投递。 |
 | `v1.16.0-dev` | 2026-12-18 | 工程协作 | 增加[单会话工程控制器](#harness-controller)，在当前已授权主写会话内完成 ready → active → verify 和 runtime 状态回传，取消开发阶段的跨会话等待。 |
 | `v1.16.0-dev` | 2026-12-19 | 复盘讨论 | 逐题讨论增加持久化当前题、下一步、临时题去处和阶段收尾遗漏检查，接续输出可直接恢复进度并提示换会话。 |
+| `v1.16.0-dev` | 2026-12-19 | D16-1 独立前端试点 | 增加首页与连板梯队的只读窄接口和合成探针。复用现有日快照与纯 Python 计算，明确缺日回退、过滤状态和个人笔记隔离，暂不改 Streamlit 页面或写入路径。 |
+| `v1.16.0-dev` | 2026-12-19 | D16-2 本地浏览器试点 | 增加 query-only 日快照读取、本地只读 HTTP 服务与首页/连板梯队静态界面。保留缺日外壳、过滤状态和笔记隔离，不提供写接口。 |
+| `v1.16.0-dev` | 2026-12-19 | D16-3 高标与多标签只读接入 | 独立首页先展示今日高标，再展示完整梯队。概念标签从已有 DuckDB 只读读取并允许一股多标签重叠，缺标签保留空值，不引入当日归因判断。 |
+| `v1.16.0-dev` | 2026-12-19 | D16-4 概念标签与当日归因并列展示 | `zt_pool` 增加 Class-A 可选字段 `daily_attribution`，从涨停池接口的“涨停原因”字段原样保存。独立前端把 F10 概念标签与当日归因并列展示，缺字段留空，不按关联概念排除个股。 |
 | `v1.16.0-dev` | 2026-12-17 | 复盘讨论 | 增加[逐题讨论文件和读写命令](#review-discussion)、原稿指纹、按日接续与局部刷新。保留原稿 v1、双库和个人笔记写入方式。 |
 | `v1.16.0-dev` | 2026-12-17 | 盘后快同步 | 增加[同预设命令、按日证据与任务跨进程互斥](#quick-sync)。无法核实池日期或超窗时保留原快照，前复权候选按指定日截断。扩展任务参数和步骤指标，双库表结构与日志版本不变。 |
 | `v1.16.0-dev` | 2026-12-16 | 原生岗位 | 登记五份项目级 Agent 配置、角色对应关系与只读需求交接检查。 |

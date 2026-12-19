@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 import duckdb
 
-SQLITE_SCHEMA_VERSION = 1
+SQLITE_SCHEMA_VERSION = 2
 DUCKDB_SCHEMA_VERSION = 1
 SQLITE_BACKUP_KEEP = 3
 
@@ -174,6 +174,15 @@ def _sqlite_m1_baseline(conn: sqlite3.Connection) -> None:
     )
 
 
+def _sqlite_m2_daily_attribution(conn: sqlite3.Connection) -> None:
+    """V2 Class-A addition for the raw same-day limit-up reason field."""
+    ensure_sqlite_columns(
+        conn,
+        "zt_pool",
+        {"daily_attribution": "TEXT NOT NULL DEFAULT ''"},
+    )
+
+
 SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -181,6 +190,13 @@ SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
         compat_class="A",
         notes="Establish schema_migrations baseline and ensure additive legacy columns on market.db",
         apply_fn=_sqlite_m1_baseline,
+    ),
+    MigrationStep(
+        version=2,
+        name="daily_attribution_v2_zt_pool",
+        compat_class="A",
+        notes="Keep optional same-day limit-up reason evidence without changing existing rows",
+        apply_fn=_sqlite_m2_daily_attribution,
     ),
 )
 

@@ -1,0 +1,272 @@
+"""Run the D16 home and relay read-only browser pilot on localhost."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sqlite3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from src.config import get_default_history_db_path, get_default_market_db_path
+from src.experience_readonly import (
+    build_home_relay_payload,
+    load_concept_tags_readonly,
+    load_day_data_readonly,
+    payload_json,
+)
+
+
+HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A股短线复盘台 · 独立前端试点</title>
+  <style>
+    :root { color-scheme: dark; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+    body { margin: 0; background: #0b1120; color: #e5e7eb; }
+    main { max-width: 1320px; margin: 0 auto; padding: 28px 22px 50px; }
+    header { display: flex; justify-content: space-between; gap: 18px; align-items: end; margin-bottom: 20px; }
+    h1 { margin: 0; font-size: 28px; } h2 { margin: 0 0 12px; font-size: 18px; }
+    .muted { color: #94a3b8; font-size: 13px; } .badge { border-radius: 999px; padding: 4px 9px; background: #12365a; color: #7dd3fc; font-size: 12px; }
+    .toolbar, .panel { background: #111827; border: 1px solid #243244; border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+    .toolbar { display: grid; grid-template-columns: repeat(6, minmax(105px, 1fr)); gap: 10px; align-items: end; }
+    label { display: grid; gap: 5px; color: #94a3b8; font-size: 12px; } input, select, button { box-sizing: border-box; width: 100%; border: 1px solid #334155; border-radius: 8px; padding: 8px 9px; background: #0f172a; color: #e5e7eb; }
+    button { cursor: pointer; background: #0e7490; border-color: #0891b2; font-weight: 600; } button:hover { background: #155e75; }
+    .checkbox { display: flex; align-items: center; gap: 7px; height: 34px; } .checkbox input { width: auto; }
+    .status { padding: 10px 12px; border-radius: 9px; background: #172033; margin-bottom: 16px; }
+    .status.missing { background: #3b241b; color: #fed7aa; }
+    .cards { display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .card { background: #111827; border: 1px solid #243244; border-radius: 12px; padding: 13px; } .card strong { display: block; font-size: 23px; margin-top: 5px; }
+    .grid { display: grid; grid-template-columns: 1.25fr .75fr; gap: 16px; } .section { margin-top: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; } th, td { text-align: left; border-bottom: 1px solid #243244; padding: 9px 7px; white-space: nowrap; } th { color: #94a3b8; font-weight: 500; }
+    .scroll { overflow-x: auto; } .risk { display: grid; gap: 8px; } .risk-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 10px; border-radius: 8px; background: #172033; }
+    .positive { color: #fca5a5; } .negative { color: #86efac; } .empty { color: #94a3b8; padding: 15px 0; }
+    @media (max-width: 900px) { header, .grid { display: block; } .toolbar { grid-template-columns: repeat(2, 1fr); } .cards { grid-template-columns: repeat(3, 1fr); } header > div:last-child { margin-top: 10px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><div class="muted">D16 · 首页与连板梯队</div><h1>A股短线复盘台</h1></div>
+    <div><span class="badge">只读独立前端试点</span><div id="data-meta" class="muted" style="margin-top:8px">正在读取本地快照…</div></div>
+  </header>
+  <section class="toolbar" aria-label="筛选条件">
+    <label>复盘日期<input id="trade-date" inputmode="numeric" maxlength="8" placeholder="YYYYMMDD"></label>
+    <label>最低连板<select id="min-lianban"><option value="1">1 板</option><option value="2" selected>2 板</option><option value="3">3 板</option><option value="4">4 板</option></select></label>
+    <label>概念标签<input id="concept" placeholder="可选"></label>
+    <label>行业<input id="industry" placeholder="可选"></label>
+    <label>板型<input id="board-shape" placeholder="可选"></label>
+    <div><label class="checkbox"><input id="show-first-board" type="checkbox">展开首板</label><button id="reload" type="button">刷新只读快照</button></div>
+  </section>
+  <div id="status" class="status">正在加载…</div>
+  <section id="cards" class="cards"></section>
+  <section class="panel"><h2>今日高标</h2><div id="high-board" class="scroll"></div></section>
+  <div class="grid">
+    <section class="panel"><h2>连板梯队</h2><div id="ladder" class="scroll"></div><div class="section"><h2>晋级漏斗</h2><div id="funnel" class="scroll"></div></div></section>
+    <section class="panel"><h2>风险池</h2><div id="risk"></div><div class="section"><h2>首板</h2><div id="first-board" class="scroll"></div></div></section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : value;
+const pctClass = (value) => Number(value) >= 0 ? "positive" : "negative";
+function escapeHtml(value) { return String(fmt(value, "")).replace(/[&<>\"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;", "'":"&#39;"}[c])); }
+function renderCards(home) {
+  const entries = [["涨停家数", home.zt_count], ["连板股", home.lianban_count], ["最高板", home.max_height], ["跌停家数", home.dt_count], ["炸板率", home.zb_rate == null ? null : `${home.zb_rate}%`], ["情绪", home.emotion_phase || home.emotion_score]];
+  $("cards").innerHTML = entries.map(([name, value]) => `<div class="card"><span class="muted">${name}</span><strong>${escapeHtml(value)}</strong></div>`).join("");
+}
+function table(headers, rows, renderRow) {
+  if (!rows || !rows.length) return `<div class="empty">当前筛选没有可展示样本</div>`;
+  return `<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(renderRow).join("")}</tbody></table>`;
+}
+function renderRelay(relay) {
+  const ladder = relay.ladder || [];
+  const maxBoard = ladder.length ? Math.max(...ladder.map((row) => Number(row.lianban_count) || 0)) : 0;
+  const highBoard = ladder.filter((row) => Number(row.lianban_count) === maxBoard);
+  $("high-board").innerHTML = table(["板数", "代码", "名称", "行业", "概念标签", "当日归因", "监管"], highBoard, (r) => `<tr><td>${escapeHtml(r.lianban_count)}</td><td>${escapeHtml(r.code)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.industry)}</td><td>${escapeHtml((r.concept_tags || []).join("、"))}</td><td>${escapeHtml((r.daily_attribution || []).join("、"))}</td><td>${escapeHtml(r.anomaly_badge)}</td></tr>`);
+  $("ladder").innerHTML = table(["板数", "代码", "名称", "行业", "概念标签", "当日归因", "板型", "监管"], ladder, (r) => `<tr><td>${escapeHtml(r.lianban_count)}</td><td>${escapeHtml(r.code)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.industry)}</td><td>${escapeHtml((r.concept_tags || []).join("、"))}</td><td>${escapeHtml((r.daily_attribution || []).join("、"))}</td><td>${escapeHtml(r.board_shape)}</td><td>${escapeHtml(r.anomaly_badge)}</td></tr>`);
+  $("funnel").innerHTML = table(["层级", "样本", "晋级", "晋级率", "平均涨幅"], relay.funnel, (r) => `<tr><td>${escapeHtml(r.tier_label)}</td><td>${escapeHtml(r.from_count)}</td><td>${escapeHtml(r.promoted_count)}</td><td>${escapeHtml(r.promotion_rate)}%</td><td class="${pctClass(r.avg_pct)}">${escapeHtml(r.avg_pct)}%</td></tr>`);
+  $("first-board").innerHTML = table(["代码", "名称", "行业", "概念标签", "当日归因", "板型"], relay.first_board, (r) => `<tr><td>${escapeHtml(r.code)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.industry)}</td><td>${escapeHtml((r.concept_tags || []).join("、"))}</td><td>${escapeHtml((r.daily_attribution || []).join("、"))}</td><td>${escapeHtml(r.board_shape)}</td></tr>`);
+  const risk = relay.risk || {};
+  const groups = [["断板高标", risk.broken_high], ["炸板", risk.limit_up_failed], ["跌停", risk.limit_down]];
+  $("risk").innerHTML = groups.map(([label, items]) => `<div><div class="muted" style="margin:8px 0 5px">${label} · ${(items || []).length}</div>${(items || []).length ? (items || []).map((r) => `<div class="risk-row"><span>${escapeHtml(r.code)} ${escapeHtml(r.name)}</span><span class="${pctClass(r.pct_chg)}">${escapeHtml(r.pct_chg)}%</span></div>`).join("") : `<div class="empty">暂无</div>`}</div>`).join("");
+}
+async function load() {
+  const params = new URLSearchParams();
+  const date = $("trade-date").value.trim(); if (date) params.set("date", date);
+  params.set("min_lianban", $("min-lianban").value); params.set("concept", $("concept").value.trim()); params.set("industry", $("industry").value.trim()); params.set("board_shape", $("board-shape").value.trim()); params.set("show_first_board", $("show-first-board").checked ? "1" : "0");
+  history.replaceState(null, "", `?${params.toString()}`);
+  $("status").textContent = "正在读取本地只读快照…"; $("status").className = "status";
+  try {
+    const response = await fetch(`/api/home-relay?${params.toString()}`, {cache: "no-store"});
+    const payload = await response.json(); if (!response.ok) throw new Error(payload.error || "接口读取失败");
+    if (payload.trade_date && !$("trade-date").value) $("trade-date").value = payload.trade_date;
+    $("data-meta").textContent = payload.trade_date ? `数据日 ${payload.trade_date} · ${payload.read_only ? "只读" : "未知"}` : "未找到本地快照";
+    if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
+    $("status").textContent = "已加载本地日快照，当前页面不提供写入操作。"; renderCards(payload.home || {}); renderRelay(payload.relay || {});
+  } catch (error) { $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
+}
+const query = new URLSearchParams(location.search); ["trade-date", "concept", "industry", "board-shape"].forEach((key) => { const value = query.get(key); if (value) $(key).value = value; }); if (query.get("min_lianban")) $("min-lianban").value = query.get("min_lianban"); $("show-first-board").checked = query.get("show_first_board") === "1";
+$("reload").addEventListener("click", load); ["min-lianban", "concept", "industry", "board-shape", "show-first-board"].forEach((id) => $(id).addEventListener("change", load)); $("trade-date").addEventListener("keydown", (event) => { if (event.key === "Enter") load(); }); load();
+</script>
+</body>
+</html>"""
+
+
+def _latest_trade_date(db_path: Path) -> str:
+    if not db_path.is_file():
+        return ""
+    conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        try:
+            row = conn.execute("SELECT MAX(trade_date) FROM daily_summary").fetchone()
+        except sqlite3.Error:
+            return ""
+        return str(row[0] or "") if row else ""
+    finally:
+        conn.close()
+
+
+def _int_param(params: dict[str, list[str]], name: str, default: int) -> int:
+    try:
+        return max(1, min(20, int(params.get(name, [str(default)])[0])))
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool_param(params: dict[str, list[str]], name: str) -> bool:
+    return params.get(name, [""])[0].strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _attach_concept_tags(data: dict[str, Any] | None, history_db_path: Path) -> dict[str, Any] | None:
+    if not data:
+        return data
+    frames = [data.get("zt_pool"), data.get("prev_zt_pool")]
+    codes = [str(row["code"]) for frame in frames if hasattr(frame, "to_dict") for row in frame.to_dict(orient="records")]
+    tag_map = load_concept_tags_readonly(codes, history_db_path)
+    if not tag_map:
+        return data
+    for key in ("zt_pool", "prev_zt_pool"):
+        frame = data.get(key)
+        if not hasattr(frame, "copy"):
+            continue
+        enriched = frame.copy()
+        if "code" in enriched:
+            enriched["_concept_list"] = enriched["code"].astype(str).str.zfill(6).map(
+                lambda code: tag_map.get(code, [])
+            )
+        data[key] = enriched
+    return data
+
+
+def build_api_payload(
+    query: str,
+    db_path: Path | str | None = None,
+    history_db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Build the same JSON response used by ``/api/home-relay`` without a socket."""
+    params = parse_qs(query, keep_blank_values=True)
+    path = Path(db_path) if db_path is not None else get_default_market_db_path()
+    concept_path = Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+    requested_date = params.get("date", [""])[0].strip()
+    trade_date = requested_date or _latest_trade_date(path)
+    data = load_day_data_readonly(trade_date, path) if trade_date else None
+    data = _attach_concept_tags(data, concept_path)
+    return build_home_relay_payload(
+        data,
+        trade_date,
+        min_lianban=_int_param(params, "min_lianban", 2),
+        concept=params.get("concept", [""])[0].strip(),
+        industry=params.get("industry", [""])[0].strip(),
+        board_shape=params.get("board_shape", [""])[0].strip(),
+        show_first_board=_bool_param(params, "show_first_board"),
+    )
+
+
+class ExperienceRequestHandler(BaseHTTPRequestHandler):
+    """Minimal local HTTP surface for the D16 read-only pilot."""
+
+    db_path: Path = get_default_market_db_path()
+    history_db_path: Path = get_default_history_db_path()
+    server_version = "D16Experience/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        self._send(payload_json(payload).encode("utf-8"), "application/json; charset=utf-8", status)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+        parsed = urlparse(self.path)
+        if parsed.path in {"/", "/experience/", "/index.html"}:
+            self._send(HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/healthz":
+            self._send_json({"ok": True, "read_only": True, "kind": "home_relay_readonly"})
+            return
+        if parsed.path != "/api/home-relay":
+            self._send_json({"error": "not_found"}, 404)
+            return
+
+        self._send_json(build_api_payload(parsed.query, self.db_path, self.history_db_path))
+
+
+def make_handler(
+    db_path: Path | str | None = None,
+    history_db_path: Path | str | None = None,
+) -> type[ExperienceRequestHandler]:
+    """Bind an explicit database path for a local server or an isolated test."""
+    class BoundExperienceRequestHandler(ExperienceRequestHandler):
+        pass
+
+    BoundExperienceRequestHandler.db_path = Path(db_path) if db_path is not None else get_default_market_db_path()
+    BoundExperienceRequestHandler.history_db_path = (
+        Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+    )
+    return BoundExperienceRequestHandler
+
+
+def run_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    db_path: Path | str | None = None,
+    history_db_path: Path | str | None = None,
+) -> None:
+    if host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("D16 read-only frontend only binds to localhost")
+    server = ThreadingHTTPServer((host, port), make_handler(db_path, history_db_path))
+    print(f"D16 read-only frontend: http://{host}:{server.server_address[1]}/")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--db", type=Path, default=get_default_market_db_path())
+    parser.add_argument("--history-db", type=Path, default=get_default_history_db_path())
+    args = parser.parse_args(argv)
+    run_server(args.host, args.port, args.db, args.history_db)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

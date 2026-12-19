@@ -13,6 +13,7 @@
   ```
 - 启动后在浏览器打开 `http://127.0.0.1:8501` 即可使用（若当前终端已帮你启动了后台服务，可直接访问该地址）。
 - 在项目根目录启动时，默认只监听本机并关闭 Streamlit 使用统计。含个人资料的实例请保持本机访问。
+- **独立前端只读试点（可选）**：首页与连板梯队可用单独的本地 GET 服务查看，不改动 Streamlit 主入口。运行 `& '.\\.venv\\Scripts\\python.exe' -B -m scripts.experience_frontend --host 127.0.0.1 --port 8765` 后访问 `http://127.0.0.1:8765/`。梯队行把 F10 概念标签和涨停接口的当日原因并列展示，接口没有原因时留空。该试点只读取已有日快照，缺日时保留页面外壳，不提供笔记、同步或其他写操作。
 - **可选本机配置（`config.local.toml`）**：如需自定义数据库目录（`data_dir` / `market_db` / `history_db`）、默认代理直连开关（`bypass_proxy`）或默认 Webhook 推送地址（`webhook_url`），可复制根目录的 `config.local.example.toml` 为 `config.local.toml`（已被 `.gitignore` 忽略，不会入库）；修改后可在终端运行 `.\.venv\Scripts\python.exe -m src.config` 或在 **「⚙️ 数据与系统 → 📊 使用频次与设置」** 查看生效状态。
 
 ---
