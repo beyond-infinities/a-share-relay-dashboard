@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from numbers import Real
+from typing import Any, Mapping
 
 import pandas as pd
 
@@ -269,6 +270,60 @@ def build_daily_summary(
     return summary
 
 
+def prepare_prev_lianban_display(
+    summary: Mapping[str, Any] | None,
+    prev_zt_df: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Mark yesterday's consecutive-board evidence for presentation only.
+
+    Stored summaries and scoring remain unchanged. When the source sample is empty
+    or cannot be checked, dependent display metrics become missing instead of using
+    the all-limit-up sample as a proxy.
+    """
+    display = dict(summary or {})
+    sample_status = "pending"
+    sample_count: int | None = None
+    if prev_zt_df is not None:
+        if prev_zt_df.empty:
+            sample_status = "missing"
+            sample_count = 0
+        elif not {"yesterday_lianban", "pct_chg"}.issubset(prev_zt_df.columns):
+            sample_status = "pending"
+        else:
+            lianban = pd.to_numeric(prev_zt_df["yesterday_lianban"], errors="coerce")
+            sample_count = int((lianban >= 2).sum())
+            sample_status = "ready" if sample_count > 0 else "missing"
+    else:
+        raw_count = display.get("prev_lb_count")
+        try:
+            if (
+                raw_count is None
+                or pd.isna(raw_count)
+                or isinstance(raw_count, bool)
+                or not isinstance(raw_count, Real)
+                or not float(raw_count).is_integer()
+                or float(raw_count) < 0
+                or not pd.api.types.is_number(raw_count)
+            ):
+                raise ValueError
+            sample_count = int(raw_count)
+            sample_status = "ready" if sample_count > 0 else "missing"
+        except (OverflowError, TypeError, ValueError):
+            sample_status = "pending"
+    display["prev_lb_sample_status"] = sample_status
+    display["prev_lb_sample_count"] = sample_count
+    if sample_status != "ready":
+        for key in (
+            "prev_lb_avg_pct",
+            "prev_lb_win_rate",
+            "promo_lb_rate",
+            "promo_1_to_2_rate",
+            "promo_2_to_3_rate",
+        ):
+            display[key] = None
+    return display
+
+
 def build_broken_high_boards(prev_zt_df: pd.DataFrame, min_yesterday_lb: int = 2) -> pd.DataFrame:
     """Return yesterday's consecutive-board stocks that failed to promote today, sorted by height & damage."""
     if prev_zt_df.empty:
@@ -295,6 +350,7 @@ def generate_daily_brief(
     """Generate a concise Markdown post-close relay brief for the daily journal."""
     if not summary:
         return ""
+    display_summary = prepare_prev_lianban_display(summary)
     height = summary.get("max_height", 0)
     top_names = []
     if not zt_df.empty and height > 0:
@@ -302,7 +358,7 @@ def generate_daily_brief(
     top_str = "、".join(top_names[:4]) if top_names else "无"
 
     promo_lines = []
-    if not promotions_df.empty:
+    if display_summary["prev_lb_sample_status"] == "ready" and not promotions_df.empty:
         for _, r in promotions_df.iterrows():
             if int(r["from_count"]) > 0:
                 promo_lines.append(
@@ -329,15 +385,22 @@ def generate_daily_brief(
         else 0
     )
 
+    if display_summary["prev_lb_sample_status"] == "ready":
+        premium_line = (
+            f"昨日连板均幅 **{float(display_summary.get('prev_lb_avg_pct') or 0):+.2f}%** "
+            f"（红盘率 {float(display_summary.get('prev_lb_win_rate') or 0):.1f}%）"
+        )
+    else:
+        premium_line = "昨日连板样本 **待核**（未用其他涨停样本替代）"
     lines = [
         f"### {trade_date} 盘后接力简报",
         f"- **情绪定位**: {summary.get('emotion_phase', '')}（评分 **{summary.get('emotion_score', 0):.1f}**）",
         f"- **空间高度**: **{height}板**（{top_str}）| 连板 **{summary.get('lianban_count', 0)}** 家 / 涨停 **{summary.get('zt_count', 0)}** 家 / 跌停 **{summary.get('dt_count', 0)}** 家",
-        f"- **炸板与溢价**: 炸板率 **{summary.get('zb_rate', 0):.1f}%**（{summary.get('zb_count', 0)}家）| 昨日连板均幅 **{summary.get('prev_lb_avg_pct', 0):+.2f}%**（红盘率 {summary.get('prev_lb_win_rate', 0):.1f}%）",
+        f"- **炸板与溢价**: 炸板率 **{summary.get('zb_rate', 0):.1f}%**（{summary.get('zb_count', 0)}家）| {premium_line}",
         f"- **核心行业**: {top_industries or '分散'}",
         f"- **高标断板重挫(≤-8%)**: {nuclear_count} 家",
         "",
         "**梯队晋级明细:**",
-        *(promo_lines or ["- 昨日无涨停数据"]),
+        *(promo_lines or (["- 昨日连板样本待核，未展示晋级表现"] if display_summary["prev_lb_sample_status"] != "ready" else ["- 昨日无涨停数据"])),
     ]
     return "\n".join(lines)

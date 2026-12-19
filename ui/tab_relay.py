@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from src.analytics import build_broken_high_boards, enrich_zt_pool
+from src.analytics import build_broken_high_boards, enrich_zt_pool, prepare_prev_lianban_display
 from ui.common import (
     ORANGE,
     RED,
@@ -33,6 +33,7 @@ def render_kpi_header(
     zt_df: pd.DataFrame,
 ) -> None:
     """Render top header and 6 relay-focused KPI cards."""
+    summary = prepare_prev_lianban_display(summary)
     phase = summary.get("emotion_phase", "")
     score = summary.get("emotion_score", 0.0)
     color = phase_color(phase)

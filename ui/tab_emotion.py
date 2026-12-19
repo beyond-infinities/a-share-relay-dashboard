@@ -8,6 +8,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from src.analytics import prepare_prev_lianban_display
 from src.market_breadth import MarketBreadth
 from ui.common import (
     CYAN,
@@ -123,6 +124,11 @@ def render_emotion_tab(history_df: pd.DataFrame, trade_date: str | None = None) 
         return
 
     df = history_df.sort_values("trade_date", ascending=True).copy()
+    prepared = [prepare_prev_lianban_display(row.to_dict()) for _, row in df.iterrows()]
+    for field in ("prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate", "promo_1_to_2_rate", "promo_2_to_3_rate"):
+        df[field] = [item.get(field) for item in prepared]
+    df["prev_lb_sample_status"] = [item.get("prev_lb_sample_status", "pending") for item in prepared]
+    df["prev_lb_sample_count"] = [item.get("prev_lb_sample_count") for item in prepared]
     df["date_lbl"] = df["trade_date"].apply(fmt_date)
     if trade_date and trade_date != df["trade_date"].iloc[-1]:
         st.caption(f"下方趋势与对比表使用最近入库的盘后数据，范围为 {df['date_lbl'].iloc[0]} 至 {df['date_lbl'].iloc[-1]}。")
@@ -263,6 +269,7 @@ def render_emotion_tab(history_df: pd.DataFrame, trade_date: str | None = None) 
             "dt_count",
             "zb_rate",
             "prev_lb_avg_pct",
+            "prev_lb_sample_status",
             "promo_1_to_2_rate",
             "promo_2_to_3_rate",
             "sh_index_pct",
@@ -278,9 +285,13 @@ def render_emotion_tab(history_df: pd.DataFrame, trade_date: str | None = None) 
             "dt_count": "跌停",
             "zb_rate": "炸板率%",
             "prev_lb_avg_pct": "昨连板均幅%",
+            "prev_lb_sample_status": "昨连板样本",
             "promo_1_to_2_rate": "1进2%",
             "promo_2_to_3_rate": "2进3%",
             "sh_index_pct": "上证%",
         }
     )
+    hist_view["昨连板样本"] = hist_view["昨连板样本"].map({"ready": "有效", "missing": "缺样本", "pending": "待核"}).fillna("待核")
+    for column in ("昨连板均幅%", "1进2%", "2进3%"):
+        hist_view[column] = hist_view[column].where(hist_view["昨连板样本"] == "有效", "待核")
     st.dataframe(hist_view, hide_index=True)

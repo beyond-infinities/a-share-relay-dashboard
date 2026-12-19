@@ -83,6 +83,18 @@ def test_filters_and_first_board_state_are_preserved():
     assert [row["code"] for row in payload["relay"]["first_board"]] == ["000002"]
 
 
+def test_payload_marks_missing_yesterday_lianban_feedback_without_rewriting_summary():
+    data = _sample()
+    data["summary"] = dict(data["summary"], prev_lb_count=0, prev_lb_avg_pct=6.25, prev_lb_win_rate=100.0)
+    data["prev_zt_pool"] = pd.DataFrame([
+        {"code": "600009", "name": "首板", "yesterday_lianban": 1, "today_promoted": 0, "pct_chg": 6.25},
+    ])
+    payload = build_home_relay_payload(data, "20261219")
+    assert payload["home"]["prev_lb_sample_status"] == "missing"
+    assert payload["home"]["prev_lb_avg_pct"] is None
+    assert data["summary"]["prev_lb_avg_pct"] == 6.25
+
+
 def test_daily_attribution_is_optional_and_separate_from_concepts():
     payload = build_home_relay_payload(
         _sample() | {"daily_attribution": {"600001": ["算力扩散"]}},

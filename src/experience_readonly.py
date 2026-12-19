@@ -19,7 +19,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.analytics import build_broken_high_boards, enrich_zt_pool
+from src.analytics import build_broken_high_boards, enrich_zt_pool, prepare_prev_lianban_display
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.common.stock_codes import get_benchmark_for_code
 
@@ -41,6 +41,8 @@ _SUMMARY_FIELDS = (
     "prev_lb_count",
     "prev_lb_avg_pct",
     "prev_lb_win_rate",
+    "prev_lb_sample_status",
+    "prev_lb_sample_count",
     "promo_1_to_2_rate",
     "promo_2_to_3_rate",
     "promo_lb_rate",
@@ -347,6 +349,7 @@ def build_home_relay_payload(
             "cycle_observation": dict(cycle_observation or {"status": "pending", "reason": "not_loaded", "rows": [], "cycles": {}}),
         }
 
+    display_summary = prepare_prev_lianban_display(summary, _frame(data.get("prev_zt_pool")))
     zt_frame = _add_display_fields(
         _frame(data.get("zt_pool")), anomaly_badges, daily_attribution, attribution_details
     )
@@ -378,7 +381,7 @@ def build_home_relay_payload(
     return base | {
         "status": "ready",
         "reason": "",
-        "home": _summary(summary),
+            "home": _summary(display_summary),
         "relay": {
             "funnel": _promotion_rows(_frame(data.get("tier_promotions"))),
             "ladder": _records(ladder, _LADDER_FIELDS),

@@ -13,6 +13,7 @@ from dataclasses import replace
 import pandas as pd
 import streamlit as st
 
+from src.analytics import prepare_prev_lianban_display
 from src.config import get_default_bypass_proxy
 from src.data_readiness import ReadinessHint, get_starter_pack
 from src.db import DEFAULT_DB_PATH, list_synced_dates, load_daily_summaries, load_day_data, record_usage_event
@@ -421,6 +422,7 @@ def main() -> None:
                 if not earlier.empty:
                     prev_summary = earlier.iloc[-1].to_dict()
             # Persistent daily market KPI anchor across all views
+            summary = prepare_prev_lianban_display(summary, day_data.get("prev_zt_pool"))
             render_kpi_header(selected_date, summary, prev_summary, day_data["zt_pool"])
     else:
         st.title("📈 A股短线连板接力复盘台")

@@ -11,6 +11,8 @@ from src.analytics import (
     compute_emotion_score_and_phase,
     compute_tier_promotions,
     enrich_zt_pool,
+    generate_daily_brief,
+    prepare_prev_lianban_display,
 )
 
 
@@ -157,3 +159,40 @@ def test_emotion_score_freeze_and_hot():
     )
     assert hot_score >= 78
     assert "高潮" in hot_phase
+
+
+def test_prev_lianban_display_does_not_use_first_board_as_proxy():
+    summary = {"prev_lb_count": 0, "prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100.0, "promo_lb_rate": 100.0}
+    first_board = pd.DataFrame({"yesterday_lianban": [1, 1], "pct_chg": [6.25, 6.25]})
+    display = prepare_prev_lianban_display(summary, first_board)
+    assert display["prev_lb_sample_status"] == "missing"
+    assert display["prev_lb_avg_pct"] is None
+    assert display["prev_lb_win_rate"] is None
+    assert display["promo_lb_rate"] is None
+
+
+def test_prev_lianban_display_keeps_valid_sample_values():
+    summary = {"prev_lb_count": 2, "prev_lb_avg_pct": 1.5, "prev_lb_win_rate": 50.0, "promo_lb_rate": 50.0}
+    valid = pd.DataFrame({"yesterday_lianban": [2, 3], "pct_chg": [2.0, -1.0]})
+    display = prepare_prev_lianban_display(summary, valid)
+    assert display["prev_lb_sample_status"] == "ready"
+    assert display["prev_lb_avg_pct"] == 1.5
+    assert display["prev_lb_sample_count"] == 2
+
+
+def test_prev_lianban_display_marks_unverifiable_input_pending():
+    display = prepare_prev_lianban_display({"prev_lb_count": 2, "prev_lb_avg_pct": 1.5}, pd.DataFrame({"pct_chg": [1.0]}))
+    assert display["prev_lb_sample_status"] == "pending"
+    assert display["prev_lb_avg_pct"] is None
+
+
+def test_daily_brief_marks_missing_yesterday_lianban_sample():
+    brief = generate_daily_brief(
+        "2026-12-19",
+        {"trade_date": "20261219", "emotion_phase": "分歧", "emotion_score": 50, "zt_count": 2, "lianban_count": 1, "dt_count": 0, "zb_rate": 0, "zb_count": 0, "prev_lb_count": 0, "prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100},
+        pd.DataFrame([{"name": "甲", "lianban_count": 1, "industry": "软件", "code": "600001"}]),
+        pd.DataFrame([{"from_count": 2, "promoted_count": 2, "promotion_rate": 100.0, "avg_pct": 5.0, "tier_label": "昨日2板"}]),
+        pd.DataFrame(),
+    )
+    assert "昨日连板样本 **待核**" in brief
+    assert "昨日连板样本待核，未展示晋级表现" in brief
