@@ -31,6 +31,31 @@ export type HomeRelayPayload = {
   relay: { ladder: Record<string, unknown>[]; first_board: Record<string, unknown>[]; funnel: Record<string, unknown>[] };
   theme_observation: { status: string; reason: string; rows: ThemeObservation[] };
   anomaly_space: { status: string; reason: string; rows: AnomalySpaceRow[]; groups: Record<string, AnomalySpaceRow[]> };
+  cycle_observation: CycleObservation;
+};
+
+export type CycleLayer = {
+  phase?: string;
+  confirmed?: boolean;
+  candidate?: string;
+  small_phase?: string;
+  support?: string[];
+  counter_evidence?: string[];
+  unmet?: string[];
+  missing?: string[];
+  status?: string;
+};
+
+export type CycleObservation = {
+  status: string;
+  reason: string;
+  rows: Record<string, unknown>[];
+  cycles: {
+    market?: CycleLayer;
+    old_cycle?: Record<string, unknown>[];
+    new_cycle_candidates?: Record<string, unknown>[];
+    unknown?: Record<string, unknown>[];
+  };
 };
 
 export type AnomalySpaceRow = {

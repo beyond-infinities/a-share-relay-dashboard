@@ -114,6 +114,7 @@ def test_versioned_api_alias_returns_same_readonly_contract(tmp_path: Path):
         assert response.status == 200 and payload["kind"] == "home_relay_readonly"
         assert payload["theme_observation"]["status"] in {"missing", "ready"}
         assert payload["anomaly_space"]["status"] in {"missing", "ready"}
+        assert payload["cycle_observation"]["status"] in {"missing", "ready", "pending"}
     finally:
         server.shutdown()
         server.server_close()

@@ -46,7 +46,7 @@
 
 然后访问 `http://127.0.0.1:8765/`。缺少目标日时保留页面外壳并提示缺数。浏览交互范围包括日期、最低连板数、概念、行业、板型和首板展开，纠正只作用于明确填写的当日题材记录。
 
-前端源代码位于 `frontend/`，采用 React、TypeScript、Vite 和 ECharts，与 Python 后端通过版本化的只读 JSON 接口分离。开发前端时可先启动上面的 Python 服务，再在另一个终端执行 `npm install` 和 `npm run dev --prefix frontend`，访问 Vite 地址进行热更新。需要单进程静态服务时执行 `npm run build --prefix frontend`，再由 Python 服务提供 `frontend/dist`。当前只迁移首页、题材观察和连板梯队，Streamlit 主入口继续保留。
+前端源代码位于 `frontend/`，采用 React、TypeScript、Vite 和 ECharts，与 Python 后端通过版本化的只读 JSON 接口分离。开发前端时可先启动上面的 Python 服务，再在另一个终端执行 `npm install` 和 `npm run dev --prefix frontend`，访问 Vite 地址进行热更新。需要单进程静态服务时执行 `npm run build --prefix frontend`，再由 Python 服务提供 `frontend/dist`。当前已迁移首页、题材观察、双层周期观察和连板梯队，Streamlit 主入口继续保留。
 
 > 提示：由于东方财富接口对 `炸板股池` 与 `跌停股池` 仅开放最近 30 个自然日历史查询，建议每天收盘后点一次同步，本地 `data/market.db` 与 `data/history.duckdb` 会长期保留完整历史快照。如本机代理导致接口超时，请展开侧边栏 **「🔧 网络与本地库状态」** 并保持 **「直连模式 (绕过系统代理)」** 勾选。
 

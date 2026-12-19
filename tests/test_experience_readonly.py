@@ -10,9 +10,11 @@ from src.experience_readonly import (
     _benchmark_index_for_code,
     build_home_relay_payload,
     build_anomaly_space_rows,
+    build_cycle_observation,
     build_theme_observation_rows,
     load_anomaly_space_readonly,
     load_theme_observations_readonly,
+    load_cycle_observation_readonly,
     payload_json,
 )
 from src.common.stock_codes import get_benchmark_for_code
@@ -61,6 +63,7 @@ def test_payload_is_read_only_and_hides_personal_notes():
     assert "notes" not in payload["home"]
     assert payload["relay"]["ladder"][0]["anomaly_badge"] == "高标"
     assert payload["relay"]["risk"]["broken_high"][0]["code"] == "600009"
+    assert payload["cycle_observation"]["status"] == "pending"
     pd.testing.assert_frame_equal(data["zt_pool"], original)
     json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
@@ -107,6 +110,66 @@ def test_payload_json_is_canonical_and_stable():
     text = payload_json(payload)
     assert text == payload_json(json.loads(text))
     assert '"kind":"home_relay_readonly"' in text
+
+
+def test_cycle_observation_requires_continuity_before_confirming_main_rise():
+    observation = build_cycle_observation(
+        [{"trade_date": "20261218", "emotion_score": 58, "emotion_phase": "震荡分歧期", "max_height": 4, "lianban_count": 5, "dt_count": 2, "zb_rate": 20, "prev_lb_avg_pct": 1, "prev_lb_win_rate": 60},
+         {"trade_date": "20261219", "emotion_score": 64, "emotion_phase": "主升发酵期", "max_height": 5, "lianban_count": 7, "dt_count": 1, "zb_rate": 15, "prev_lb_avg_pct": 2, "prev_lb_win_rate": 70}],
+        "20261219",
+    )
+    market = observation["cycles"]["market"]
+    assert market["phase"] == "主升"
+    assert market["confirmed"] is False
+    assert "主升需要至少连续两日同向证据" in market["unmet"]
+    assert market["small_phase"] == "高潮"
+
+
+def test_cycle_observation_keeps_old_and_new_theme_scopes_separate():
+    observation = build_cycle_observation(
+        [{"trade_date": "20261218", "emotion_score": 62, "emotion_phase": "主升发酵期", "max_height": 5, "lianban_count": 7, "dt_count": 0, "zb_rate": 10, "prev_lb_avg_pct": 2, "prev_lb_win_rate": 70},
+         {"trade_date": "20261219", "emotion_score": 65, "emotion_phase": "主升发酵期", "max_height": 6, "lianban_count": 8, "dt_count": 0, "zb_rate": 8, "prev_lb_avg_pct": 3, "prev_lb_win_rate": 75}],
+        "20261219",
+        theme_rows=[
+            {"concept_code": "OLD", "concept_name": "旧主线", "stage": "持续"},
+            {"concept_code": "NEW", "concept_name": "新方向", "stage": "启动"},
+        ],
+    )
+    assert observation["cycles"]["market"]["confirmed"] is True
+    assert [row["concept_code"] for row in observation["cycles"]["old_cycle"]] == ["OLD"]
+    assert [row["concept_code"] for row in observation["cycles"]["new_cycle_candidates"]] == ["NEW"]
+
+
+def test_cycle_observation_marks_missing_evidence_pending():
+    observation = build_cycle_observation(
+        [{"trade_date": "20261219", "emotion_score": 50, "emotion_phase": "震荡分歧期"}],
+        "20261219",
+    )
+    assert observation["status"] == "pending"
+    assert "max_height" in observation["cycles"]["market"]["missing"]
+
+
+def test_cycle_observation_reader_uses_target_date_without_future_backfill(tmp_path):
+    history = tmp_path / "history.duckdb"
+    conn = duckdb.connect(str(history))
+    try:
+        conn.execute("""
+            CREATE TABLE hist_market_daily (
+                trade_date VARCHAR, emotion_score DOUBLE, emotion_phase VARCHAR,
+                max_height INTEGER, zt_count INTEGER, lianban_count INTEGER,
+                dt_count INTEGER, zb_rate DOUBLE, prev_lb_avg_pct DOUBLE,
+                prev_lb_win_rate DOUBLE, promo_lb_rate DOUBLE
+            )
+        """)
+        conn.execute("INSERT INTO hist_market_daily VALUES ('20261218', 55, '震荡分歧期', 4, 20, 5, 2, 20, 1, 60, 30)")
+        conn.execute("INSERT INTO hist_market_daily VALUES ('20261219', 64, '主升发酵期', 5, 25, 7, 1, 15, 2, 70, 40)")
+    finally:
+        conn.close()
+    payload = load_cycle_observation_readonly("20261219", history)
+    assert payload["status"] == "ready"
+    assert payload["cycles"]["market"]["phase"] == "主升"
+    assert payload["cycles"]["market"]["confirmed"] is False
+    assert [row["trade_date"] for row in payload["rows"]] == ["20261218", "20261219"]
 
 
 def test_theme_observation_keeps_active_outflow_and_marks_missing_funds():

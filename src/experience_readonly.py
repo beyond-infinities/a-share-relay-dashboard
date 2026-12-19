@@ -76,6 +76,7 @@ _BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution
 _RISK_FIELDS = ("code", "name", "industry", "pct_chg", "bomb_count", "first_seal_time", "limit_stat")
 THEME_OBSERVATION_SCHEMA = 1
 ANOMALY_SPACE_SCHEMA = 1
+CYCLE_OBSERVATION_SCHEMA = 1
 
 
 def _json_value(value: Any) -> Any:
@@ -291,6 +292,7 @@ def build_home_relay_payload(
     anomaly_badges: Mapping[str, str] | None = None,
     theme_observation: Mapping[str, Any] | None = None,
     anomaly_space: Mapping[str, Any] | None = None,
+    cycle_observation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a stable, read-only home plus relay payload from existing day data.
 
@@ -323,6 +325,7 @@ def build_home_relay_payload(
             "theme_waves",
             "daily_bars",
             "index_daily_bars",
+            "hist_market_daily",
         ],
         "write_capabilities": {"attribution_correction": True},
     }
@@ -341,6 +344,7 @@ def build_home_relay_payload(
             "relay": {"funnel": [], "ladder": [], "first_board": [], "risk": {"broken_high": [], "limit_up_failed": [], "limit_down": []}},
             "theme_observation": dict(theme_observation or {"status": "pending", "reason": "not_loaded", "rows": []}),
             "anomaly_space": dict(anomaly_space or {"status": "pending", "reason": "not_loaded", "rows": [], "groups": {}}),
+            "cycle_observation": dict(cycle_observation or {"status": "pending", "reason": "not_loaded", "rows": [], "cycles": {}}),
         }
 
     zt_frame = _add_display_fields(
@@ -387,6 +391,7 @@ def build_home_relay_payload(
         },
         "theme_observation": dict(theme_observation or {"status": "pending", "reason": "not_loaded", "rows": []}),
         "anomaly_space": dict(anomaly_space or {"status": "pending", "reason": "not_loaded", "rows": [], "groups": {}}),
+        "cycle_observation": dict(cycle_observation or {"status": "pending", "reason": "not_loaded", "rows": [], "cycles": {}}),
     }
 
 
@@ -653,6 +658,207 @@ def load_theme_observations_readonly(
         conn.close()
     rows = build_theme_observation_rows(concept, waves, trade_date)
     return base | {"status": "ready" if rows else "missing", "reason": "" if rows else "concept_sample_missing", "rows": rows}
+
+
+_CYCLE_PHASE_MAP = {
+    "冰点期": "冰点",
+    "弱修复 / 试错期": "修复",
+    "震荡分歧期": "分歧",
+    "主升发酵期": "高潮",
+    "高潮过热期": "高潮",
+}
+
+
+def _cycle_scope_rows(theme_rows: Sequence[Mapping[str, Any]] | None) -> dict[str, list[dict[str, Any]]]:
+    old: list[dict[str, Any]] = []
+    new_candidates: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for raw in theme_rows or []:
+        row = dict(raw)
+        stage = str(row.get("stage", ""))
+        if stage in {"启动", "观察"}:
+            row["cycle_scope"] = "new_candidate"
+            new_candidates.append(row)
+        elif stage in {"持续", "分歧", "结束"}:
+            row["cycle_scope"] = "old_cycle"
+            old.append(row)
+        else:
+            row["cycle_scope"] = "unknown"
+            unknown.append(row)
+    return {"old": old, "new_candidates": new_candidates, "unknown": unknown}
+
+
+def build_cycle_observation(
+    market_rows: Sequence[Mapping[str, Any]],
+    trade_date: str,
+    *,
+    theme_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build an evidence-first two-layer cycle view without changing historical scores."""
+    base = {
+        "schema_version": CYCLE_OBSERVATION_SCHEMA,
+        "trade_date": trade_date,
+        "rows": [],
+        "cycles": {"market": {}, "old_cycle": [], "new_cycle_candidates": [], "unknown": []},
+    }
+    normalized: list[dict[str, Any]] = []
+    for raw in sorted(market_rows, key=lambda item: str(item.get("trade_date", ""))):
+        row = dict(raw)
+        row["trade_date"] = str(row.get("trade_date", ""))
+        row["emotion_score"] = _number(row.get("emotion_score"), None)
+        row["emotion_phase"] = str(row.get("emotion_phase", ""))
+        missing = [
+            field for field, value in (
+                ("emotion_score", row["emotion_score"]),
+                ("emotion_phase", row["emotion_phase"]),
+            ) if value in (None, "")
+        ]
+        row["missing"] = missing
+        normalized.append(row)
+    target = next((row for row in reversed(normalized) if row["trade_date"] == str(trade_date)), None)
+    scope = _cycle_scope_rows(theme_rows)
+    if target is None:
+        return base | {
+            "status": "missing",
+            "reason": "cycle_target_missing",
+            "cycles": base["cycles"] | {
+                "old_cycle": scope["old"],
+                "new_cycle_candidates": scope["new_candidates"],
+                "unknown": scope["unknown"],
+            },
+        }
+
+    target_index = normalized.index(target)
+    prior = normalized[max(0, target_index - 4):target_index]
+    current_score = target["emotion_score"]
+    previous_score = next((row["emotion_score"] for row in reversed(prior) if row["emotion_score"] is not None), None)
+    score_delta = round(current_score - previous_score, 1) if current_score is not None and previous_score is not None else None
+    continuity_days = 0
+    for row in reversed(normalized[:target_index + 1]):
+        phase = row["emotion_phase"]
+        if phase == "主升发酵期":
+            continuity_days += 1
+        else:
+            break
+    current_phase = target["emotion_phase"]
+    if current_phase == "主升发酵期":
+        big_phase = "主升"
+    elif current_phase == "高潮过热期":
+        big_phase = "高位震荡" if score_delta is not None and score_delta < 0 else "主升"
+    elif current_phase == "冰点期":
+        big_phase = "主跌" if score_delta is not None and score_delta <= 0 else "低位震荡"
+    elif current_phase == "弱修复 / 试错期":
+        big_phase = "低位震荡"
+    else:
+        big_phase = "高位震荡" if current_score is not None and current_score >= 60 else "低位震荡"
+
+    support: list[str] = []
+    counter: list[str] = []
+    unmet: list[str] = []
+    if current_score is not None:
+        support.append(f"当日情绪分 {current_score:.1f}")
+    if score_delta is not None:
+        (support if score_delta >= 0 else counter).append(f"相对前一有效日 {score_delta:+.1f}")
+    for field, label in (("max_height", "最高板"), ("lianban_count", "连板家数"), ("prev_lb_avg_pct", "昨日连板溢价"), ("prev_lb_win_rate", "昨日连板红盘率")):
+        value = target.get(field)
+        if value not in (None, ""):
+            parsed = _number(value, None)
+            if parsed is not None:
+                support.append(f"{label} {parsed:g}")
+            else:
+                target["missing"].append(field)
+        else:
+            target["missing"].append(field)
+    if _number(target.get("dt_count"), None) is not None and _number(target.get("dt_count"), 0) > 0:
+        counter.append(f"跌停家数 {_number(target.get('dt_count'), 0):g}")
+    if _number(target.get("zb_rate"), None) is not None and _number(target.get("zb_rate"), 0) > 0:
+        counter.append(f"炸板率 {_number(target.get('zb_rate'), 0):g}%")
+    if big_phase == "主升" and continuity_days < 2:
+        unmet.append("主升需要至少连续两日同向证据")
+    if not current_phase:
+        unmet.append("情绪阶段标签缺失")
+    status = "ready" if not target["missing"] else "pending"
+    confirmed = status == "ready" and not unmet
+    small_phase = _CYCLE_PHASE_MAP.get(current_phase, "待核")
+    row = {
+        "trade_date": str(trade_date),
+        "big_phase": big_phase,
+        "big_phase_confirmed": confirmed,
+        "small_phase": small_phase,
+        "small_phase_source": current_phase or "待核",
+        "continuity_days": continuity_days,
+        "score_delta": score_delta,
+        "support": list(dict.fromkeys(support)),
+        "counter_evidence": list(dict.fromkeys(counter)),
+        "unmet": list(dict.fromkeys(unmet)),
+        "missing": sorted(set(target["missing"])),
+        "status": status,
+        "evidence_as_of": str(trade_date),
+    }
+    normalized[target_index] = normalized[target_index] | row
+    market_cycle = {
+        "phase": big_phase,
+        "confirmed": confirmed,
+        "candidate": "主升" if big_phase == "主升" and not confirmed else "",
+        "small_phase": small_phase,
+        "support": row["support"],
+        "counter_evidence": row["counter_evidence"],
+        "unmet": row["unmet"],
+        "missing": row["missing"],
+        "status": status,
+        "evidence_as_of": str(trade_date),
+    }
+    return base | {
+        "status": status,
+        "reason": "" if status == "ready" else "cycle_evidence_incomplete",
+        "rows": normalized,
+        "cycles": {
+            "market": market_cycle,
+            "old_cycle": scope["old"],
+            "new_cycle_candidates": scope["new_candidates"],
+            "unknown": scope["unknown"],
+        },
+    }
+
+
+def load_cycle_observation_readonly(
+    trade_date: str,
+    history_db_path: Path | str | None = None,
+    *,
+    theme_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Load historical market evidence without rewriting or backfilling it."""
+    path = Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+    if not trade_date or not path.is_file():
+        result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
+        return result | {"status": "missing", "reason": "history_snapshot_missing"}
+    try:
+        import duckdb
+        conn = duckdb.connect(str(path), read_only=True)
+    except Exception:
+        result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
+        return result | {"status": "missing", "reason": "history_snapshot_unavailable"}
+    try:
+        tables = {str(row[0]) for row in conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+        ).fetchall()}
+        if "hist_market_daily" not in tables:
+            result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
+            return result | {"status": "missing", "reason": "cycle_source_missing"}
+        rows = conn.execute(
+            "SELECT trade_date, emotion_score, emotion_phase, max_height, zt_count, "
+            "lianban_count, dt_count, zb_rate, prev_lb_avg_pct, prev_lb_win_rate, promo_lb_rate "
+            "FROM hist_market_daily WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 30",
+            [trade_date],
+        ).fetchall()
+        columns = ["trade_date", "emotion_score", "emotion_phase", "max_height", "zt_count", "lianban_count", "dt_count", "zb_rate", "prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate"]
+        market_rows = [dict(zip(columns, row)) for row in reversed(rows)]
+    except Exception:
+        result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
+        return result | {"status": "missing", "reason": "cycle_snapshot_unavailable"}
+    finally:
+        conn.close()
+    return build_cycle_observation(market_rows, trade_date, theme_rows=theme_rows)
 
 
 def build_anomaly_space_rows(candidate_rows: Sequence[Mapping[str, Any]], trade_date: str) -> dict[str, Any]:
