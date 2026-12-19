@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from src.analytics import prepare_prev_lianban_display
+from src.experience_kline import load_stock_chart_readonly
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.storage.sqlite_market import record_daily_attribution_correction
 from src.experience_readonly import (
@@ -320,6 +321,17 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path.startswith("/assets/") and self._send_frontend_asset(parsed.path):
+            return
+        if parsed.path == "/api/v1/stock-kline":
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            try:
+                if set(params) != {"code", "date"} or any(len(values) != 1 for values in params.values()):
+                    raise ValueError("invalid_chart_query")
+                result = load_stock_chart_readonly(params["code"][0], params["date"][0], self.history_db_path)
+            except ValueError:
+                self._send_json({"error": "invalid_chart_query"}, 400)
+                return
+            self._send_json(result)
             return
         if parsed.path not in {"/api/home-relay", "/api/v1/home-relay"}:
             self._send_json({"error": "not_found"}, 404)

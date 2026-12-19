@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { AnomalySpaceRow, Board } from "../types";
+import type { AnomalySpaceRow, Board, OpenStock } from "../types";
 import { DeviationSpaceChart } from "./DeviationSpaceChart";
 
 const pct = (value: number | null) => value == null ? "待核" : value.toFixed(2) + "%";
@@ -13,12 +13,13 @@ function Steps({ step }: { step: Board | null }) {
     <td>{step.line_10} / {step.line_30}</td><td>{step.below ? "未触" : "触线"}</td></> : <td colSpan={3}>观察期外 · 待核</td>;
 }
 
-function Scenario({ row }: { row: AnomalySpaceRow }) {
+function Scenario({ row, open }: { row: AnomalySpaceRow; open: OpenStock }) {
   const first = row.first_start;
   const pair = row.pair_start;
   const none = row.status === "ready" ? "完整路径未见" : "待核";
   return <div className="scenario">
-    <div className="scenario-head"><strong>{row.name} <small>{row.code}</small></strong>
+    <div className="scenario-head"><button type="button" className="stock-link" onClick={() => open(row)}>
+      <strong>{row.name} <small>{row.code} · 日 K ↗</small></strong></button>
       <div>首板未触线 <b>{first ? "T+" + first : none}</b></div>
       <div>连续两板未触线 <b>{pair ? `T+${pair} 至 T+${pair + 1}` : none}</b></div>
     </div>
@@ -42,7 +43,7 @@ function Scenario({ row }: { row: AnomalySpaceRow }) {
   </div>;
 }
 
-export function AnomalyPanel({ rows }: { rows: AnomalySpaceRow[] }) {
+export function AnomalyPanel({ rows, open }: { rows: AnomalySpaceRow[]; open: OpenStock }) {
   const [selected, select] = useState("");
   const row = rows.find(item => item.code === selected) ?? rows[0];
   return <section className="panel" id="space">
@@ -54,7 +55,7 @@ export function AnomalyPanel({ rows }: { rows: AnomalySpaceRow[] }) {
             <span>{r.name || r.code}<small>{r.lianban_count} 板</small></span>
             <span>{pct(r.trigger_line_headroom_pct)}<small>T+1 空间</small></span></button>)}
         </div>
-        <Scenario row={row} />
+        <Scenario row={row} open={open} />
       </div>
       <p className="hint bottom">空间变化以今日收盘距离为基准，单位为百分点（pp）。盘中取收盘前完整 5 分钟线，距离须有同期基准。触线含等号，测算结果不代表监管认定。</p>
     </> : <div className="empty">当日没有可核对样本</div>}

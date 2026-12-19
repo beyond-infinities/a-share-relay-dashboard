@@ -35,3 +35,18 @@ def test_frontend_uses_versioned_readonly_api_and_professional_chart():
     assert "/api/v1/home-relay" in backend
     app = (ROOT / "frontend/src/App.tsx").read_text(encoding="utf-8")
     assert "show_first_board" in app and "board_shape" in app
+
+def test_relay_feedback_and_on_demand_daily_chart_use_market_only_contract():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    feedback = (src / "components/RelayFeedback.tsx").read_text(encoding="utf-8")
+    dialog = (src / "components/StockChartDialog.tsx").read_text(encoding="utf-8")
+    chart = (src / "components/StockChart.tsx").read_text(encoding="utf-8")
+    client = (src / "api/client.ts").read_text(encoding="utf-8")
+    assert all(key in feedback for key in ("broken_high", "limit_up_failed", "limit_down", "prev_lb_sample_status"))
+    assert "RelayFeedback" in app and "stock && <StockChartDialog" in app
+    assert 'import("./StockChart")' in dialog and "fetchStockHistory(stock.code, date" in dialog
+    assert "controller.abort()" in dialog and "selected?.status" in dialog
+    assert "/api/v1/stock-kline" in client and "data.trade_date !== date" in client
+    assert all(key in chart for key in ("CandlestickChart", "DataZoomComponent", "qfq_open", "amount_yi"))
+    assert "POST" not in client and "fetch(" not in chart

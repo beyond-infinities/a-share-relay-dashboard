@@ -113,8 +113,10 @@ def test_missing_or_mismatched_snapshot_keeps_frontend_shell():
     assert payload["status"] == "missing"
     assert payload["reason"] == "snapshot_missing_or_date_mismatch"
     assert payload["relay"]["ladder"] == []
+    assert payload["relay"]["broken_summary"] is None
     mismatch = build_home_relay_payload({"summary": {"trade_date": "20261218"}}, "20261219")
     assert mismatch["status"] == "missing"
+    assert mismatch["relay"]["broken_summary"] is None
 
 
 def test_payload_json_is_canonical_and_stable():
@@ -315,3 +317,54 @@ def test_missing_sql_phase_cannot_confirm_market_even_with_other_evidence():
         )], day)["cycles"]["market"]
         assert market["status"] == "pending" and market["confirmed"] is False
         assert market["phase"] == "待核" and "emotion_phase" in market["missing"]
+
+def test_relay_risk_is_independent_of_ladder_filters_and_preserves_nulls():
+    data = _sample()
+    data["prev_zt_pool"]["pct_chg"] = -8
+    data["prev_zt_pool"]["_concept_list"] = [["甲题材", "乙题材"]]
+    data["prev_zt_pool"]["turnover_rate"] = 6.2
+    data["zb_pool"] = pd.DataFrame([{"code": "000001", "amount": 356000000}])
+    data["dt_pool"] = pd.DataFrame([{"code": "000002", "seal_amount": None, "continuous_dt": 3,
+                                    "open_count": 1, "last_seal_time": "14:30"}])
+    relay = build_home_relay_payload(data, "20261219", industry="无匹配")["relay"]
+    assert relay["ladder"] == []
+    assert relay["funnel"][0]["promotion_rate"] == 0
+    assert relay["risk"]["broken_high"][0]["concept_tags"] == ["甲题材", "乙题材"]
+    assert relay["risk"]["broken_high"][0]["turnover_rate"] == 6.2
+    assert relay["broken_summary"] == {"count": 1, "positive": 0, "down_8_or_more": 1}
+    assert relay["risk"]["limit_up_failed"][0]["amount_yi"] == 3.56
+    down = relay["risk"]["limit_down"][0]
+    assert down["seal_yi"] is None and down["continuous_dt"] == 3 and down["open_count"] == 1
+    assert "amount_yi" not in data["zb_pool"]
+
+
+def test_relay_funnel_respects_missing_sample_and_zero_denominator():
+    data = _sample()
+    data["zt_pool"] = pd.DataFrame()
+    data["tier_promotions"].loc[0, "from_count"] = 0
+    tier = build_home_relay_payload(data, "20261219")["relay"]["funnel"][0]
+    assert tier["promotion_rate"] is tier["avg_pct"] is tier["win_rate"] is None
+    for field, value in (("yesterday_lianban", 1), ("today_promoted", None)):
+        snapshot = _sample()
+        snapshot["prev_zt_pool"][field] = value
+        relay = build_home_relay_payload(snapshot, "20261219")["relay"]
+        assert relay["funnel"] == [] and relay["risk"]["broken_high"] == []
+        assert relay["broken_summary"] is None
+
+
+def test_promoted_stock_details_are_whitelisted():
+    data = _sample()
+    data["tier_promotions"]["promoted_stocks"] = [[
+        {"code": "600001", "name": "甲", "notes": "private"}, None, {"code": "not-a-code"},
+    ]]
+    stocks = build_home_relay_payload(data, "20261219")["relay"]["funnel"][0]["promoted_stocks"]
+    assert len(stocks) == 1 and stocks[0]["code"] == "600001" and "notes" not in stocks[0]
+
+
+def test_invalid_first_board_flag_does_not_clear_valid_broken_high():
+    data = _sample()
+    first = pd.DataFrame([{"code": "600002", "yesterday_lianban": 1, "today_promoted": 2}])
+    data["prev_zt_pool"] = pd.concat([data["prev_zt_pool"], first], ignore_index=True)
+    result = build_home_relay_payload(data, "20261219")
+    assert result["home"]["prev_lb_sample_status"] == "ready"
+    assert [row["code"] for row in result["relay"]["risk"]["broken_high"]] == ["600009"]

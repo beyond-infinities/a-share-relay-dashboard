@@ -4,8 +4,10 @@ import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
 import { MetricCards } from "./components/MetricCards";
 import { RelayLadderTable } from "./components/RelayLadderTable";
+import { RelayFeedback } from "./components/RelayFeedback";
+import { StockChartDialog } from "./components/StockChartDialog";
 import { ThemePanel } from "./components/ThemePanel";
-import type { HomeRelayPayload, Filters } from "./types";
+import type { HomeRelayPayload, Filters, Stock } from "./types";
 import "./styles.css";
 
 const initial: Filters & { date: string } = {
@@ -18,6 +20,7 @@ export default function App() {
   const [query, setQuery] = useState(initial);
   const [payload, setPayload] = useState<HomeRelayPayload | null>(null);
   const [error, setError] = useState("");
+  const [stock, openStock] = useState<Stock | null>(null);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
@@ -35,6 +38,7 @@ export default function App() {
 
   function load(next: typeof initial) {
     setError("");
+    openStock(null);
     setPayload(null);
     setQuery(next);
   }
@@ -52,7 +56,7 @@ export default function App() {
         </svg>A股短线复盘台
       </a>
       <nav><a href="#overview">行情总览</a><a href="#ladder">连板梯队</a><a href="#themes">题材观察</a>
-        <a href="#space">异动空间</a><a href="#cycle">情绪周期</a></nav>
+        <a href="#feedback">接力反馈</a><a href="#space">异动空间</a><a href="#cycle">情绪周期</a></nav>
       <span className="mode">本地只读</span>
     </div></header>
     <main id="overview">
@@ -94,17 +98,20 @@ export default function App() {
               <button className="primary">应用</button>
               <button type="button" onClick={() => load({ ...initial, date })}>重置</button>
             </form>}
-            <RelayLadderTable rows={payload.relay.ladder} />
+            <RelayLadderTable open={openStock} rows={payload.relay.ladder} />
             <div className="ladder-foot">
               {query.min_lianban === 1 ? <span>已含首板</span> : <label><input type="checkbox" checked={query.show_first_board}
                 onChange={e => change({ show_first_board: e.target.checked })} />展开首板</label>}
-              <span className="muted">概念与当日归因独立展示，缺证留空</span>
+              <span className="muted">点股名看日 K · 概念与归因缺证留空</span>
             </div>
-            {payload.filters.show_first_board && <RelayLadderTable firstBoard rows={payload.relay.first_board} />}
+            {payload.filters.show_first_board && <RelayLadderTable open={openStock} firstBoard rows={payload.relay.first_board} />}
           </section>
           <ThemePanel rows={payload.theme_observation.rows} />
         </div>
-        <AnomalyPanel rows={payload.anomaly_space.rows} />
+        <RelayFeedback payload={payload} open={openStock} />
+        <AnomalyPanel rows={payload.anomaly_space.rows} open={openStock} />
+        {stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
+          anomaly={payload.anomaly_space.rows.find(row => row.code === stock.code)} />}
         <CycleObservationPanel observation={payload.cycle_observation} />
       </>}
       <footer>本地行情快照 · 梯队筛选仅作用于连板和首板列表

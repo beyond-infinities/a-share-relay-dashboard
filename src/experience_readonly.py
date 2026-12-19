@@ -73,8 +73,7 @@ _LADDER_FIELDS = (
     "amount_yi",
     "float_mv_yi",
 )
-_FIRST_BOARD_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "first_seal_time", "board_shape")
-_BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "yesterday_lianban", "today_lianban", "pct_chg", "amount_yi")
+_BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "yesterday_lianban", "today_lianban", "pct_chg", "amount_yi", "turnover_rate")
 _RISK_FIELDS = ("code", "name", "industry", "pct_chg", "bomb_count", "first_seal_time", "limit_stat")
 THEME_OBSERVATION_SCHEMA = 1
 ANOMALY_SPACE_SCHEMA = 2
@@ -239,6 +238,8 @@ def _add_display_fields(
     attribution_details: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> pd.DataFrame:
     enriched = enrich_zt_pool(frame)
+    if enriched.empty:
+        return enriched
     if "concept_tags" not in enriched:
         enriched["concept_tags"] = enriched.get("_concept_list", pd.Series([[] for _ in range(len(enriched))]))
     enriched["concept_tags"] = enriched["concept_tags"].apply(_tags)
@@ -272,12 +273,17 @@ def _add_display_fields(
 def _promotion_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
     fields = ("tier_label", "from_count", "promoted_count", "promotion_rate", "avg_pct", "win_rate")
     rows: list[dict[str, Any]] = []
-    for raw in _records(frame, fields):
-        item = dict(raw)
-        item["promoted_stocks"] = []
-        if not frame.empty and len(rows) < len(frame):
-            source = frame.iloc[len(rows)].get("promoted_stocks", [])
-            item["promoted_stocks"] = _json_value(source if isinstance(source, list) else [])
+    for raw in frame.to_dict(orient="records"):
+        item = _row_values(raw, fields)
+        source = raw.get("promoted_stocks")
+        if _number(item["from_count"], 0) <= 0:
+            item.update(promotion_rate=None, avg_pct=None, win_rate=None)
+            source = []
+        item["promoted_stocks"] = [
+            _row_values(stock, ("code", "name", "industry", "today_lianban"))
+            for stock in (source if isinstance(source, list) else [])
+            if isinstance(stock, Mapping) and re.fullmatch(r"[0-9]{6}", str(stock.get("code", "")))
+        ]
         rows.append(item)
     return rows
 
@@ -343,13 +349,18 @@ def build_home_relay_payload(
             "status": "missing",
             "reason": "snapshot_missing_or_date_mismatch",
             "home": {},
-            "relay": {"funnel": [], "ladder": [], "first_board": [], "risk": {"broken_high": [], "limit_up_failed": [], "limit_down": []}},
+            "relay": {
+                "funnel": [], "ladder": [], "first_board": [], "broken_summary": None,
+                "risk": {"broken_high": [], "limit_up_failed": [], "limit_down": []},
+            },
             "theme_observation": dict(theme_observation or {"status": "pending", "reason": "not_loaded", "rows": []}),
             "anomaly_space": dict(anomaly_space or {"status": "pending", "reason": "not_loaded", "rows": [], "groups": {}}),
             "cycle_observation": dict(cycle_observation or {"status": "pending", "reason": "not_loaded", "rows": [], "cycles": {}}),
         }
 
-    display_summary = prepare_prev_lianban_display(summary, _frame(data.get("prev_zt_pool")))
+    previous = _frame(data.get("prev_zt_pool"))
+    display_summary = prepare_prev_lianban_display(summary, previous)
+    sample_ready = display_summary["prev_lb_sample_status"] == "ready"
     zt_frame = _add_display_fields(
         _frame(data.get("zt_pool")), anomaly_badges, daily_attribution, attribution_details
     )
@@ -366,9 +377,18 @@ def build_home_relay_payload(
     else:
         ladder = filtered.iloc[0:0]
         first_board = filtered.iloc[0:0]
-    broken = build_broken_high_boards(_frame(data.get("prev_zt_pool")), min_yesterday_lb=2)
+    broken = pd.DataFrame()
+    broken_summary = None
+    if sample_ready:
+        # Use the same cohort D04 validated. A bad first-board flag cannot invalidate higher tiers.
+        cohort = previous[pd.to_numeric(previous["yesterday_lianban"], errors="coerce").ge(2)]
+        broken = build_broken_high_boards(cohort, min_yesterday_lb=2)
+        change = pd.to_numeric(broken["pct_chg"], errors="coerce")
+        broken_summary = {"count": len(broken), "positive": int(change.gt(0).sum()),
+                          "down_8_or_more": int(change.le(-8).sum())}
     if not broken.empty:
-        broken["concept_tags"] = [[] for _ in range(len(broken))]
+        tags = broken.get("_concept_list", broken.get("concept_tags", pd.Series(index=broken.index, dtype=object)))
+        broken["concept_tags"] = tags.apply(_tags)
         broken["daily_attribution"] = broken["code"].astype(str).str.zfill(6).map(
             lambda code: list(daily_attribution.get(code, []))
         )
@@ -378,18 +398,23 @@ def build_home_relay_payload(
 
     zb = _frame(data.get("zb_pool"))
     dt = _frame(data.get("dt_pool"))
+    if "amount" in zb:
+        zb["amount_yi"] = (pd.to_numeric(zb["amount"], errors="coerce") / 1e8).round(2)
+    if "seal_amount" in dt:
+        dt["seal_yi"] = (pd.to_numeric(dt["seal_amount"], errors="coerce") / 1e8).round(2)
     return base | {
         "status": "ready",
         "reason": "",
-            "home": _summary(display_summary),
+        "home": _summary(display_summary),
         "relay": {
-            "funnel": _promotion_rows(_frame(data.get("tier_promotions"))),
+            "funnel": _promotion_rows(_frame(data.get("tier_promotions"))) if sample_ready else [],
             "ladder": _records(ladder, _LADDER_FIELDS),
-            "first_board": _records(first_board, _FIRST_BOARD_FIELDS),
+            "first_board": _records(first_board, _LADDER_FIELDS),
+            "broken_summary": broken_summary,
             "risk": {
                 "broken_high": _records(broken, _BROKEN_FIELDS),
-                "limit_up_failed": _records(zb, _RISK_FIELDS),
-                "limit_down": _records(dt, _RISK_FIELDS),
+                "limit_up_failed": _records(zb, _RISK_FIELDS + ("amount_yi",)),
+                "limit_down": _records(dt, _RISK_FIELDS + ("continuous_dt", "open_count", "seal_yi", "last_seal_time")),
             },
         },
         "theme_observation": dict(theme_observation or {"status": "pending", "reason": "not_loaded", "rows": []}),
@@ -480,9 +505,7 @@ def load_day_data_readonly(
 
     promotions = data["tier_promotions"]
     if not promotions.empty and "promoted_stocks_json" in promotions.columns:
-        promotions["promoted_stocks"] = promotions["promoted_stocks_json"].apply(
-            lambda value: json.loads(value) if isinstance(value, str) and value else []
-        )
+        promotions["promoted_stocks"] = promotions["promoted_stocks_json"].apply(_parse_history)
     return data
 
 

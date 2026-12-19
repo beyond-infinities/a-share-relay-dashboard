@@ -228,6 +228,8 @@
 - D04 对昨日连板反馈增加展示状态 `prev_lb_sample_status` 和 `prev_lb_sample_count`。`ready` 只表示存在可核的 `yesterday_lianban >= 2` 样本，`missing` 表示样本为空，`pending` 表示字段或样本不可核。状态不是重新评分，缺样本时 `prev_lb_avg_pct`、`prev_lb_win_rate`、晋级率和简报中的昨日连板反馈均显示待核，不用全体涨停或首板样本替代。有效样本保留原值，停复牌匹配、评分和存储路径不变。
 - `home` 只允许展示盘面汇总、指数、情绪和同步时间等公开字段，明确排除 `daily_summary.notes`。`relay` 含 `funnel`、按过滤条件生成的 `ladder`、可选 `first_board` 以及 `risk.broken_high / limit_up_failed / limit_down`。梯队行的 `concept_tags` 是 DuckDB F10 长期概念，`daily_attribution` 是按日题材的最终显示标签，两者并列且互不替代。`daily_attribution_evidence` 保留原题材、原始原因、来源、时间、AI 初判、纠正和历史。没有接口字段时返回空数组并保留 pending 证据，不从后续行情反推。
 - `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
+- 接力反馈沿用 `relay.funnel` 与 `relay.risk`，独立于梯队筛选。`home.prev_lb_sample_status` 非 ready 时，漏斗与 `broken_high` 为空，`relay.broken_summary` 为 null。样本可核时按昨日二板及以上核对断板，返回断板数 `count`、红盘数 `positive` 及跌幅至少 8% 的 `down_8_or_more`。漏斗直接使用快照统计，分母为零时三个比率为空。有样本时保留原始零值。晋级名单只允许代码、名称、行业和今日板数。
+- 首板与梯队共用展示字段。断板保留 F10 概念与换手率。炸板补充 `amount_yi`，跌停补充 `continuous_dt, open_count, last_seal_time, seal_yi`，金额单位为亿元。两个当日全市场池不受昨日样本状态影响。缺少明细不代表零风险。
 - `payload_json` 使用无 NaN 的规范 JSON，便于本地 HTTP 或静态前端传输。纠正写入只允许指定交易日、股票和原题材，服务不提供笔记、行情或长期概念写接口。
 - `scripts/experience_frontend.py` 提供仅绑定 `127.0.0.1` 的本地 HTTP 试点。`GET /` 返回独立首页，`GET /api/home-relay` 返回同一 JSON 契约，`GET /healthz` 回报服务存活和受限写路径，`POST /api/attribution-corrections` 记录一条局部纠正并追加历史。查询参数沿用上述筛选字段，省略 `date` 时读取已有 `daily_summary` 的最新日期。概念筛选只读现有 DuckDB 标签，标签可重叠，缺标签时保留空值。`zt_pool.daily_attribution` 与 `zt_daily_attributions` 通过 SQLite 只读查询带入页面。
 - 启动命令为 `& '.\\.venv\\Scripts\\python.exe' -B -m scripts.experience_frontend --host 127.0.0.1 --port 8765`，浏览器访问 `http://127.0.0.1:8765/`。这是本地试点入口，不替换 `streamlit run app.py`，也不代表其他页面已经迁移。
@@ -238,6 +240,14 @@
 `frontend/` 是独立的 React + TypeScript + Vite 应用，图表使用 Apache-2.0 的 Apache ECharts。它通过 `frontend/src/api/client.ts` 调用版本化的 `GET /api/v1/home-relay`，不导入 Streamlit、不访问 SQLite 或 DuckDB。`frontend/src/components/` 只接收契约数据并负责展示，`ActivityStageChart` 将题材活跃度绘制成 ECharts 图表，`RelayLadderTable` 保持 F10 概念与当日归因并列。Vite 开发服务器仅绑定 `127.0.0.1`，将 `/api` 代理到本地 Python 服务。
 
 Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.html`，`scripts/experience_frontend.py` 会提供构建后的静态前端，否则回退到已有自包含试点页面。`/api/home-relay` 继续兼容旧调用，`/api/v1/home-relay` 是新前端使用的稳定版本入口。新首页仅调用 GET，原有纠正表单与风险池仍可从 `/?classic=1` 打开。图表使用按需加载的 ECharts 公共组件。同步、账户与复盘写入仍在原有入口。
+
+#### 3.5.6 按交易日查看个股日线
+
+`GET /api/v1/stock-kline?code=600001&date=20240108` 仅接收各一份六位数字代码与有效 YYYYMMDD。缺失、重复、多余或非法参数返回 HTTP 400 和 `invalid_chart_query`。使用 `src.experience_kline.load_stock_chart_readonly(code, trade_date, history_db_path=None)` 单连接只读本地行情。无补取、个人成交、笔记或写库。
+
+- v1 返回 `kind=stock_kline_readonly, read_only=true, schema_version=1, code, trade_date, data_date, status, reason, truncated, bars`。目标日有有效日线为 ready。只有更早记录时为 partial，`data_date` 为末根日期，`reason=target_bar_missing`。缺库、不可读或无有效记录时为 missing，对应 `history_missing, history_unavailable, no_valid_bars`，日期锚点为空，日线列表为空。
+- 仅取截至复盘日的规范交易日期。按日线、可用指数及市场日表的日期并集检查内部缺口。跳过已知停牌，缺行或无效价格会截断复权链，前收无效则从该日开始。发生截断时 `truncated=true`。对可核序列调用既有 `compute_qfq_bars_and_mas`，末根为前复权锚点，先算均线再由前端截取显示范围。
+- `bars` 升序返回 `trade_date, qfq_open, qfq_high, qfq_low, qfq_close, pct_chg, amount_yi, turnover, MA3, MA5, MA7, MA20, MA30, MA250`，成交额为亿元，涨幅与换手为百分数。均线未满窗口或非有限值为 null。T+1 测算线只复用首页同股同日已核的 D16c 首日两线中较低者，缺当日日线或测算证据时隐藏。
 
 ### 3.6 项目级 Codex 岗位（公开配置）
 
@@ -354,6 +364,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
+| `v1.16.0-dev` | 2026-12-19 | D17 接力反馈与日 K 迁移 | 补齐全市场漏斗、断板摘要及风险明细，增加按日只读 `/api/v1/stock-kline`，保留实际末根日期与复权缺口。 |
 | `v1.16.0-dev` | 2026-12-19 | D17 独立首页与复盘 | 异动子载荷 v2，补逐日路径、同日盘中证据和缺项。五段草稿补分时缓存核验、逐日请求额度、按日成交与纠正。保留兼容页面及旧 API。 |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 新增[一次只读试发](INBOX_NOTIFICATION.md)的本机绑定、尝试记录、产品端发送与原主写只读核对命令。日常需求命令不自动投递。 |
 | `v1.16.0-dev` | 2026-12-18 | 工程协作 | 增加[单会话工程控制器](#harness-controller)，在当前已授权主写会话内完成 ready → active → verify 和 runtime 状态回传，取消开发阶段的跨会话等待。 |
