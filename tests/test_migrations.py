@@ -49,10 +49,10 @@ def test_fresh_sqlite_and_duckdb_initialize_at_v1_without_spurious_backup(tmp_pa
     duck_st = get_duckdb_schema_status(duck_db)
 
     assert sql_st.exists is True
-    assert sql_st.current_version == SQLITE_SCHEMA_VERSION == 2
+    assert sql_st.current_version == SQLITE_SCHEMA_VERSION == 4
     assert sql_st.is_up_to_date is True
     assert sql_st.table_count >= 13
-    assert len(sql_st.migrations_applied) == len(SQLITE_MIGRATIONS) == 2
+    assert len(sql_st.migrations_applied) == len(SQLITE_MIGRATIONS) == 4
 
     assert duck_st.exists is True
     assert duck_st.current_version == DUCKDB_SCHEMA_VERSION == 1
@@ -383,7 +383,7 @@ def test_sqlite_initialization_only_repairs_lagging_user_version(tmp_path: Path)
     assert not (tmp_path / "backups").exists()
 
 
-def test_migration_idempotency_backup_rotation_and_future_v2_class_a_step(tmp_path: Path):
+def test_migration_idempotency_backup_rotation_and_future_v3_class_a_step(tmp_path: Path):
     sql_db = tmp_path / "market.db"
     duck_db = tmp_path / "history.duckdb"
 

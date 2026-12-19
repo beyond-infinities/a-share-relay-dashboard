@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from src.config import get_default_history_db_path, get_default_market_db_path
+from src.storage.sqlite_market import record_daily_attribution_correction
 from src.experience_readonly import (
     build_home_relay_payload,
     load_concept_tags_readonly,
@@ -52,7 +53,7 @@ HTML = r"""<!doctype html>
 <main>
   <header>
     <div><div class="muted">D16 · 首页与连板梯队</div><h1>A股短线复盘台</h1></div>
-    <div><span class="badge">只读独立前端试点</span><div id="data-meta" class="muted" style="margin-top:8px">正在读取本地快照…</div></div>
+    <div><span class="badge">只读独立前端试点 · 当日归因可调</span><div id="data-meta" class="muted" style="margin-top:8px">正在读取本地快照…</div></div>
   </header>
   <section class="toolbar" aria-label="筛选条件">
     <label>复盘日期<input id="trade-date" inputmode="numeric" maxlength="8" placeholder="YYYYMMDD"></label>
@@ -65,6 +66,7 @@ HTML = r"""<!doctype html>
   <div id="status" class="status">正在加载…</div>
   <section id="cards" class="cards"></section>
   <section class="panel"><h2>今日高标</h2><div id="high-board" class="scroll"></div></section>
+  <section class="panel"><h2>当日归因纠正</h2><div class="muted" style="margin-bottom:10px">只改指定交易日、股票和题材，原始行情与长期概念不变。</div><div class="toolbar" style="padding:0;border:0;margin:0;background:transparent;grid-template-columns:repeat(4,minmax(120px,1fr))"><label>股票代码<input id="correction-code" inputmode="numeric" maxlength="6" placeholder="600001"></label><label>原题材<input id="correction-topic" placeholder="原始题材"></label><label>纠正为<input id="correction-value" placeholder="可留空清除纠正"></label><div><label>&nbsp;</label><button id="save-correction" type="button">保存纠正</button></div></div><div id="correction-status" class="muted" style="margin-top:8px"></div></section>
   <div class="grid">
     <section class="panel"><h2>连板梯队</h2><div id="ladder" class="scroll"></div><div class="section"><h2>晋级漏斗</h2><div id="funnel" class="scroll"></div></div></section>
     <section class="panel"><h2>风险池</h2><div id="risk"></div><div class="section"><h2>首板</h2><div id="first-board" class="scroll"></div></div></section>
@@ -107,11 +109,25 @@ async function load() {
     if (payload.trade_date && !$("trade-date").value) $("trade-date").value = payload.trade_date;
     $("data-meta").textContent = payload.trade_date ? `数据日 ${payload.trade_date} · ${payload.read_only ? "只读" : "未知"}` : "未找到本地快照";
     if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
-    $("status").textContent = "已加载本地日快照，当前页面不提供写入操作。"; renderCards(payload.home || {}); renderRelay(payload.relay || {});
+    $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderRelay(payload.relay || {});
   } catch (error) { $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
 }
+async function saveCorrection() {
+  const tradeDate = $("trade-date").value.trim();
+  const code = $("correction-code").value.trim();
+  const topic = $("correction-topic").value.trim();
+  const correction = $("correction-value").value.trim();
+  $("correction-status").textContent = "正在保存…";
+  try {
+    const response = await fetch("/api/attribution-corrections", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({trade_date: tradeDate, code, topic, correction})});
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "保存失败");
+    $("correction-status").textContent = "已保存当前范围的纠正，并保留历史记录。";
+    await load();
+  } catch (error) { $("correction-status").textContent = \`保存失败：\${error.message}\`; }
+}
 const query = new URLSearchParams(location.search); ["trade-date", "concept", "industry", "board-shape"].forEach((key) => { const value = query.get(key); if (value) $(key).value = value; }); if (query.get("min_lianban")) $("min-lianban").value = query.get("min_lianban"); $("show-first-board").checked = query.get("show_first_board") === "1";
-$("reload").addEventListener("click", load); ["min-lianban", "concept", "industry", "board-shape", "show-first-board"].forEach((id) => $(id).addEventListener("change", load)); $("trade-date").addEventListener("keydown", (event) => { if (event.key === "Enter") load(); }); load();
+$("reload").addEventListener("click", load); $("save-correction").addEventListener("click", saveCorrection); ["min-lianban", "concept", "industry", "board-shape", "show-first-board"].forEach((id) => $(id).addEventListener("change", load)); $("trade-date").addEventListener("keydown", (event) => { if (event.key === "Enter") load(); }); load();
 </script>
 </body>
 </html>"""
@@ -189,11 +205,11 @@ def build_api_payload(
 
 
 class ExperienceRequestHandler(BaseHTTPRequestHandler):
-    """Minimal local HTTP surface for the D16 read-only pilot."""
+    """Minimal localhost HTTP surface for D16 browsing and scoped corrections."""
 
     db_path: Path = get_default_market_db_path()
     history_db_path: Path = get_default_history_db_path()
-    server_version = "D16Experience/1.0"
+    server_version = "D16Experience/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -215,13 +231,43 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
             self._send(HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if parsed.path == "/healthz":
-            self._send_json({"ok": True, "read_only": True, "kind": "home_relay_readonly"})
+            self._send_json(
+                {
+                    "ok": True,
+                    "read_only": False,
+                    "kind": "home_relay_readonly",
+                    "write_paths": ["/api/attribution-corrections"],
+                }
+            )
             return
         if parsed.path != "/api/home-relay":
             self._send_json({"error": "not_found"}, 404)
             return
 
         self._send_json(build_api_payload(parsed.query, self.db_path, self.history_db_path))
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/attribution-corrections":
+            self._send_json({"error": "not_found"}, 404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(max(0, length))
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be an object")
+            record = record_daily_attribution_correction(
+                str(payload.get("trade_date", "")),
+                str(payload.get("code", "")),
+                str(payload.get("topic", "")),
+                str(payload.get("correction", "")),
+                db_path=self.db_path,
+            )
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._send_json({"error": str(exc)}, 400)
+            return
+        self._send_json({"ok": True, "record": record}, 200)
 
 
 def make_handler(
@@ -246,7 +292,7 @@ def run_server(
     history_db_path: Path | str | None = None,
 ) -> None:
     if host not in {"127.0.0.1", "localhost"}:
-        raise ValueError("D16 read-only frontend only binds to localhost")
+        raise ValueError("D16 frontend only binds to localhost")
     server = ThreadingHTTPServer((host, port), make_handler(db_path, history_db_path))
     print(f"D16 read-only frontend: http://{host}:{server.server_address[1]}/")
     try:

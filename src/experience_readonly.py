@@ -56,6 +56,7 @@ _LADDER_FIELDS = (
     "industry",
     "concept_tags",
     "daily_attribution",
+    "daily_attribution_evidence",
     "lianban_count",
     "anomaly_badge",
     "board_shape",
@@ -69,8 +70,8 @@ _LADDER_FIELDS = (
     "amount_yi",
     "float_mv_yi",
 )
-_FIRST_BOARD_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "first_seal_time", "board_shape")
-_BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "yesterday_lianban", "today_lianban", "pct_chg", "amount_yi")
+_FIRST_BOARD_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "first_seal_time", "board_shape")
+_BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "yesterday_lianban", "today_lianban", "pct_chg", "amount_yi")
 _RISK_FIELDS = ("code", "name", "industry", "pct_chg", "bomb_count", "first_seal_time", "limit_stat")
 
 
@@ -151,6 +152,49 @@ def _attribution_map(value: Any) -> dict[str, list[str]]:
     }
 
 
+def _attribution_details_map(value: Any) -> dict[str, list[dict[str, Any]]]:
+    """Normalize evidence rows while keeping empty pending rows traceable."""
+    if not isinstance(value, pd.DataFrame) or "code" not in value.columns:
+        return {}
+    details: dict[str, list[dict[str, Any]]] = {}
+    for row in value.to_dict(orient="records"):
+        code = str(row.get("code", "")).zfill(6)
+        topic = str(row.get("topic", "") or "").strip()
+        correction = str(row.get("user_correction", "") or "").strip()
+        label = correction or topic
+        source_status = str(row.get("source_status", "pending") or "pending")
+        if source_status == "late":
+            label = ""
+        details.setdefault(code, []).append(
+            {
+                "topic": topic,
+                "label": label,
+                "raw_reason": str(row.get("raw_reason", "") or ""),
+                "source_name": str(row.get("source_name", "") or ""),
+                "source_ref": str(row.get("source_ref", "") or ""),
+                "source_time": str(row.get("source_time", "") or ""),
+                "evidence_time": str(row.get("evidence_time", "") or ""),
+                "source_status": source_status,
+                "ai_judgment": str(row.get("ai_judgment", "") or ""),
+                "user_correction": correction,
+                "limit_up_time": str(row.get("limit_up_time", "") or ""),
+                "correction_history": _json_value(_parse_history(row.get("correction_history_json", "[]"))),
+                "corrected_at": str(row.get("corrected_at", "") or ""),
+            }
+        )
+    return details
+
+
+def _parse_history(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return value
+    try:
+        parsed = json.loads(str(value or "[]"))
+    except (TypeError, ValueError):
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
 def _apply_filters(
     frame: pd.DataFrame,
     *,
@@ -172,6 +216,7 @@ def _add_display_fields(
     frame: pd.DataFrame,
     anomaly_badges: Mapping[str, str] | None,
     daily_attribution: Mapping[str, list[str]] | None = None,
+    attribution_details: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> pd.DataFrame:
     enriched = enrich_zt_pool(frame)
     if "concept_tags" not in enriched:
@@ -184,6 +229,17 @@ def _add_display_fields(
     if daily_attribution:
         enriched["daily_attribution"] = enriched["code"].astype(str).str.zfill(6).map(
             lambda code: list(daily_attribution.get(code, []))
+        )
+    enriched["daily_attribution_evidence"] = enriched["code"].astype(str).str.zfill(6).map(
+        lambda code: list((attribution_details or {}).get(code, []))
+    )
+    if attribution_details:
+        enriched["daily_attribution"] = enriched["code"].astype(str).str.zfill(6).map(
+            lambda code: [
+                str(item.get("label", ""))
+                for item in attribution_details.get(code, [])
+                if str(item.get("label", ""))
+            ]
         )
     enriched["anomaly_badge"] = ""
     if anomaly_badges:
@@ -236,10 +292,23 @@ def build_home_relay_payload(
         "trade_date": trade_date,
         "filters": filters,
         "read_only": True,
-        "source_tables": ["daily_summary", "zt_pool", "prev_zt_pool", "tier_promotions", "zb_pool", "dt_pool"],
+        "source_tables": [
+            "daily_summary",
+            "zt_pool",
+            "zt_daily_attributions",
+            "prev_zt_pool",
+            "tier_promotions",
+            "zb_pool",
+            "dt_pool",
+        ],
+        "write_capabilities": {"attribution_correction": True},
     }
     data = day_data if isinstance(day_data, Mapping) else {}
-    daily_attribution = _attribution_map(data.get("daily_attribution"))
+    attribution_source = data.get("daily_attributions", data.get("daily_attribution"))
+    daily_attribution = _attribution_map(attribution_source)
+    attribution_details = _attribution_details_map(attribution_source)
+    if not daily_attribution:
+        daily_attribution = _attribution_map(data.get("daily_attribution"))
     summary = data.get("summary")
     if not isinstance(summary, Mapping) or summary.get("trade_date") != trade_date:
         return base | {
@@ -249,7 +318,9 @@ def build_home_relay_payload(
             "relay": {"funnel": [], "ladder": [], "first_board": [], "risk": {"broken_high": [], "limit_up_failed": [], "limit_down": []}},
         }
 
-    zt_frame = _add_display_fields(_frame(data.get("zt_pool")), anomaly_badges, daily_attribution)
+    zt_frame = _add_display_fields(
+        _frame(data.get("zt_pool")), anomaly_badges, daily_attribution, attribution_details
+    )
     filtered = _apply_filters(
         zt_frame,
         concept=filters["concept"],
@@ -268,6 +339,9 @@ def build_home_relay_payload(
         broken["concept_tags"] = [[] for _ in range(len(broken))]
         broken["daily_attribution"] = broken["code"].astype(str).str.zfill(6).map(
             lambda code: list(daily_attribution.get(code, []))
+        )
+        broken["daily_attribution_evidence"] = broken["code"].astype(str).str.zfill(6).map(
+            lambda code: list(attribution_details.get(code, []))
         )
 
     zb = _frame(data.get("zb_pool"))
@@ -358,6 +432,11 @@ def load_day_data_readonly(
             "tier_promotions": _read_only_frame(
                 conn,
                 "SELECT * FROM tier_promotions WHERE trade_date = ? ORDER BY from_tier ASC",
+                trade_date,
+            ),
+            "daily_attributions": _read_only_frame(
+                conn,
+                "SELECT * FROM zt_daily_attributions WHERE trade_date = ? ORDER BY code, rowid",
                 trade_date,
             ),
         }

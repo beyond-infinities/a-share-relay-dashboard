@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 import duckdb
 
-SQLITE_SCHEMA_VERSION = 2
+SQLITE_SCHEMA_VERSION = 4
 DUCKDB_SCHEMA_VERSION = 1
 SQLITE_BACKUP_KEEP = 3
 
@@ -183,6 +183,42 @@ def _sqlite_m2_daily_attribution(conn: sqlite3.Connection) -> None:
     )
 
 
+def _sqlite_m3_daily_attribution_records(conn: sqlite3.Connection) -> None:
+    """V3 Class-A table for source evidence, AI drafts, and scoped user corrections."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS zt_daily_attributions (
+            trade_date TEXT NOT NULL,
+            code TEXT NOT NULL,
+            topic TEXT NOT NULL DEFAULT '',
+            raw_reason TEXT NOT NULL DEFAULT '',
+            source_name TEXT NOT NULL DEFAULT '',
+            source_ref TEXT NOT NULL DEFAULT '',
+            source_time TEXT NOT NULL DEFAULT '',
+            evidence_time TEXT NOT NULL DEFAULT '',
+            source_status TEXT NOT NULL DEFAULT 'pending',
+            ai_judgment TEXT NOT NULL DEFAULT '',
+            user_correction TEXT NOT NULL DEFAULT '',
+            correction_history_json TEXT NOT NULL DEFAULT '[]',
+            corrected_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (trade_date, code, topic)
+        );
+        CREATE INDEX IF NOT EXISTS idx_zt_daily_attr_date ON zt_daily_attributions(trade_date);
+        CREATE INDEX IF NOT EXISTS idx_zt_daily_attr_code ON zt_daily_attributions(trade_date, code);
+        """
+    )
+
+
+def _sqlite_m4_daily_attribution_event_time(conn: sqlite3.Connection) -> None:
+    """V4 Class-A field for rejecting late messages as same-day causal evidence."""
+    ensure_sqlite_columns(
+        conn,
+        "zt_daily_attributions",
+        {"limit_up_time": "TEXT NOT NULL DEFAULT ''"},
+    )
+
+
 SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -197,6 +233,20 @@ SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
         compat_class="A",
         notes="Keep optional same-day limit-up reason evidence without changing existing rows",
         apply_fn=_sqlite_m2_daily_attribution,
+    ),
+    MigrationStep(
+        version=3,
+        name="daily_attribution_v3_evidence_corrections",
+        compat_class="A",
+        notes="Store source provenance, AI drafts, and per-day per-stock topic corrections separately from raw行情",
+        apply_fn=_sqlite_m3_daily_attribution_records,
+    ),
+    MigrationStep(
+        version=4,
+        name="daily_attribution_v4_event_time_guard",
+        compat_class="A",
+        notes="Record limit-up event time so later messages cannot become same-day causal evidence",
+        apply_fn=_sqlite_m4_daily_attribution_event_time,
     ),
 )
 

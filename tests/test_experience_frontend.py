@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
+from http.client import HTTPConnection
 
 import pandas as pd
 import duckdb
@@ -124,3 +126,28 @@ def test_concept_labels_are_read_only_and_overlap(tmp_path: Path):
     assert payload["status"] == "ready"
     assert payload["relay"]["ladder"][0]["concept_tags"] == ["算力", "机器人"]
     assert history.stat().st_mtime_ns == before
+
+
+def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Path):
+    db = tmp_path / "market.db"
+    _seed_db(db)
+    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        body = json.dumps(
+            {"trade_date": "20261219", "code": "600001", "topic": "算力扩散", "correction": "AI服务器"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        conn.request("POST", "/api/attribution-corrections", body=body, headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        conn.close()
+        assert response.status == 200 and payload["ok"] is True
+        refreshed = build_api_payload("date=20261219&min_lianban=2", db)
+        assert refreshed["relay"]["ladder"][0]["daily_attribution"][0] == "AI服务器"
+        assert "notes" not in refreshed["home"]
+    finally:
+        server.shutdown()
+        server.server_close()
