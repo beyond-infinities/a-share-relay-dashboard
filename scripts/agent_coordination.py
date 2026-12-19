@@ -267,6 +267,567 @@ def request_item(key):
     row["ticket"] = digest((digest(raw) + digest(data)).encode())
     return row, journal
 
+# D13-3 sequence state is private and durable.  Request receipts remain the
+# source of truth for each close and claim.  This record only preserves order,
+# ticket snapshots and one-shot delivery reservations across restarts.
+SEQUENCE_FILE = "inbox-sequence.json"
+SEQUENCE_NOTICE = ("工程收件箱事件查收。提示本身不授权。请先按项目约定核对身份、工作树、登记和最新收件箱。"
+                   "仅按已确认的需求顺序关闭当前验收项并领取下一项。收到恢复警告或状态不明时先核对回执，禁止重发。")
+SEQUENCE_OUTCOMES = ("reserved", "queued", "queued_resume_failed", "failed", "unknown", "cancelled")
+
+
+def _sequence_digest(kind, key):
+    """Return a stable opaque identifier for one sequence edge."""
+    return digest(f"D13-3:{kind}:{key}".encode())
+
+def _sequence_load():
+    raw = file(SEQUENCE_FILE).read_bytes(); obj = json.loads(raw)
+    require(isinstance(obj, dict) and obj.get("version") == 1 and raw == encode(obj), "invalid sequence binding")
+    return obj
+
+def _sequence_save(obj):
+    save(SEQUENCE_FILE, encode(obj))
+
+def _sequence_validate(record, *, require_owner=True):
+    require(record.get("notice") == digest(SEQUENCE_NOTICE.encode()), "sequence notice changed")
+    info = status(); state = info.get("state")
+    require(not info["corrupt"] and state and info["revision"] == record["revision"], "sequence registration changed")
+    require(all(state[k] == v for k, v in record["baseline"].items()) and state["owner"] == record["owner"], "sequence owner changed")
+    require(isinstance(record.get("thread"), str)
+            and record["thread"] == record["owner"],
+            "sequence thread changed")
+    if require_owner:
+        require(session() == state["owner"], "sequence receiver changed")
+    order = record.get("order"); auth = record.get("authorizations"); deliveries = record.get("deliveries")
+    require(isinstance(order, list) and order and all(flow.valid_id(k) for k in order), "invalid sequence order")
+    require(type(record.get("cursor")) is int and 0 <= record["cursor"] <= len(order), "invalid sequence cursor")
+    require(isinstance(auth, dict) and set(auth) == set(order) and isinstance(deliveries, dict), "invalid sequence records")
+    for key in order:
+        row, journal = request_item(key); expected = auth[key]
+        require(expected["target"] == row["plan"]["target"] and expected["role"] == row["role"], "sequence target changed")
+        if row["receipt"]["status"] == "ready": require(row["ticket"] == expected["ticket"], "sequence ticket changed")
+        require(isinstance(journal.get("events"), list), "invalid sequence history")
+    for key, item in deliveries.items():
+        require(flow.valid_id(key), "invalid sequence delivery key")
+        require(item.get("outcome") in SEQUENCE_OUTCOMES, "invalid sequence delivery")
+        require(item.get("taskId") == key and flow.valid_id(item.get("taskId")),
+                "invalid sequence delivery task")
+        require(re.fullmatch(r"[a-f0-9]{64}", item.get("dispatchId", "")),
+                "invalid sequence delivery dispatch")
+        require(re.fullmatch(r"[a-f0-9]{64}", item.get("messageId", "")),
+                "invalid sequence delivery message")
+        require(item.get("threadId") == record["thread"], "invalid sequence delivery thread")
+        require(isinstance(item.get("ticket"), str) and item["ticket"],
+                "invalid sequence delivery ticket")
+        require(item.get("revision") == record["revision"], "invalid sequence delivery revision")
+    for field in ("taskId", "ticket", "threadId", "revision"):
+        require(field in record, "invalid sequence controller binding")
+    require(record["taskId"] == record["controller"] and flow.valid_id(record["taskId"]),
+            "invalid sequence controller task")
+    require(record["ticket"] == record["controller_ticket"] and record["ticket"],
+            "invalid sequence controller ticket")
+    require(record["threadId"] == record["thread"], "invalid sequence controller thread")
+    return state
+
+def _sequence_order(row):
+    order = [row["id"]]
+    for key in row["plan"].get("related", []):
+        if key in order: continue
+        related, journal = request_item(key)
+        stage = related["receipt"]["status"]
+        # Related history includes completed prerequisites such as D13-2.
+        # They remain evidence in the request journal and are skipped. Only a
+        # currently ready, explicitly user-authorized item enters the future
+        # sequence. Any other state is left for a human to inspect.
+        if stage == "done":
+            continue
+        require(stage == "ready" and journal["events"][-1]["status"] == "ready"
+                and journal["events"][-1].get("by_user") is True,
+                "next sequence item is not user-authorized")
+        order.append(key)
+    return order
+
+def _sequence_arm(result, args):
+    if result.get("status") != "active" or not result.get("id"): return None
+    row, _ = request_item(result["id"])
+    if row["plan"].get("target") != "D13-3" or file(SEQUENCE_FILE).exists(): return None
+    require(row["receipt"]["status"] in ("active", "verify"), "D13-3 must be active or verify")
+    with exclusive():
+        require(not file(SEQUENCE_FILE).exists(), "sequence already armed"); state = owner(args)
+        row, _ = request_item(result["id"]); require(row["receipt"]["status"] in ("active", "verify") and row["ticket"] == result["ticket"], "sequence controller changed")
+        order = _sequence_order(row); auth = {}
+        for key in order:
+            item, _ = request_item(key); auth[key] = dict(ticket=item["ticket"], target=item["plan"]["target"], role=item["role"])
+        revision = status()["revision"]
+        receiver = state["owner"]
+        record = dict(version=1, owner=state["owner"], thread=receiver,
+                      threadId=receiver, revision=revision,
+                      baseline=baseline(), root=digest(os.fsencode(ROOT.resolve())),
+                      controller=result["id"], taskId=result["id"],
+                      controller_ticket=result["ticket"], ticket=result["ticket"],
+                      dispatchId=_sequence_digest("dispatch", result["id"]),
+                      messageId=_sequence_digest("message", result["id"]),
+                      order=order, cursor=0, authorizations=auth, deliveries={},
+                      notice=digest(SEQUENCE_NOTICE.encode()), created=now())
+        _sequence_validate(record); _sequence_save(record); require(_sequence_load() == record, "sequence binding readback failed")
+    return record
+
+
+def _sequence_arm_existing(args):
+    """Bind an already-active D13-3 once after a handoff, without a new reply."""
+    require(not file(SEQUENCE_FILE).exists(), "sequence already armed")
+    matches = []
+    for path in sorted((ROOT / LOCAL).glob("*.request.json")):
+        key = path.name.split(".")[0]
+        if not flow.valid_id(key):
+            continue
+        try:
+            row, _ = request_item(key)
+        except (Denied, KeyError, OSError, ValueError):
+            continue
+        if row["receipt"]["status"] in ("active", "verify") and row["plan"].get("target") == "D13-3":
+            matches.append(row)
+    require(len(matches) == 1, "one active D13-3 is required")
+    row = matches[0]
+    result = {"id": row["id"], "ticket": row["ticket"], "status": "active"}
+    return _sequence_arm(result, args)
+
+
+def _sequence_bind_existing(args):
+    """Repair a missing handoff binding without changing any request receipt."""
+    require(session(), "session required")
+    owner(args)
+    return _sequence_arm_existing(args)
+
+def _sequence_send(executable, thread):
+    result = subprocess.run([executable, "queue", "--thread", thread, "--message", SEQUENCE_NOTICE, "--resume"], cwd=ROOT, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    from scripts.inbox_trial import classify
+    return classify(result, thread)
+
+def _sequence_after_save(args, result):
+    if args.command != "verdict" or args.role != "product" or not file(SEQUENCE_FILE).exists(): return None
+    with exclusive():
+        record = _sequence_load(); _sequence_validate(record, require_owner=False)
+        if record["cursor"] >= len(record["order"]): return None
+        key = record["order"][record["cursor"]]; row, _ = request_item(key)
+        if key != result["id"] or result["status"] != "accepted": return None
+        require(row["receipt"]["status"] == "accepted" and row["ticket"] == result["ticket"], "sequence acceptance changed")
+        if key in record["deliveries"]: return "already_reserved"
+        from scripts.inbox_trial import _cli
+        executable = _cli()
+        record["deliveries"][key] = dict(
+            taskId=key, dispatchId=_sequence_digest("dispatch", key),
+            messageId=_sequence_digest("message", key), threadId=record["thread"],
+            ticket=result["ticket"], revision=record["revision"],
+            outcome="reserved", updated=now())
+        _sequence_save(record)
+    outcome = "cancelled"
+    try:
+        with exclusive(): _sequence_validate(_sequence_load(), require_owner=False)
+        outcome = "unknown"; outcome = _sequence_send(executable, record["thread"])
+    except (Denied, KeyError, OSError, ValueError, subprocess.SubprocessError): pass
+    with exclusive():
+        record = _sequence_load(); require(record["deliveries"].get(key, {}).get("outcome") == "reserved", "delivery already resolved")
+        record["deliveries"][key].update(outcome=outcome, updated=now()); _sequence_save(record)
+    return outcome
+
+def _sequence_claim_next(record):
+    while record["cursor"] < len(record["order"]):
+        key = record["order"][record["cursor"]]; row, _ = request_item(key)
+        if row["receipt"]["status"] == "done": record["cursor"] += 1; continue
+        if row["receipt"]["status"] != "ready": return None
+        require(row["ticket"] == record["authorizations"][key]["ticket"], "next item ticket changed")
+        args = parser().parse_args(["reply", key, "active", "自动接续已确认排期项", "--expect", status()["revision"], "--ticket", row["ticket"]])
+        return update_request(args)
+    return None
+
+def _sequence_receive(args):
+    with exclusive():
+        record = _sequence_load(); _sequence_validate(record)
+        require(record["thread"] == session(), "sequence receiver changed")
+        require(record["cursor"] < len(record["order"]), "sequence is complete"); key = record["order"][record["cursor"]]; row, _ = request_item(key)
+        notice = record["deliveries"].get(key); require(key == args.current and row["ticket"] == args.ticket and row["receipt"]["status"] == "accepted" and notice and notice["ticket"] == args.ticket and (args.manual or notice["outcome"] not in ("cancelled", "failed")), "acceptance receipt changed")
+        done = parser().parse_args(["reply", key, "done", "用户验收回执已核对，按序接续", "--expect", args.expect, "--ticket", args.ticket]); closed = update_request(done)
+        record["cursor"] += 1; next_result = _sequence_claim_next(record); _sequence_save(record)
+        return dict(closed, action="closed", next=next_result)
+
+def _sequence_status():
+    if not file(SEQUENCE_FILE).exists(): return {"bound": False}
+    record = _sequence_load(); _sequence_validate(record); current = record["order"][record["cursor"]] if record["cursor"] < len(record["order"]) else None
+    return dict(bound=True, current=current, cursor=record["cursor"], order=record["order"],
+                controller=dict(taskId=record["taskId"], dispatchId=record["dispatchId"],
+                                messageId=record["messageId"], threadId=record["threadId"],
+                                ticket=record["ticket"], revision=record["revision"]),
+                delivery={k: v["outcome"] for k, v in record["deliveries"].items()},
+                deliveries=record["deliveries"])
+
+
+# D13-3-pre runtime ledger.  This is deliberately separate from request
+# receipts and sequence notifications.  It records observations made by the
+# local runner, never executes a worker, and never infers that an unknown
+# process is safe to take over.
+RUNTIME_FILE = "runtime-ledger.json"
+RUNTIME_OUTCOMES = ("reserved", "starting", "started", "queued", "completed", "failed", "unknown")
+RUNTIME_MESSAGES = ("reserved", "queued", "delivered", "failed", "unknown")
+RUNTIME_PROCESSES = ("unknown", "starting", "alive", "exited", "lost")
+RUNTIME_REQUESTS = ("pending", "ready", "active", "verify", "accepted", "done", "blocked")
+
+
+def _runtime_transition(kind, current, target):
+    allowed = {
+        "request": {"pending": {"ready", "active", "blocked"},
+                    "ready": {"active", "blocked"},
+                    "active": {"verify", "blocked"},
+                    "verify": {"active", "accepted", "blocked"},
+                    "accepted": {"done", "blocked"},
+                    "done": set(), "blocked": set()},
+        "dispatch": {"reserved": {"starting", "started", "failed", "unknown"},
+                      "starting": {"started", "failed", "unknown"},
+                      "started": {"completed", "failed", "unknown"},
+                      "failed": {"resume_ready"}, "resume_ready": {"started"},
+                      "completed": set(), "unknown": set()},
+        "message": {"reserved": {"queued", "failed", "unknown"},
+                     "queued": {"delivered", "failed", "unknown"},
+                     "failed": {"unknown"}, "delivered": set(), "unknown": set()},
+        "process": {"unknown": {"starting", "alive", "exited", "lost"},
+                     "starting": {"alive", "exited", "lost"},
+                     "alive": {"alive", "exited", "lost"},
+                     "exited": set(), "lost": set()},
+    }
+    require(target == current or target in allowed[kind].get(current, set()),
+            f"invalid runtime {kind} transition")
+
+
+def _runtime_empty():
+    return {"version": 1, "revision": 0, "updated": now(), "requests": {},
+            "tasks": {}, "dispatches": {}, "messages": {}, "processes": {}, "events": {}}
+
+
+def _runtime_read():
+    try:
+        raw = file(RUNTIME_FILE).read_bytes()
+    except FileNotFoundError:
+        return _runtime_empty()
+    try:
+        obj = json.loads(raw)
+        require(isinstance(obj, dict) and obj.get("version") == 1
+                and raw == encode(obj), "invalid runtime ledger")
+        require(type(obj.get("revision")) is int and obj["revision"] >= 0,
+                "invalid runtime revision")
+        for name in ("requests", "tasks", "dispatches", "messages", "processes"):
+            require(isinstance(obj.get(name), dict), "invalid runtime records")
+        obj.setdefault("events", {})
+        require(isinstance(obj["events"], dict), "invalid runtime events")
+        for task in obj["tasks"].values():
+            task.setdefault("attempts", [])
+            if not task["attempts"]:
+                task["attempts"].append({"attemptId": "attempt-1", "dispatchId": task["dispatchId"],
+                                         "messageId": task["messageId"], "threadId": task["threadId"],
+                                         "state": obj["dispatches"].get(task["dispatchId"], {}).get("state", "reserved"),
+                                         "created": task.get("created", obj.get("updated", now())),
+                                         "updated": task.get("updated", obj.get("updated", now()))})
+            task.setdefault("currentAttemptId", task["attempts"][-1]["attemptId"])
+            task.setdefault("lateEvents", [])
+    except (json.JSONDecodeError, TypeError, KeyError):
+        raise Denied("invalid runtime ledger") from None
+    return obj
+
+
+def _runtime_check_ids(record):
+    for task_id, task in record["tasks"].items():
+        _runtime_id(task_id, "taskId")
+        require(task.get("dispatchId") in record["dispatches"], "missing runtime dispatch")
+        require(task.get("messageId") in record["messages"], "missing runtime message")
+        require(task.get("threadId") in record["processes"], "missing runtime process")
+
+
+def _runtime_save(record, expected):
+    require(record["revision"] == expected, "runtime CAS revision changed")
+    record = dict(record, revision=expected + 1, updated=now())
+    save(RUNTIME_FILE, encode(record))
+    reread = _runtime_read()
+    require(reread == record, "runtime ledger readback failed")
+    return record
+
+
+def _runtime_cas(args, record):
+    expected = getattr(args, "cas", None)
+    require(expected is not None, "runtime CAS token required")
+    if expected == "empty":
+        expected = "0"
+    require(str(record["revision"]) == str(expected), "runtime CAS revision changed")
+    return record["revision"]
+
+
+def _runtime_id(value, label):
+    require(isinstance(value, str) and value.strip() and len(value) <= 128,
+            f"invalid runtime {label}")
+    require(re.fullmatch(r"[A-Za-z0-9._:-]+", value) is not None,
+            f"invalid runtime {label}")
+    return value
+
+
+def _runtime_summary(record, task_id):
+    task = record["tasks"].get(task_id)
+    require(task is not None, "unknown runtime task")
+    attempt_id = task.get("currentAttemptId")
+    attempt = next((item for item in task.get("attempts", [])
+                    if item.get("attemptId") == attempt_id), None)
+    dispatch = record["dispatches"].get(task["dispatchId"])
+    message = record["messages"].get(task["messageId"])
+    process = record["processes"].get(task["threadId"])
+    request = record["requests"].get(task["taskId"])
+    require(dispatch and message and process and request, "incomplete runtime ledger")
+    return {"taskId": task["taskId"], "attemptId": attempt_id,
+            "dispatchId": task["dispatchId"],
+            "messageId": task["messageId"], "threadId": task["threadId"],
+            "requestState": request["state"], "dispatchState": dispatch["state"],
+            "messageState": message["state"], "processState": process["state"],
+            "attemptState": attempt.get("state") if attempt else None,
+            "lastHeartbeat": process.get("lastHeartbeat"),
+            "error": task.get("error") or dispatch.get("error") or message.get("error")
+            or process.get("error")}
+
+
+def _runtime_owner_guard():
+    info = status()
+    state = info.get("state")
+    require(not info["corrupt"] and state and session() == state.get("owner"),
+            "runtime write requires current engineer")
+    require(all(state[k] == v for k, v in baseline().items()),
+            "runtime baseline changed")
+
+
+def _runtime_event_identity(args, record):
+    task = record["tasks"].get(args.task_id)
+    require(task is not None, "unknown runtime task")
+    attempt_id = args.attempt_id or task["currentAttemptId"]
+    event_id = _runtime_id(args.event_id or f"{args.kind}:{args.task_id}:{args.state}:{attempt_id}", "eventId")
+    event_key = _runtime_id(args.event_key or event_id, "eventKey")
+    matches = [item for item in record["events"].values()
+               if item.get("eventId") == event_id or item.get("eventKey") == event_key]
+    for item in matches:
+        same = (item.get("taskId") == args.task_id
+                and item.get("attemptId") == attempt_id
+                and item.get("kind") == args.kind
+                and item.get("state") == args.state
+                and item.get("eventKey") == event_key)
+        require(same, "runtime event identity conflict")
+    return task, attempt_id, event_id, event_key, bool(matches)
+
+
+def _runtime_validate(record):
+    for task_id, task in record["tasks"].items():
+        require(task_id == task.get("taskId"), "runtime task id mismatch")
+        for field in ("dispatchId", "messageId", "threadId"):
+            _runtime_id(task.get(field), field)
+        require(task["dispatchId"] in record["dispatches"], "missing runtime dispatch")
+        require(task["messageId"] in record["messages"], "missing runtime message")
+        require(task["threadId"] in record["processes"], "missing runtime process")
+        require(task_id in record["requests"], "missing runtime request state")
+        attempts = task.get("attempts", [])
+        require(isinstance(attempts, list) and attempts, "missing runtime attempts")
+        attempt_ids = set()
+        for attempt in attempts:
+            attempt_id = _runtime_id(attempt.get("attemptId"), "attemptId")
+            require(attempt_id not in attempt_ids, "duplicate runtime attempt")
+            attempt_ids.add(attempt_id)
+            for field, bucket in (("dispatchId", "dispatches"), ("messageId", "messages"),
+                                  ("threadId", "processes")):
+                _runtime_id(attempt.get(field), field)
+                require(attempt[field] in record[bucket], "missing runtime attempt record")
+        require(task.get("currentAttemptId") in attempt_ids, "invalid current runtime attempt")
+    for key, item in record["dispatches"].items():
+        require(key == item.get("dispatchId") and item.get("state") in RUNTIME_OUTCOMES,
+                "invalid runtime dispatch")
+    for key, item in record["messages"].items():
+        require(key == item.get("messageId") and item.get("state") in RUNTIME_MESSAGES,
+                "invalid runtime message")
+    for key, item in record["processes"].items():
+        require(key == item.get("threadId") and item.get("state") in RUNTIME_PROCESSES,
+                "invalid runtime process")
+    for key, item in record["requests"].items():
+        require(key == item.get("taskId") and item.get("state") in RUNTIME_REQUESTS,
+                "invalid runtime request")
+    for key, item in record["events"].items():
+        require(key == item.get("eventId") and item.get("kind") in ("request", "dispatch", "message", "process"),
+                "invalid runtime event")
+
+
+def _runtime_create(args):
+    _runtime_owner_guard()
+    with exclusive():
+        _runtime_owner_guard()
+        record = _runtime_read()
+        expected = _runtime_cas(args, record)
+        task_id = _runtime_id(args.task_id, "taskId")
+        dispatch_id = _runtime_id(args.dispatch_id or uuid.uuid4().hex, "dispatchId")
+        message_id = _runtime_id(args.message_id or uuid.uuid4().hex, "messageId")
+        thread_id = _runtime_id(args.thread_id or session(), "threadId")
+        attempt_id = _runtime_id("attempt-1", "attemptId")
+        require(task_id not in record["tasks"], "duplicate runtime task")
+        require(dispatch_id not in record["dispatches"], "duplicate runtime dispatch")
+        require(message_id not in record["messages"], "duplicate runtime message")
+        require(thread_id not in record["processes"], "duplicate runtime process")
+        timestamp = now()
+        record["requests"][task_id] = {"taskId": task_id, "state": args.request_state,
+                                       "updated": timestamp}
+        record["tasks"][task_id] = {"taskId": task_id, "dispatchId": dispatch_id,
+                                    "messageId": message_id, "threadId": thread_id,
+                                    "created": timestamp, "updated": timestamp, "error": args.error,
+                                    "currentAttemptId": attempt_id, "attempts": [{
+                                        "attemptId": attempt_id, "dispatchId": dispatch_id,
+                                        "messageId": message_id, "threadId": thread_id,
+                                        "state": "reserved", "created": timestamp,
+                                        "updated": timestamp}], "lateEvents": []}
+        record["dispatches"][dispatch_id] = {"dispatchId": dispatch_id, "taskId": task_id,
+                                              "state": "reserved", "attempt": 1,
+                                              "created": timestamp, "updated": timestamp,
+                                              "error": args.error}
+        record["messages"][message_id] = {"messageId": message_id, "taskId": task_id,
+                                           "dispatchId": dispatch_id, "state": "reserved",
+                                           "created": timestamp, "updated": timestamp,
+                                           "error": args.error}
+        record["processes"][thread_id] = {"threadId": thread_id, "taskId": task_id,
+                                           "dispatchId": dispatch_id, "state": "unknown",
+                                           "lastHeartbeat": None, "created": timestamp,
+                                           "updated": timestamp, "error": args.error}
+        record["events"][f"create:{task_id}"] = {"eventId": f"create:{task_id}",
+                                                  "taskId": task_id, "kind": "dispatch",
+                                                  "attemptId": attempt_id, "eventKey": f"create:{task_id}",
+                                                  "state": "reserved", "updated": timestamp}
+        _runtime_validate(record)
+        record = _runtime_save(record, expected)
+        return _runtime_summary(record, task_id) | {"revision": record["revision"]}
+
+
+def _runtime_event(args):
+    _runtime_owner_guard()
+    with exclusive():
+        _runtime_owner_guard()
+        record = _runtime_read()
+        task, attempt_id, event_id, event_key, duplicate = _runtime_event_identity(args, record)
+        if duplicate:
+            return _runtime_summary(record, args.task_id) | {"revision": record["revision"],
+                                                              "result": "duplicate", "eventId": event_id}
+        expected = _runtime_cas(args, record)
+        summary = _runtime_summary(record, args.task_id)
+        attempt = next((item for item in task["attempts"] if item["attemptId"] == attempt_id), None)
+        require(attempt is not None, "unknown runtime attempt")
+        if attempt_id != task["currentAttemptId"]:
+            timestamp = now()
+            task.setdefault("lateEvents", []).append({"eventId": event_id, "attemptId": attempt_id,
+                                                       "kind": args.kind, "state": args.state,
+                                                       "status": "late", "eventKey": event_key,
+                                                       "updated": timestamp})
+            record["events"][event_id] = {"eventId": event_id, "taskId": args.task_id,
+                                          "attemptId": attempt_id, "eventKey": event_key,
+                                          "kind": args.kind, "state": args.state, "status": "late",
+                                          "updated": timestamp}
+            _runtime_validate(record)
+            record = _runtime_save(record, expected)
+            return _runtime_summary(record, args.task_id) | {"revision": record["revision"],
+                                                              "result": "late", "eventId": event_id}
+        require(attempt["dispatchId"] == task["dispatchId"] and attempt["messageId"] == task["messageId"]
+                and attempt["threadId"] == task["threadId"], "runtime attempt does not match current")
+        timestamp = now()
+        if args.kind == "dispatch":
+            item = record["dispatches"][task["dispatchId"]]
+            require(args.state in RUNTIME_OUTCOMES, "invalid dispatch state")
+        elif args.kind == "message":
+            item = record["messages"][task["messageId"]]
+            require(args.state in RUNTIME_MESSAGES, "invalid message state")
+        elif args.kind == "process":
+            item = record["processes"][task["threadId"]]
+            require(args.state in RUNTIME_PROCESSES, "invalid process state")
+        else:
+            item = record["requests"][task["taskId"]]
+            require(args.state in RUNTIME_REQUESTS, "invalid request state")
+        _runtime_transition(args.kind, item["state"], args.state)
+        item["state"] = args.state; item["updated"] = timestamp
+        attempt["state"] = args.state
+        attempt["updated"] = timestamp
+        if args.error is not None:
+            item["error"] = args.error
+            task["error"] = args.error
+        if args.kind == "process" and args.heartbeat:
+            item["lastHeartbeat"] = args.heartbeat
+        if args.kind == "process" and args.state in ("alive", "starting"):
+            task["updated"] = timestamp
+        record["events"][event_id] = {"eventId": event_id, "taskId": args.task_id,
+                                      "attemptId": attempt_id, "eventKey": event_key,
+                                      "kind": args.kind, "state": args.state, "status": "recorded",
+                                      "updated": timestamp}
+        _runtime_validate(record)
+        record = _runtime_save(record, expected)
+        return _runtime_summary(record, args.task_id) | {"revision": record["revision"]}
+
+
+def _runtime_reconcile(task_id):
+    record = _runtime_read()
+    _runtime_validate(record)
+    summary = _runtime_summary(record, task_id)
+    dispatch_safe = summary["dispatchState"] == "failed"
+    process_safe = summary["processState"] in ("starting", "exited")
+    message_safe = summary["messageState"] in ("reserved", "failed")
+    blocked = (summary["processState"] in ("unknown", "lost")
+               or summary["dispatchState"] == "unknown"
+               or summary["messageState"] == "unknown"
+               or summary["messageState"] in ("queued", "delivered")
+               or summary["requestState"] in ("accepted", "done"))
+    return summary | {"revision": record["revision"], "safeToResume": bool(dispatch_safe and process_safe
+                                                                       and message_safe and not blocked),
+                      "automaticTakeover": False,
+                      "action": "manual_review" if blocked else ("resume_ready" if dispatch_safe else "observe")}
+
+
+def _runtime_resume(args):
+    _runtime_owner_guard()
+    with exclusive():
+        _runtime_owner_guard()
+        record = _runtime_read(); expected = _runtime_cas(args, record)
+        result = _runtime_reconcile(args.task_id)
+        require(result["revision"] == expected, "runtime CAS revision changed")
+        require(result["safeToResume"], "runtime resume requires known safe state")
+        task = record["tasks"][args.task_id]
+        old_attempt = next(item for item in task["attempts"]
+                           if item["attemptId"] == task["currentAttemptId"])
+        next_number = len(task["attempts"]) + 1
+        attempt_id = _runtime_id(f"attempt-{next_number}", "attemptId")
+        dispatch_id = _runtime_id(f"{task['dispatchId']}-r{next_number}", "dispatchId")
+        message_id = _runtime_id(f"{task['messageId']}-r{next_number}", "messageId")
+        thread_id = _runtime_id(f"{task['threadId']}-r{next_number}", "threadId")
+        timestamp = now()
+        record["dispatches"][dispatch_id] = {"dispatchId": dispatch_id, "taskId": args.task_id,
+                                              "attemptId": attempt_id, "state": "starting",
+                                              "attempt": next_number, "created": timestamp,
+                                              "updated": timestamp, "error": None}
+        record["messages"][message_id] = {"messageId": message_id, "taskId": args.task_id,
+                                           "dispatchId": dispatch_id, "attemptId": attempt_id,
+                                           "state": "reserved", "created": timestamp,
+                                           "updated": timestamp, "error": None}
+        record["processes"][thread_id] = {"threadId": thread_id, "taskId": args.task_id,
+                                           "dispatchId": dispatch_id, "attemptId": attempt_id,
+                                           "state": "starting", "lastHeartbeat": None,
+                                           "created": timestamp, "updated": timestamp, "error": None}
+        task["dispatchId"] = dispatch_id; task["messageId"] = message_id; task["threadId"] = thread_id
+        task["currentAttemptId"] = attempt_id
+        task["error"] = None
+        task["attempts"].append({"attemptId": attempt_id, "dispatchId": dispatch_id,
+                                  "messageId": message_id, "threadId": thread_id,
+                                  "state": "starting", "created": timestamp, "updated": timestamp,
+                                  "fromAttemptId": old_attempt["attemptId"]})
+        record["events"][f"resume:{args.task_id}:{attempt_id}"] = {
+            "eventId": f"resume:{args.task_id}:{attempt_id}", "taskId": args.task_id,
+            "attemptId": attempt_id, "eventKey": f"resume:{args.task_id}:{attempt_id}",
+            "kind": "dispatch", "state": "starting", "status": "recorded", "updated": timestamp}
+        _runtime_validate(record)
+        record = _runtime_save(record, expected)
+        return _runtime_summary(record, args.task_id) | {"revision": record["revision"],
+                                                          "executed": False,
+                                                          "automaticTakeover": False,
+                                                          "result": "resumed"}
+
 
 def primary(key, source):
     """Follow duplicate chains without recursive calls or changing a second file."""
@@ -391,6 +952,34 @@ def run(args):
         return {"self": session(), **status()}
     if cmd == "inbox":
         return inbox(args)
+    if cmd == "sequence-status":
+        return _sequence_status()
+    if cmd == "sequence-bind-existing":
+        cfg = write_config()
+        check_location(local_path(LOCAL), cfg)
+        owner(args)
+        try:
+            return {"sequence": {"bound": True, **_sequence_bind_existing(args)}}
+        except (Denied, KeyError, ValueError, OSError) as exc:
+            return {"sequence": {"bound": False,
+                                  "error": f"{type(exc).__name__}: {exc}"}}
+    if cmd == "sequence-receive":
+        return _sequence_receive(args)
+    if cmd == "runtime-status":
+        record = _runtime_read()
+        _runtime_validate(record)
+        if args.task_id:
+            return _runtime_summary(record, args.task_id) | {"revision": record["revision"]}
+        return {"revision": record["revision"], "tasks": [
+            _runtime_summary(record, key) for key in sorted(record["tasks"])]}
+    if cmd == "runtime-reconcile":
+        return _runtime_reconcile(args.task_id)
+    if cmd == "runtime-create":
+        return _runtime_create(args)
+    if cmd == "runtime-event":
+        return _runtime_event(args)
+    if cmd == "runtime-resume":
+        return _runtime_resume(args)
     if cmd == "roles":
         return profiles(args)
     cfg = write_config()
@@ -420,7 +1009,23 @@ def run(args):
         if cmd in ("request", "triage", "confirm", "duplicate", "verdict", "reply"):
             result = update_request(args)
         else:
-            return register(args)
+            result = register(args)
+    if cmd == "plan" and args.task.strip().startswith("D13-3"):
+        try:
+            args.expect = result["revision"]
+            result["sequence"] = {"bound": True, **_sequence_arm_existing(args)}
+        except (Denied, KeyError, ValueError, OSError) as exc:
+            result["sequence"] = {"bound": False,
+                                    "error": f"{type(exc).__name__}: {exc}"}
+    if cmd == "reply" and getattr(args, "status", None) == "active":
+        # D13-3 becomes the durable controller only after its active receipt
+        # is saved.  Fail closed if a related item is no longer user-ready.
+        try:
+            _sequence_arm(result, args)
+        except (Denied, KeyError, ValueError, OSError):
+            # The request itself is already durable.  A missing binding is
+            # recoverable by the engineer, while no extra receipt is guessed.
+            pass
     if (cmd in ("confirm", "verdict") and args.role == "product"
             and result["status"] in ("ready", "accepted")):
         # The receipt is already committed. Notification failures never roll it back.
@@ -429,6 +1034,12 @@ def run(args):
             notice = inbox_events.after_save(args, result)
         except Exception:
             notice = "check_required"
+        try:
+            sequence_notice = _sequence_after_save(args, result)
+            if sequence_notice is not None:
+                notice = sequence_notice if notice is None else {"pilot": notice, "sequence": sequence_notice}
+        except Exception:
+            notice = "check_required" if notice is None else {"pilot": notice, "sequence": "check_required"}
         if notice is not None:
             result["notice"] = notice
     return result
@@ -482,6 +1093,37 @@ def parser():
     roles = sub.add_parser("roles", help="inspect local Codex role files without invoking agents")
     roles.add_argument("name", nargs="?", choices=PROFILES)
     roles.add_argument("--id", help="include only non-narrative request metadata")
+    sub.add_parser("sequence-status")
+    bind = sub.add_parser("sequence-bind-existing", allow_abbrev=False)
+    bind.add_argument("--expect", required=True)
+    seq = sub.add_parser("sequence-receive", allow_abbrev=False)
+    for name in ("expect", "current", "ticket"):
+        seq.add_argument("--" + name, required=True)
+    seq.add_argument("--manual", action="store_true")
+    sub.add_parser("runtime-status").add_argument("--task-id")
+    rec = sub.add_parser("runtime-reconcile", allow_abbrev=False)
+    rec.add_argument("--task-id", required=True)
+    create = sub.add_parser("runtime-create", allow_abbrev=False)
+    create.add_argument("--cas", required=True)
+    create.add_argument("--task-id", required=True)
+    create.add_argument("--request-state", choices=RUNTIME_REQUESTS, default="pending")
+    create.add_argument("--dispatch-id")
+    create.add_argument("--message-id")
+    create.add_argument("--thread-id")
+    create.add_argument("--error")
+    event = sub.add_parser("runtime-event", allow_abbrev=False)
+    event.add_argument("--cas", required=True)
+    event.add_argument("--task-id", required=True)
+    event.add_argument("--kind", choices=("request", "dispatch", "message", "process"), required=True)
+    event.add_argument("--state", required=True)
+    event.add_argument("--event-id")
+    event.add_argument("--event-key")
+    event.add_argument("--attempt-id")
+    event.add_argument("--heartbeat")
+    event.add_argument("--error")
+    resume = sub.add_parser("runtime-resume", allow_abbrev=False)
+    resume.add_argument("--cas", required=True)
+    resume.add_argument("--task-id", required=True)
     for cmd in ("status", "check", "audit",
                 "claim", "plan", "release", "takeover", "reset"):
         p = sub.add_parser(cmd)

@@ -3834,6 +3834,7 @@ def test_discussion_home_and_report_refresh_one_question_at_a_time(readiness_pag
     messages = tick()
     assert "已讨论 1/2" in messages and "a · 已讨论 · 证据待核" in messages
     assert "b · 待讨论" in messages and "分歧保留" in messages and "第一条纪要" in messages
+    assert "当前题　a" in messages and "下一步　继续处理题号 a" in messages
     assert messages.count("未确认") == 3
     save(dict(op="priority", id="b", priority=1))
     assert "第一条纪要" in tick() and "题号 a" in copies[-1]
@@ -3853,6 +3854,13 @@ def test_discussion_home_and_report_refresh_one_question_at_a_time(readiness_pag
     assert "t · 已讨论 · 证据待核" in tick()
     save(dict(op="source", source="checked"))
     assert "t · 已讨论 · 证据待核" in tick() and "核对时的记录" in tick()
+    save(dict(op="stage_end", omissions=["a", "t"], next="a", can_switch=False))
+    assert "阶段收尾检查发现未归位题目：a、t" in tick()
+    assert ui.selectboxes[-1]["value"] == "a"
+    save(dict(op="resolve", id="a", status="deferred", reason="等待补证"))
+    save(dict(op="resolve", id="t", status="deferred", reason="等待补证"))
+    save(dict(op="stage_end", omissions=[], next=None, can_switch=True))
+    assert "可以考虑换会话" in tick()
 
     links.clear()
     save(start(question("a")), earlier)

@@ -19,6 +19,12 @@ TRADE_SOURCES = {
     "checked": "成交资料已核对，以报告列明的范围为准",
 }
 DECISIONS = {"report": "报告定稿", "principles": "修改交易原则", "plan": "采纳次日预案"}
+DISPOSITIONS = {
+    "resolved": "已解决",
+    "deferred": "转待验证",
+    "skipped": "暂不处理",
+    "duplicate": "并入其他问题",
+}
 THREAD = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -32,6 +38,10 @@ class ReviewDiscussion:
     thread: str = ""
     questions: list[dict] = field(default_factory=list)
     decisions: list[dict] = field(default_factory=list)
+    current: str | None = None
+    next_question: str | None = None
+    omissions: list[str] = field(default_factory=list)
+    stage_end: dict | None = None
     events: list[dict] = field(default_factory=list, repr=False)
 
 
@@ -56,7 +66,33 @@ def _add(index: dict, question: dict, thread: str) -> None:
     _require(question["section"] in SECTION_TITLES)
     _text(question["title"])
     _priority(question["priority"])
-    index[key] = dict(question, minutes=[], thread=thread, pending=None)
+    index[key] = dict(question, minutes=[], thread=thread, pending=None, disposition=None, disposition_reason="")
+
+
+def _active(item: dict) -> bool:
+    return item["disposition"] is None
+
+
+def _needs_work(item: dict) -> bool:
+    return _active(item) and (not item["minutes"] or item["pending"])
+
+
+def _omissions(index: dict) -> list[str]:
+    return [key for key, item in index.items() if _needs_work(item)]
+
+
+def _next_question(index: dict, current: str | None) -> str | None:
+    if current and current in index and _needs_work(index[current]):
+        return current
+    for key, item in sorted(index.items(), key=lambda pair: pair[1]["priority"]):
+        if _needs_work(item):
+            return key
+    return None
+
+
+def _refresh_progress(state: ReviewDiscussion, index: dict) -> None:
+    state.omissions = _omissions(index)
+    state.next_question = _next_question(index, state.current)
 
 
 def _replay(events: list[dict], revision: str) -> ReviewDiscussion:
@@ -78,6 +114,13 @@ def _replay(events: list[dict], revision: str) -> ReviewDiscussion:
         elif op == "add":
             _require(change.keys() == {"op", "question"})
             _add(index, change["question"], thread or state.thread)
+            state.stage_end = None
+        elif op == "focus":
+            _require(change.keys() == {"op", "id"})
+            key = change["id"]
+            _require(key is None or (isinstance(key, str) and key in index and _needs_work(index[key])))
+            state.current = key
+            state.stage_end = None
         elif op == "source":
             _require(change.keys() == {"op", "source"} and change["source"] in TRADE_SOURCES)
             state.source = change["source"]
@@ -86,14 +129,17 @@ def _replay(events: list[dict], revision: str) -> ReviewDiscussion:
                 for item in index.values():
                     if item["section"] == "trades" and item["minutes"]:
                         item["pending"] = True
+            state.stage_end = None
         elif op == "confirm":
             _require(change.keys() == {"op", "target", "decision"} and change["target"] in DECISIONS)
             _text(change["decision"])
             state.decisions.append(change)
+            state.stage_end = None
         elif op == "priority":
             _require(change.keys() == {"op", "id", "priority"})
             _priority(change["priority"])
             index[change["id"]]["priority"] = change["priority"]
+            state.stage_end = None
         elif op == "minute":
             _require(change.keys() == {"op", "id", "section", "summary", "disagreement", "pending"})
             item = index[change["id"]]
@@ -106,9 +152,35 @@ def _replay(events: list[dict], revision: str) -> ReviewDiscussion:
             item["minutes"].append(change)
             item["pending"] = change["pending"]
             item["thread"] = thread or item["thread"]
+            state.current = _next_question(index, change["id"])
+            state.stage_end = None
+        elif op == "resolve":
+            _require(change.keys() == {"op", "id", "status", "reason"})
+            key, disposition = change["id"], change["status"]
+            _require(key in index and disposition in DISPOSITIONS)
+            _text(change["reason"])
+            index[key]["disposition"] = disposition
+            index[key]["disposition_reason"] = change["reason"]
+            if state.current == key:
+                state.current = None
+            state.stage_end = None
+        elif op == "stage_end":
+            _require(change.keys() == {"op", "omissions", "next", "can_switch"})
+            expected_omissions = _omissions(index)
+            expected_next = _next_question(index, state.current)
+            _require(change["omissions"] == expected_omissions)
+            _require(change["next"] == expected_next)
+            _require(type(change["can_switch"]) is bool
+                     and change["can_switch"] == (not expected_omissions))
+            state.current = None
+            state.stage_end = dict(omissions=expected_omissions, next=expected_next,
+                                   can_switch=change["can_switch"])
         else:
             raise ValueError("Unknown change")
     state.questions = sorted(index.values(), key=lambda q: q["priority"])
+    _refresh_progress(state, index)
+    if state.stage_end:
+        state.next_question = state.stage_end["next"]
     return state
 
 

@@ -92,6 +92,28 @@ def test_empty_then_append_reorder_continue_and_preserve_minutes(workspace, monk
     assert not list(w.root.glob("*.db"))
 
 
+def test_current_next_disposition_and_stage_end_are_persisted(workspace):
+    w = workspace
+    row = w.run(start(question("a"), question("b", 2)), expect=w.run()["revision"])
+    assert row["current"] is None and row["next"] == "a" and row["omissions"] == ["a", "b"]
+    row = w.run(dict(op="focus", id="a"), expect=row["revision"])
+    assert row["current"] == "a" and row["next"] == "a"
+    row = w.run(minute("a", pending=False), expect=row["revision"])
+    assert row["current"] == "b" and row["next"] == "b" and row["omissions"] == ["b"]
+    row = w.run(dict(op="resolve", id="b", status="deferred", reason="等待补证"),
+                expect=row["revision"])
+    assert row["current"] is None and row["next"] is None and row["omissions"] == []
+    assert row["questions"][1]["disposition"] == "deferred"
+    w.run(dict(op="focus", id="a"), expect=row["revision"], error=True)
+    row = w.run(dict(op="stage_end", omissions=[], next=None, can_switch=True),
+                expect=row["revision"])
+    assert row["stage_end"] == {"omissions": [], "next": None, "can_switch": True}
+    row = w.run(dict(op="add", question=question("c", 3)), expect=row["revision"])
+    assert row["stage_end"] is None and row["next"] == "c" and row["omissions"] == ["c"]
+    w.run(dict(op="stage_end", omissions=[], next=None, can_switch=True),
+          expect=row["revision"], error=True)
+
+
 def test_binding_by_date_section_id_and_draft(workspace):
     w = workspace
     row = w.run(start(question("q"), question("other")), expect=w.run()["revision"])

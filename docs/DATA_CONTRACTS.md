@@ -119,20 +119,23 @@
 
 - 顶层 `schema_version` 为整数 1，`trade_date` 同原稿，`draft` 为原稿原始字节的 SHA-256 小写十六进制，`events` 为按保存顺序排列的非空数组。任一条不合法就隐藏整份讨论。原稿或日期不匹配时禁止移植纪要。
 - 每条记录含 `thread` 和 `change`。前者取自保存会话的 `CODEX_THREAD_ID`，仅保留小写十六进制 8-4-4-4-12 格式，否则写空串。后者是下表的单项动作。题目沿用最近一次有会话标识的该题纪要或建题会话，追加时缺标识回退到起草会话。只在本机生成固定格式的会话链接，不拼接问题或正文。
-- 题目含 `id`（当日唯一的 1–36 位 ASCII 字母、数字、下划线或短横线）、`section`（§3.3 五个正文键之一）、`priority`（正整数，越小越优先，同级按加入顺序）和 `title`。允许同章多题、重名和零题。定位使用日期、原稿指纹、章节与题号，顺序和题名只用于展示。
+- 题目含 `id`（当日唯一的 1–36 位 ASCII 字母、数字、下划线或短横线）、`section`（§3.3 五个正文键之一）、`priority`（正整数，越小越优先，同级按加入顺序）和 `title`。每题还保留 `disposition` 与 `disposition_reason`，前者可为 `resolved`、`deferred`、`skipped` 或 `duplicate`，后者说明临时题的去处。允许同章多题、重名和零题。定位使用日期、原稿指纹、章节与题号，顺序和题名只用于展示。
 
 | `change.op` | 除 `op` 外的字段 | 效果 |
 | --- | --- | --- |
 | `start` | `source, questions` | 只允许第一条，保存起草时按重要程度整理的题目数组，可为空。 |
 | `add` | `question` | 追加用户的临时题，使用新题号。 |
 | `priority` | `id, priority` | 只调整顺序，已有纪要保留。 |
+| `focus` | `id` | 设置当前题，`id` 可为 `null`。最多保留一个当前题，只能指向仍需处理的题。 |
 | `minute` | `id, section, summary, disagreement, pending` | 章节须匹配。逐题追加结论和证据、分歧（可用空串）、证据待核布尔值。拒绝同题连续相同纪要。首条即为已讨论，每条记录保存当时的判断，历史全部保留。 |
 | `source` | `source` | 成交资料退回未核对或仅截图时，已讨论的交易题恢复待核，其他章节不变。恢复已核账来源不能解除待核，须逐题补核并追加新纪要。 |
+| `resolve` | `id, status, reason` | 为题目登记明确去处。临时题必须有去处，`status` 使用 `resolved`、`deferred`、`skipped` 或 `duplicate`，`reason` 保留依据。完成当前题时清除当前题。 |
+| `stage_end` | `omissions, next, can_switch` | 校验收尾时的未归位题、下一步和是否适合换会话。只有 `omissions` 为空且 `can_switch=true` 才显示可换会话。 |
 | `confirm` | `target, decision` | 仅在用户明确确认后单独记录 `report` 定稿、`principles` 修改原则或 `plan` 采纳预案中的一项及适用范围。不会改写原稿、原则文件或个人笔记。 |
 
 成交资料 `source` 分为 `unverified`（未核对）、`screenshot`（仅截图线索）、`checked`（已核对报告列明的范围）。前两种允许继续复盘行情，`trades` 纪要必须待核。缺记录不能认定零成交，委托不能认定成交，成交时间无法证明决策时点。已有资料的可用范围由复盘会话据实标明。
 
-获授权的[复盘父会话](../.agents/skills/relay-discussion/SKILL.md)用 `python -B -m scripts.review_discussion --date YYYYMMDD` 读取，按题接续时加 `--question=ID --draft SHA256` 并核对章节。用等号连接以兼容短横线开头的题号。输出含 `trade_date, draft, revision, status, source, questions, decisions`。题目附 `thread`、历史 `minutes` 数组和当前 `pending`（未讨论为 null，之后由纪要和来源变化共同决定）。首次保存用原稿指纹作为 `revision`，以后用当前讨论文件原始字节的 SHA-256。回执含私人内容，只在本地核对。
+获授权的[复盘父会话](../.agents/skills/relay-discussion/SKILL.md)用 `python -B -m scripts.review_discussion --date YYYYMMDD` 读取，按题接续时加 `--question=ID --draft SHA256` 并核对章节。用等号连接以兼容短横线开头的题号。输出含 `trade_date, draft, revision, status, source, questions, decisions, current, next, omissions, stage_end`。题目附 `thread`、历史 `minutes` 数组、当前 `pending`（未讨论为 null，之后由纪要和来源变化共同决定）以及临时题去处。首次保存用原稿指纹作为 `revision`，以后用当前讨论文件原始字节的 SHA-256。回执含私人内容，只在本地核对。
 
 每题收束即用 `--expect REVISION` 从 UTF-8 标准输入提交一个动作，只有 `confirm` 必须且可以同时传 `--by-user`。命令从主工作树进行路径及角色范围预检，共用本机协作短锁，在同目录写临时文件并刷新，复查版本后原子替换并回读。退出码 0 且回读符合预期才算成功。失败时返回非零和简短错误码，先重读，核对版本、是否已写和内容冲突，不能盲目重试。授权和用户决定由父会话核实，命令行标识不提供身份认证。
 
@@ -180,6 +183,16 @@
 - `status` 只读返回 `controller, pilot, stage, registration_match, caller, transport_match, can_trigger, delivery`。只有原主写或原产品会话可核对，`can_trigger` 表示仍在绑定的待确认状态、CLI 路径匹配且未预留。两个阶段的 `delivery` 为独立结果，缺少记录为 null。发送工具不可用时可继续核对之前的回执。
 - `receive --expect REVISION --pilot ID --ticket CURRENT_TICKET --stage ready|accepted [--manual]` 仅限原主写。在短锁内重核绑定和当前票据，用原有研发回执流转作为唯一领取记录。成功时返回 `id, ticket, status, action, manual`。只有从 `ready` 转 `active` 时返回 `start`，从 `accepted` 转 `done` 只返回 `closed`。人工接续须显式记录，不能绕过身份、授权和状态检查。执行期间由父会话按用户授权核实实际范围。只读查收、入队结果、文件状态均不能代替用户授权或验收。
 
+<a id="harness-controller"></a>
+#### 3.5.3 单会话工程控制器
+
+`python -B -m scripts.harness_orchestrator` 用于已登记工程主写在同一会话内完成需求校验、工程启动、状态查看和送验。它不启动第二个模型，不创建后台进程，也不改变用户验收边界。跨会话通知试点仍按 §3.5.2 单独处理。
+
+- `start --id ID --ticket TICKET --expect REVISION --mode in_session` 先核对当前主写、分支、HEAD、精确路径和 `ready` 票据，再以原子方式保存 `phase=reserved` 意图。随后在 runtime ledger 建立同一需求的 `taskId, dispatchId, messageId, threadId`，依次记录 `dispatch=started`、`message=queued → delivered` 和 `process=alive`，完成后才写入 `reply active` 并将绑定推进到 `phase=active`。同一条未关闭需求重复执行只返回已有运行摘要。存在其他未关闭绑定时拒绝并保留现场。
+- `harness-controller.json` 是 `.agent-local/` 内的私有 v1 记录，保存 `version, requestId, ticket, phase, mode, taskId, dispatchId, messageId, threadId, owner, created, updated`。`phase` 依次为 `reserved / active / verify`。控制器先保存 `reserved` 意图，再推进 runtime 和需求回执。若在任一步中断，下一次 `start` 会依据原意图补齐缺失的 runtime 或回执，无法安全补齐时返回人工恢复。整体使用 UTF-8、规范 JSON、原子替换和协作短锁。上一条需求进入 `done` 后才允许复用绑定文件，旧 runtime 记录继续留在 ledger 中。
+- `status [--id ID]` 只读返回当前需求的 `requestStage, ticket, phase, mode, taskId` 和 runtime 的 `requestState, dispatchState, messageState, processState`。产品或复核会话可查看，不授予写入权限。`verify --id ID --ticket TICKET --expect REVISION --note TEXT` 仅限当前主写，先执行 `audit`，再将需求转为 `verify`，记录 runtime `request=verify, dispatch=completed, process=exited`。送验后的 runtime 或绑定保存失败可按当前 verify ticket 恢复。重复送验只返回已有送验摘要。用户验收后的 ticket 变化仍可在 status 中查看。
+- 任何一步保存失败、票据变化、登记变化或 runtime CAS 冲突都保留已落盘记录并返回错误。命令不自动重试、不自动验收、不自动关闭需求。用户仍需单独记录 `verdict`，主写再按回执关闭。
+
 ### 3.6 项目级 Codex 岗位（公开配置）
 
 仅 `.codex/agents/` 下的 `relay_pm.toml`、`relay_engineer.toml`、`relay_journal.toml`、`relay_sync.toml` 和 `relay_qa.toml` 纳入工程精确路径白名单。文件名与 `name` 一致，`description` 说明用途，`developer_instructions` 约束任务和交接，`features` 仅可关闭能力。不改变主写登记、角色授权、客户端信任或模型。五岗均只读返回给父会话。
@@ -193,7 +206,7 @@
 | 模型名 | 定义位置 | 核心字段与职责 |
 | :--- | :--- | :--- |
 | `ReviewReport` | `src/review_report.py` | `status` 与按 §3.3 顺序排列的 `sections`（标题、正文对）。仅 `ready` 携带正文、原稿指纹 `revision` 和核对后的 `trade_date`。 |
-| `ReviewDiscussion` | `src/review_discussion.py` | §3.3.1 的 `status, revision, draft, trade_date, source, thread, questions, decisions, events`，仅 `ready` 携带讨论内容。 |
+| `ReviewDiscussion` | `src/review_discussion.py` | §3.3.1 的 `status, revision, draft, trade_date, source, thread, questions, decisions, events, current, next_question, omissions, stage_end`，仅 `ready` 携带讨论内容。 |
 | `LocalConfig` | `src/config.py` | `repo_root`, `venv_python`, `data_dir`, `market_db_path`, `history_db_path`, `log_dir`, `forbidden_legacy_paths`, `bypass_proxy`, `git_push_proxy`, `git_safe_directory`, `git_remote_name`, `git_default_branch`, `webhook_url`, `config_file`, `config_loaded` |
 | `SyncResult` | `src/sync.py` | `synced_dates`, `skipped_dates`, `warnings`（盘后 EOD 同步返回） |
 | `HistorySyncReport` | `src/history_sync.py` | `total_stocks`, `synced_stocks`, `skipped_stocks`, `bars_written`, `rebuilt_days`, `errors` |
@@ -296,6 +309,8 @@
 | :--- | :--- | :--- | :--- |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 新增[一次只读试发](INBOX_NOTIFICATION.md)的本机绑定、尝试记录、产品端发送与原主写只读核对命令。日常需求命令不自动投递。 |
+| `v1.16.0-dev` | 2026-12-18 | 工程协作 | 增加[单会话工程控制器](#harness-controller)，在当前已授权主写会话内完成 ready → active → verify 和 runtime 状态回传，取消开发阶段的跨会话等待。 |
+| `v1.16.0-dev` | 2026-12-19 | 复盘讨论 | 逐题讨论增加持久化当前题、下一步、临时题去处和阶段收尾遗漏检查，接续输出可直接恢复进度并提示换会话。 |
 | `v1.16.0-dev` | 2026-12-17 | 复盘讨论 | 增加[逐题讨论文件和读写命令](#review-discussion)、原稿指纹、按日接续与局部刷新。保留原稿 v1、双库和个人笔记写入方式。 |
 | `v1.16.0-dev` | 2026-12-17 | 盘后快同步 | 增加[同预设命令、按日证据与任务跨进程互斥](#quick-sync)。无法核实池日期或超窗时保留原快照，前复权候选按指定日截断。扩展任务参数和步骤指标，双库表结构与日志版本不变。 |
 | `v1.16.0-dev` | 2026-12-16 | 原生岗位 | 登记五份项目级 Agent 配置、角色对应关系与只读需求交接检查。 |

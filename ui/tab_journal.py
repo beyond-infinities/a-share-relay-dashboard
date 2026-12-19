@@ -6,12 +6,15 @@ import streamlit as st
 
 from src.analytics import build_broken_high_boards, generate_daily_brief
 from src.db import update_daily_note
-from src.review_discussion import DECISIONS, TRADE_SOURCES, ReviewDiscussion, load_review_discussion
+from src.review_discussion import (DECISIONS, DISPOSITIONS, TRADE_SOURCES, ReviewDiscussion,
+                                   load_review_discussion)
 from src.review_report import SECTION_TITLES, load_review_report
 from ui.common import fmt_date, render_section_anchor, track_action
 
 
 def _progress(item: dict) -> str:
+    if item["disposition"]:
+        return DISPOSITIONS[item["disposition"]]
     if not item["minutes"]:
         return "待讨论"
     return "已讨论 · 证据待核" if item["pending"] else "已讨论"
@@ -24,6 +27,8 @@ def _render_minutes(item: dict) -> None:
         st.text(f"纪要 {number}{pending}　{minute['summary']}")
         if minute["disagreement"]:
             st.text("分歧　" + minute["disagreement"])
+    if item["disposition_reason"]:
+        st.text("去处　" + item["disposition_reason"])
 
 
 def _render_discussion(day: str, state: ReviewDiscussion, *, home: bool) -> None:
@@ -35,10 +40,23 @@ def _render_discussion(day: str, state: ReviewDiscussion, *, home: bool) -> None
         st.warning("讨论与当前原稿不匹配或无法读取，已隐藏纪要。请在复盘会话中核对版本。")
         return
     questions = state.questions
-    done = sum(bool(q["minutes"]) for q in questions)
+    done = sum(bool(q["minutes"]) or bool(q["disposition"]) for q in questions)
     st.caption(f"{fmt_date(day)} · 已讨论 {done}/{len(questions)} 题　{TRADE_SOURCES[state.source]}")
     if state.source != "checked":
         st.caption("缺少成交记录不代表没有交易。成交时间不能确定决策时点，行情仍可独立复盘。")
+    if state.current and state.current in {q["id"] for q in questions}:
+        current = next(q for q in questions if q["id"] == state.current)
+        st.caption(f"当前题　{state.current} · {current['title']}")
+    if state.next_question:
+        st.caption(f"下一步　继续处理题号 {state.next_question}")
+    if state.stage_end:
+        if state.stage_end["can_switch"]:
+            st.success("阶段收尾检查完成，本轮无遗漏，可以考虑换会话。")
+        else:
+            ids = "、".join(state.stage_end["omissions"])
+            st.warning(f"阶段收尾检查发现未归位题目：{ids}。暂不建议换会话。")
+    else:
+        st.caption("阶段尚未收尾。完成当前题后请检查遗漏，再决定是否换会话。")
     if questions:
         index = {q["id"]: q for q in questions}
 
@@ -47,7 +65,11 @@ def _render_discussion(day: str, state: ReviewDiscussion, *, home: bool) -> None
             return f"{SECTION_TITLES[q['section']]} · {key} · {_progress(q)}　{q['title']}"
 
         key = f"review_question_{day}_{state.draft}"
-        selected = st.selectbox("按重要程度选择讨论题", list(index), format_func=label, key=key)
+        keys = list(index)
+        selected_id = state.current or state.next_question
+        selected_index = keys.index(selected_id) if selected_id in index else 0
+        selected = st.selectbox("按重要程度选择讨论题", keys, index=selected_index,
+                                format_func=label, key=key)
         item = index[selected]
         if home:
             _render_minutes(item)

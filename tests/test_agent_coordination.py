@@ -551,3 +551,263 @@ def test_invalid_receipt_and_tampered_original_are_isolated(checkout):
     with pytest.raises((desk.flow.Invalid, desk.Denied)):
         invoke("confirm", "product", second, "overwrite", "--ticket", "x", "--by-user")
     assert receipt.read_bytes() == raw
+
+
+def _runtime_create(revision="0", task="task-1"):
+    return invoke("runtime-create", "--cas", revision, "--task-id", task,
+                  "--request-state", "active", "--dispatch-id", "dispatch-1",
+                  "--message-id", "message-1", "--thread-id", "thread-1")
+
+
+def _runtime_event(cas, task, kind, state, **extra):
+    args = ["runtime-event", "--cas", str(cas), "--task-id", task,
+            "--kind", kind, "--state", state]
+    for key, value in extra.items():
+        args.extend(["--" + key.replace("_", "-"), value])
+    return invoke(*args)
+
+
+def test_runtime_ledger_separates_records_and_reports_identifiers(checkout):
+    appoint()
+    created = _runtime_create()
+    assert created["taskId"] == "task-1"
+    assert created["dispatchId"] == "dispatch-1"
+    assert created["messageId"] == "message-1"
+    assert created["threadId"] == "thread-1"
+    assert created["lastHeartbeat"] is None
+    assert created["requestState"] == "active"
+    assert invoke("runtime-status")["tasks"][0]["taskId"] == "task-1"
+    assert set(json.loads(desk.file(desk.RUNTIME_FILE).read_bytes())) >= {
+        "requests", "tasks", "dispatches", "messages", "processes"}
+
+
+def test_runtime_cas_duplicate_and_late_events_are_rejected(checkout):
+    appoint()
+    created = _runtime_create()
+    with pytest.raises(desk.Denied, match="CAS"):
+        _runtime_event(0, "task-1", "message", "queued")
+    with pytest.raises(desk.Denied, match="duplicate"):
+        _runtime_create(str(created["revision"]))
+    updated = _runtime_event(created["revision"], "task-1", "message", "queued")
+    assert updated["messageState"] == "queued"
+    old_cas_duplicate = _runtime_event(0, "task-1", "message", "queued")
+    assert old_cas_duplicate["result"] == "duplicate"
+    assert old_cas_duplicate["revision"] == updated["revision"]
+    with pytest.raises(desk.Denied, match="transition"):
+        _runtime_event(updated["revision"], "task-1", "message", "reserved")
+
+
+def test_runtime_event_key_conflict_cannot_cross_tasks(checkout):
+    appoint()
+    first = _runtime_create()
+    second = invoke("runtime-create", "--cas", str(first["revision"]), "--task-id", "task-2",
+                    "--request-state", "active", "--dispatch-id", "dispatch-2",
+                    "--message-id", "message-2", "--thread-id", "thread-2")
+    first_event = _runtime_event(second["revision"], "task-1", "message", "queued",
+                                 event_id="shared-event", event_key="shared-delivery")
+    with pytest.raises(desk.Denied, match="identity conflict"):
+        _runtime_event(first_event["revision"], "task-2", "message", "queued",
+                       event_id="shared-event", event_key="shared-delivery")
+
+
+def test_runtime_reconcile_blocks_unknown_and_approval_timeout(checkout):
+    appoint()
+    created = _runtime_create()
+    observed = invoke("runtime-reconcile", "--task-id", "task-1")
+    assert observed["action"] == "manual_review"
+    with pytest.raises(desk.Denied, match="safe state"):
+        invoke("runtime-resume", "--cas", str(created["revision"]), "--task-id", "task-1")
+    process = _runtime_event(created["revision"], "task-1", "process", "alive",
+                             heartbeat="2026-12-18T01:00:00+00:00")
+    message = _runtime_event(process["revision"], "task-1", "message", "queued",
+                             error="approval_timeout")
+    assert message["error"] == "approval_timeout"
+    assert invoke("runtime-reconcile", "--task-id", "task-1")["action"] == "manual_review"
+
+
+def test_runtime_resume_requires_known_failed_attempt_and_never_executes(checkout):
+    appoint()
+    created = _runtime_create()
+    dispatch = _runtime_event(created["revision"], "task-1", "dispatch", "failed",
+                              error="cli_start_failed")
+    message = _runtime_event(dispatch["revision"], "task-1", "message", "failed",
+                             error="app_server_disconnected")
+    process = _runtime_event(message["revision"], "task-1", "process", "exited",
+                             error="process_lost")
+    ready = invoke("runtime-reconcile", "--task-id", "task-1")
+    assert ready["safeToResume"] and ready["action"] == "resume_ready"
+    resumed = invoke("runtime-resume", "--cas", str(process["revision"]), "--task-id", "task-1")
+    assert resumed["dispatchState"] == "starting"
+    assert resumed["attemptId"] == "attempt-2"
+    assert resumed["dispatchId"] == "dispatch-1-r2"
+    assert resumed["executed"] is False
+    started = _runtime_event(resumed["revision"], "task-1", "dispatch", "started")
+    queued = _runtime_event(started["revision"], "task-1", "message", "queued")
+    delivered = _runtime_event(queued["revision"], "task-1", "message", "delivered")
+    alive = _runtime_event(delivered["revision"], "task-1", "process", "alive",
+                           heartbeat="2026-12-18T01:02:00+00:00")
+    completed = _runtime_event(alive["revision"], "task-1", "dispatch", "completed")
+    assert completed["dispatchState"] == "completed"
+    assert completed["processState"] == "alive"
+
+
+def test_runtime_message_idempotence_late_receipt_and_unknown_records(checkout):
+    appoint()
+    created = _runtime_create()
+    first = _runtime_event(created["revision"], "task-1", "message", "queued",
+                           event_id="message-queued-1", event_key="delivery-1")
+    duplicate = _runtime_event(first["revision"], "task-1", "message", "queued",
+                               event_id="message-queued-2", event_key="delivery-1")
+    assert duplicate["result"] == "duplicate" and duplicate["revision"] == first["revision"]
+    failed = _runtime_event(first["revision"], "task-1", "dispatch", "failed",
+                            event_id="dispatch-failed-1")
+    message_failed = _runtime_event(failed["revision"], "task-1", "message", "failed",
+                                    event_id="message-failed-1")
+    exited = _runtime_event(message_failed["revision"], "task-1", "process", "exited",
+                            event_id="process-exited-1")
+    resumed = invoke("runtime-resume", "--cas", str(exited["revision"]), "--task-id", "task-1")
+    late = _runtime_event(resumed["revision"], "task-1", "message", "delivered",
+                          attempt_id="attempt-1", event_id="late-message-1")
+    assert late["result"] == "late" and late["attemptId"] == "attempt-2"
+    assert late["messageId"] == "message-1-r2"
+    raw = json.loads(desk.file(desk.RUNTIME_FILE).read_bytes())
+    assert raw["tasks"]["task-1"]["lateEvents"][0]["status"] == "late"
+    with pytest.raises(desk.Denied, match="unknown runtime attempt"):
+        _runtime_event(late["revision"], "task-1", "message", "queued",
+                       attempt_id="attempt-unknown", event_id="unknown-attempt")
+
+
+def test_runtime_restart_reloads_ledger_in_subprocess_without_reexecuting(checkout):
+    appoint()
+    created = _runtime_create()
+    dispatch = _runtime_event(created["revision"], "task-1", "dispatch", "failed",
+                              error="cli_start_failed")
+    message = _runtime_event(dispatch["revision"], "task-1", "message", "failed")
+    _runtime_event(message["revision"], "task-1", "process", "exited")
+    root = desk.ROOT
+    code = r'''
+import json, sys
+from pathlib import Path
+from scripts import agent_coordination as desk
+desk.ROOT = Path(sys.argv[1])
+def git(*args):
+    if args[0] in ("symbolic-ref", "rev-parse"):
+        return "main" if args[0] == "symbolic-ref" else "1" * 40
+    if args[0] == "check-ignore":
+        return args[-1]
+    if args[0] in ("ls-files", "diff"):
+        return ""
+    raise AssertionError(args)
+desk.git = git
+print(json.dumps(desk.run(desk.parser().parse_args(["runtime-status", "--task-id", "task-1"]))))
+'''
+    result = subprocess.run([sys.executable, "-B", "-c", code, str(root)],
+                            cwd=Path(__file__).resolve().parents[1],
+                            env=dict(os.environ, CODEX_THREAD_ID="a"),
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    reloaded = json.loads(result.stdout)
+    assert reloaded["dispatchState"] == "failed"
+    assert reloaded["attemptId"] == "attempt-1"
+    assert invoke("runtime-reconcile", "--task-id", "task-1")["safeToResume"]
+
+
+def test_d13_sequence_skips_done_prerequisite_and_claims_only_authorized_ready(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    controller = example("product", "ENHANCEMENT")
+    prerequisite = example("product", "RESEARCH")
+    next_item = example("product", "RESEARCH")
+    change(controller, "triage", "controller", "--target", "D13-3",
+           "--related", prerequisite, next_item)
+    change(controller, "confirm", "approved", "--by-user")
+    change(prerequisite, "triage", "prerequisite", "--target", "D13-2")
+    change(prerequisite, "confirm", "approved", "--by-user")
+    change(next_item, "triage", "next", "--target", "D14")
+    change(next_item, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    change(prerequisite, "reply", "active", "old", "--expect", rev)
+    change(prerequisite, "reply", "verify", "old tests", "--expect", rev)
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    accepted_prerequisite = change(prerequisite, "verdict", "accepted", "done", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    change(prerequisite, "reply", "done", "closed", "--expect", rev,
+           "--ticket", accepted_prerequisite["ticket"])
+    active = change(controller, "reply", "active", "start", "--expect", rev)
+    assert active["status"] == "active"
+    sequence = json.loads(desk.file(desk.SEQUENCE_FILE).read_bytes())
+    assert sequence["order"] == [controller, next_item]
+    assert sequence["taskId"] == controller
+    assert sequence["threadId"] == desk.digest(writer.encode())
+    assert sequence["controller_ticket"] == active["ticket"]
+
+
+def test_d13_sequence_close_is_single_use_and_does_not_start_unrelated_ready(checkout, monkeypatch):
+    from scripts import inbox_trial as trial
+
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    controller = example("product", "ENHANCEMENT")
+    next_item = example("product", "RESEARCH")
+    unrelated = example("product", "RESEARCH")
+    change(controller, "triage", "controller", "--target", "D13-3", "--related", next_item)
+    change(controller, "confirm", "approved", "--by-user")
+    change(next_item, "triage", "next", "--target", "D14")
+    change(next_item, "confirm", "approved", "--by-user")
+    change(unrelated, "triage", "unrelated", "--target", "D15")
+    change(unrelated, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    active = change(controller, "reply", "active", "start", "--expect", rev)
+    record = json.loads(desk.file(desk.SEQUENCE_FILE).read_bytes())
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    change(controller, "reply", "verify", "tests", "--expect", rev)
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    monkeypatch.setattr(trial, "_cli", lambda: "stub")
+    monkeypatch.setattr(desk, "_sequence_send", lambda executable, thread: "queued")
+    accepted = change(controller, "verdict", "accepted", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    received = invoke("sequence-receive", "--expect", rev, "--current", controller,
+                      "--ticket", accepted["ticket"])
+    assert received["action"] == "closed"
+    assert received["next"] is not None and received["next"]["id"] == next_item
+    assert details(next_item)["receipt"]["status"] == "active"
+    assert details(unrelated)["receipt"]["status"] == "ready"
+    with pytest.raises(desk.Denied):
+        invoke("sequence-receive", "--expect", rev, "--current", controller,
+               "--ticket", accepted["ticket"])
+
+
+def test_d13_plan_rebinds_actual_active_request_and_reports_identifiers(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    controller = example("product", "ENHANCEMENT")
+    example("product", "RESEARCH")
+    change(controller, "triage", "controller", "--target", "D13-3")
+    change(controller, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    active = change(controller, "reply", "active", "start", "--expect", rev)
+    desk.file(desk.SEQUENCE_FILE).unlink()
+    current = invoke("status")["revision"]
+    rebound = invoke("plan", "--expect", current, "--task", "D13-3 handoff",
+                     "scripts/agent_coordination.py", "tests/test_agent_coordination.py",
+                     "tests/test_inbox_events.py")
+    assert rebound["sequence"]["bound"] is True
+    assert rebound["sequence"]["controller"] == controller
+    status = invoke("sequence-status")
+    assert status["bound"] is True
+    assert status["controller"]["taskId"] == controller
+    assert status["controller"]["ticket"] == active["ticket"]
+    assert set(status["controller"]) >= {"taskId", "dispatchId", "messageId", "threadId", "ticket", "revision"}
+
+
+def test_d13_binding_failure_returns_diagnostic_error(checkout):
+    rev = appoint()
+    result = invoke("sequence-bind-existing", "--expect", rev)
+    assert result["sequence"]["bound"] is False
+    assert "one active D13-3" in result["sequence"]["error"]

@@ -102,7 +102,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.draft != report.revision or len(questions) != 1:
                 raise desk.Denied("question_mismatch")
         result = dict(trade_date=args.date, draft=report.revision, revision=state.revision,
-                      status=state.status, source=state.source, questions=questions, decisions=state.decisions)
+                      status=state.status, source=state.source, questions=questions,
+                      decisions=state.decisions, current=state.current,
+                      next=state.next_question, omissions=state.omissions,
+                      stage_end=state.stage_end)
     except desk.Denied as exc:
         reason = str(exc)
         safe = {"revision_conflict", "discussion_stale", "discussion_invalid", "discussion_unreadable",
