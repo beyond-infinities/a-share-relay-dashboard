@@ -287,13 +287,63 @@ def prepare_prev_lianban_display(
         if prev_zt_df.empty:
             sample_status = "missing"
             sample_count = 0
-        elif not {"yesterday_lianban", "pct_chg"}.issubset(prev_zt_df.columns):
+        elif not {"yesterday_lianban", "pct_chg", "today_promoted"}.issubset(prev_zt_df.columns):
             sample_status = "pending"
         else:
             lianban = pd.to_numeric(prev_zt_df["yesterday_lianban"], errors="coerce")
-            sample_count = int((lianban >= 2).sum())
-            sample_status = "ready" if sample_count > 0 else "missing"
+            pct = pd.to_numeric(prev_zt_df["pct_chg"], errors="coerce")
+            promoted = pd.to_numeric(prev_zt_df["today_promoted"], errors="coerce")
+            valid_lianban = (
+                lianban.notna()
+                & lianban.ge(0)
+                & lianban.mod(1).eq(0)
+            ).fillna(False)
+            sample_count = int(lianban.ge(2).fillna(False).sum())
+            if not bool(valid_lianban.all()):
+                sample_status = "pending"
+                display["prev_lb_sample_status"] = sample_status
+                display["prev_lb_sample_count"] = sample_count
+                for key in (
+                    "prev_lb_avg_pct",
+                    "prev_lb_win_rate",
+                    "promo_lb_rate",
+                    "promo_1_to_2_rate",
+                    "promo_2_to_3_rate",
+                ):
+                    display[key] = None
+                return display
+            pct_finite = pct.replace([float("inf"), float("-inf")], pd.NA).notna()
+            valid_promoted = promoted.isin([0, 1])
+            valid_pct_count = int(
+                ((lianban >= 2) & pct_finite & valid_promoted).sum()
+            )
+            if sample_count == 0:
+                sample_status = "missing"
+            elif valid_pct_count == sample_count:
+                sample_status = "ready"
+            else:
+                sample_status = "pending"
     else:
+        explicit_status = display.get("prev_lb_sample_status")
+        if explicit_status in {"ready", "missing", "pending"}:
+            sample_status = str(explicit_status)
+            raw_explicit_count = display.get("prev_lb_sample_count", display.get("prev_lb_count"))
+            try:
+                sample_count = int(raw_explicit_count) if raw_explicit_count is not None else None
+            except (OverflowError, TypeError, ValueError):
+                sample_count = None
+            display["prev_lb_sample_status"] = sample_status
+            display["prev_lb_sample_count"] = sample_count
+            if sample_status != "ready":
+                for key in (
+                    "prev_lb_avg_pct",
+                    "prev_lb_win_rate",
+                    "promo_lb_rate",
+                    "promo_1_to_2_rate",
+                    "promo_2_to_3_rate",
+                ):
+                    display[key] = None
+            return display
         raw_count = display.get("prev_lb_count")
         try:
             if (
@@ -326,15 +376,31 @@ def prepare_prev_lianban_display(
 
 def build_broken_high_boards(prev_zt_df: pd.DataFrame, min_yesterday_lb: int = 2) -> pd.DataFrame:
     """Return yesterday's consecutive-board stocks that failed to promote today, sorted by height & damage."""
-    if prev_zt_df.empty:
+    if prev_zt_df.empty or not {"yesterday_lianban", "today_promoted", "pct_chg"}.issubset(prev_zt_df.columns):
+        return pd.DataFrame()
+    lianban = pd.to_numeric(prev_zt_df["yesterday_lianban"], errors="coerce")
+    promoted = pd.to_numeric(prev_zt_df["today_promoted"], errors="coerce")
+    pct = pd.to_numeric(prev_zt_df["pct_chg"], errors="coerce")
+    valid_lianban = (lianban.notna() & lianban.ge(0) & lianban.mod(1).eq(0)).fillna(False)
+    valid_promoted = promoted.isin([0, 1])
+    candidate = lianban.ge(min_yesterday_lb).fillna(False)
+    valid_pct = pct.replace([float("inf"), float("-inf")], pd.NA).notna()
+    if (
+        not bool(valid_lianban.all())
+        or not bool(valid_promoted.all())
+        or not bool(valid_pct[candidate].all())
+    ):
         return pd.DataFrame()
     failed = prev_zt_df[
-        (prev_zt_df["yesterday_lianban"] >= min_yesterday_lb)
-        & (prev_zt_df["today_promoted"] == 0)
+        candidate
+        & promoted.eq(0)
     ].copy()
     if failed.empty:
         return failed
-    failed["amount_yi"] = (pd.to_numeric(failed["amount"], errors="coerce") / 1e8).round(2)
+    if "amount" in failed.columns:
+        failed["amount_yi"] = (pd.to_numeric(failed["amount"], errors="coerce") / 1e8).round(2)
+    else:
+        failed["amount_yi"] = pd.NA
     return failed.sort_values(
         ["yesterday_lianban", "pct_chg"], ascending=[False, True]
     ).reset_index(drop=True)
@@ -346,11 +412,12 @@ def generate_daily_brief(
     zt_df: pd.DataFrame,
     promotions_df: pd.DataFrame,
     broken_high_df: pd.DataFrame,
+    prev_zt_df: pd.DataFrame | None = None,
 ) -> str:
     """Generate a concise Markdown post-close relay brief for the daily journal."""
     if not summary:
         return ""
-    display_summary = prepare_prev_lianban_display(summary)
+    display_summary = prepare_prev_lianban_display(summary, prev_zt_df)
     height = summary.get("max_height", 0)
     top_names = []
     if not zt_df.empty and height > 0:

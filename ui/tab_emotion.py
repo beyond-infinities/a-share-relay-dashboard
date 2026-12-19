@@ -107,7 +107,10 @@ def _render_market_breadth(trade_date: str) -> None:
         )
 
 
-def render_emotion_tab(history_df: pd.DataFrame, trade_date: str | None = None) -> None:
+def render_emotion_tab(
+    history_df: pd.DataFrame,
+    trade_date: str | None = None,
+) -> None:
     """Render Tab 2: Multi-day emotion cycle, freeze zones, and relay indicator curves."""
     render_section_anchor("emo-market")
     if trade_date:
@@ -124,7 +127,14 @@ def render_emotion_tab(history_df: pd.DataFrame, trade_date: str | None = None) 
         return
 
     df = history_df.sort_values("trade_date", ascending=True).copy()
-    prepared = [prepare_prev_lianban_display(row.to_dict()) for _, row in df.iterrows()]
+    prev_zt_df = history_df.attrs.get("_prev_zt_df")
+    prepared = [
+        prepare_prev_lianban_display(
+            row.to_dict(),
+            prev_zt_df if trade_date and str(row.get("trade_date")) == str(trade_date) else None,
+        )
+        for _, row in df.iterrows()
+    ]
     for field in ("prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate", "promo_1_to_2_rate", "promo_2_to_3_rate"):
         df[field] = [item.get(field) for item in prepared]
     df["prev_lb_sample_status"] = [item.get("prev_lb_sample_status", "pending") for item in prepared]

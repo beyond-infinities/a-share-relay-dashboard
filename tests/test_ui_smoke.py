@@ -581,12 +581,13 @@ def test_kpi_header_previous_boards(monkeypatch, previous, expected_value, expec
         assert (summary["prev_lb_avg_pct"], summary["prev_lb_win_rate"]) == (6.25, 100.0)
     earlier = {"zt_count": 1, "zb_rate": 40.0, "dt_count": 2}
     ui_tab_market.render_kpi_header("20261210", summary, earlier, today)
+    expected_promo = ("待核", "总连板晋级 待核") if summary.get("prev_lb_count") == 0 else ("--", "总连板晋级 0.0%")
     assert ui.metrics == [
         ("空间高度 (最高板)", "3 板", "高标"),
         ("涨停 / 连板家数", "2 / 1", "+1.0 家"),
         ("炸板率 (炸板数)", "33.3% (1)", "-6.7%"),
         ("昨日连板均幅", expected_value, expected_delta),
-        ("1进2 / 2进3 晋级", "--", "总连板晋级 0.0%"),
+        ("1进2 / 2进3 晋级", expected_promo[0], expected_promo[1]),
         ("跌停家数", "0 家", "-2.0 家"),
     ]
 
@@ -612,6 +613,55 @@ def test_kpi_header_unverified_previous_board_count(monkeypatch, fields):
     summary = {"prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100.0, **fields}
     ui_tab_market.render_kpi_header("20261210", summary, None, pd.DataFrame())
     assert ui.metrics[3] == ("昨日连板均幅", "样本数待核", "")
+
+
+def test_kpi_header_preserves_pending_sample_status(monkeypatch):
+    ui = _DummyStreamlit()
+    monkeypatch.setattr(ui_tab_relay, "st", ui)
+    summary = {
+        "prev_lb_count": 2,
+        "prev_lb_sample_status": "pending",
+        "prev_lb_sample_count": 2,
+        "prev_lb_avg_pct": 6.25,
+        "prev_lb_win_rate": 100.0,
+    }
+    ui_tab_market.render_kpi_header("20261210", summary, None, pd.DataFrame())
+    assert ui.metrics[3] == ("昨日连板均幅", "样本数待核", "")
+
+
+def test_emotion_selected_date_uses_current_previous_board_source(monkeypatch):
+    ui = _DummyStreamlit()
+    monkeypatch.setattr(ui_tab_emotion, "st", ui)
+    monkeypatch.setattr(ui_tab_emotion, "render_readiness_banner", lambda *args, **kwargs: False)
+    history = pd.DataFrame(
+        [
+            {
+                "trade_date": "20261210",
+                "emotion_score": 50.0,
+                "emotion_phase": "震荡分歧期",
+                "max_height": 3,
+                "zt_count": 10,
+                "lianban_count": 4,
+                "dt_count": 1,
+                "zb_rate": 20.0,
+                "prev_lb_count": 2,
+                "prev_lb_avg_pct": 4.0,
+                "prev_lb_win_rate": 100.0,
+                "promo_1_to_2_rate": 50.0,
+                "promo_2_to_3_rate": 50.0,
+                "promo_lb_rate": 50.0,
+                "sh_index_close": 3000.0,
+                "sh_index_pct": 0.5,
+            }
+        ]
+    )
+    history.attrs["_prev_zt_df"] = pd.DataFrame(
+        {"yesterday_lianban": [2], "pct_chg": [None]}
+    )
+    ui_tab_emotion.render_emotion_tab(history, trade_date="20261210")
+    table = ui.dataframes[-1]
+    assert table.loc[0, "昨连板样本"] == "待核"
+    assert table.loc[0, "昨连板均幅%"] == "待核"
 
 
 def test_all_11_subviews_render_cleanly_on_empty_databases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

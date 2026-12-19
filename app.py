@@ -515,6 +515,8 @@ def main() -> None:
         elif active_view_id == "emotion":
             if history_df is None and synced_dates:
                 history_df = load_daily_summaries(limit=60)
+            if history_df is not None and day_data:
+                history_df.attrs["_prev_zt_df"] = day_data.get("prev_zt_pool")
             render_emotion_tab(
                 history_df if history_df is not None else pd.DataFrame(),
                 trade_date=selected_date,

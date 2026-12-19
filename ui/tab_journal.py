@@ -157,7 +157,7 @@ def render_journal_tab(trade_date: str, day_data: dict) -> None:
     with col_brief:
         render_section_anchor("journal-brief")
         st.subheader("📋 系统盘后简报（适配飞书复制）")
-        brief = generate_daily_brief(fmt_date(trade_date), summary, zt_df, promo_df, broken_high)
+        brief = generate_daily_brief(fmt_date(trade_date), summary, zt_df, promo_df, broken_high, day_data.get("prev_zt_pool"))
         st.markdown(brief)
         st.caption("👇 点击下方代码块右上角复制按钮，可直接粘贴进飞书语音复盘文档：")
         st.code(brief, language="markdown")

@@ -163,7 +163,13 @@ def test_emotion_score_freeze_and_hot():
 
 def test_prev_lianban_display_does_not_use_first_board_as_proxy():
     summary = {"prev_lb_count": 0, "prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100.0, "promo_lb_rate": 100.0}
-    first_board = pd.DataFrame({"yesterday_lianban": [1, 1], "pct_chg": [6.25, 6.25]})
+    first_board = pd.DataFrame(
+        {
+            "yesterday_lianban": [1, 1],
+            "pct_chg": [6.25, 6.25],
+            "today_promoted": [0, 0],
+        }
+    )
     display = prepare_prev_lianban_display(summary, first_board)
     assert display["prev_lb_sample_status"] == "missing"
     assert display["prev_lb_avg_pct"] is None
@@ -173,7 +179,7 @@ def test_prev_lianban_display_does_not_use_first_board_as_proxy():
 
 def test_prev_lianban_display_keeps_valid_sample_values():
     summary = {"prev_lb_count": 2, "prev_lb_avg_pct": 1.5, "prev_lb_win_rate": 50.0, "promo_lb_rate": 50.0}
-    valid = pd.DataFrame({"yesterday_lianban": [2, 3], "pct_chg": [2.0, -1.0]})
+    valid = pd.DataFrame({"yesterday_lianban": [2, 3], "pct_chg": [2.0, -1.0], "today_promoted": [1, 0]})
     display = prepare_prev_lianban_display(summary, valid)
     assert display["prev_lb_sample_status"] == "ready"
     assert display["prev_lb_avg_pct"] == 1.5
@@ -186,6 +192,57 @@ def test_prev_lianban_display_marks_unverifiable_input_pending():
     assert display["prev_lb_avg_pct"] is None
 
 
+def test_prev_lianban_display_marks_missing_returns_pending():
+    display = prepare_prev_lianban_display(
+        {"prev_lb_count": 1, "prev_lb_avg_pct": 1.5},
+        pd.DataFrame({"yesterday_lianban": [2], "pct_chg": [None]}),
+    )
+    assert display["prev_lb_sample_status"] == "pending"
+    assert display["prev_lb_avg_pct"] is None
+
+
+def test_prev_lianban_display_rejects_invalid_promotion_flag():
+    display = prepare_prev_lianban_display(
+        {"prev_lb_count": 1, "prev_lb_avg_pct": 1.5},
+        pd.DataFrame(
+            {
+                "yesterday_lianban": [2],
+                "pct_chg": [1.0],
+                "today_promoted": [2],
+            }
+        ),
+    )
+    assert display["prev_lb_sample_status"] == "pending"
+    assert display["prev_lb_avg_pct"] is None
+
+
+def test_prev_lianban_display_rejects_nonfinite_return():
+    display = prepare_prev_lianban_display(
+        {"prev_lb_count": 1, "prev_lb_avg_pct": 1.5},
+        pd.DataFrame(
+            {
+                "yesterday_lianban": [2],
+                "pct_chg": [float("inf")],
+                "today_promoted": [1],
+            }
+        ),
+    )
+    assert display["prev_lb_sample_status"] == "pending"
+
+
+def test_build_broken_high_boards_without_amount_is_safe():
+    broken = build_broken_high_boards(
+        pd.DataFrame(
+            {
+                "yesterday_lianban": [3],
+                "today_promoted": [0],
+                "pct_chg": [-5.0],
+            }
+        )
+    )
+    assert broken.loc[0, "amount_yi"] is pd.NA
+
+
 def test_daily_brief_marks_missing_yesterday_lianban_sample():
     brief = generate_daily_brief(
         "2026-12-19",
@@ -196,3 +253,13 @@ def test_daily_brief_marks_missing_yesterday_lianban_sample():
     )
     assert "昨日连板样本 **待核**" in brief
     assert "昨日连板样本待核，未展示晋级表现" in brief
+
+
+def test_daily_brief_uses_source_sample_status_when_summary_count_is_stale():
+    brief = generate_daily_brief(
+        "2026-12-19",
+        {"trade_date": "20261219", "emotion_phase": "分歧", "emotion_score": 50, "zt_count": 2, "lianban_count": 1, "dt_count": 0, "zb_rate": 0, "zb_count": 0, "prev_lb_count": 2, "prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100},
+        pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
+        pd.DataFrame({"yesterday_lianban": [2], "pct_chg": [None]}),
+    )
+    assert "昨日连板样本 **待核**" in brief

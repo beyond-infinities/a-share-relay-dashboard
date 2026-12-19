@@ -77,8 +77,13 @@ def render_kpi_header(
     )
     # 无连板样本时汇总会回填全部昨日涨停股的表现，不能用回填值判断有无样本。
     lb_count = summary.get("prev_lb_count")
+    sample_status = summary.get("prev_lb_sample_status")
     lb_delta = None
-    if not pd.api.types.is_integer(lb_count) or lb_count < 0:
+    if sample_status == "pending":
+        lb_value = "样本数待核"
+    elif sample_status == "missing":
+        lb_value = "无可用样本"
+    elif not pd.api.types.is_integer(lb_count) or lb_count < 0:
         lb_value = "样本数待核"
     elif lb_count == 0:
         lb_value = "无可用样本"
@@ -88,10 +93,20 @@ def render_kpi_header(
     c4.metric("昨日连板均幅", lb_value, delta=lb_delta, delta_color="off")
     p12 = summary.get("promo_1_to_2_rate")
     p23 = summary.get("promo_2_to_3_rate")
+    promo_status = summary.get("prev_lb_sample_status", "pending")
+    promo_value = (
+        f"{p12:.0f}% / {p23:.0f}%" if (p12 is not None and p23 is not None)
+        else (f"{p12:.0f}% / -" if p12 is not None else ("待核" if promo_status != "ready" else "--"))
+    )
+    promo_delta = (
+        f"总连板晋级 {float(summary.get('promo_lb_rate')):.1f}%"
+        if promo_status == "ready" and summary.get("promo_lb_rate") is not None
+        else ("总连板晋级 待核" if promo_status != "ready" else "")
+    )
     c5.metric(
         "1进2 / 2进3 晋级",
-        f"{p12:.0f}% / {p23:.0f}%" if (p12 is not None and p23 is not None) else (f"{p12:.0f}% / -" if p12 is not None else "--"),
-        delta=f"总连板晋级 {summary.get('promo_lb_rate') or 0:.1f}%",
+        promo_value,
+        delta=promo_delta,
         delta_color="off",
     )
     c6.metric(
@@ -159,7 +174,11 @@ def render_relay_tab(
     # 1. Tier promotion funnel
     render_section_anchor("relay-funnel")
     st.subheader("1️⃣ 梯队晋级漏斗与接力溢价")
-    if promo_df.empty:
+    display_summary = prepare_prev_lianban_display(day_data.get("summary"), day_data.get("prev_zt_pool"))
+    if display_summary.get("prev_lb_sample_status") != "ready":
+        status_text = "昨日连板样本待核" if display_summary.get("prev_lb_sample_status") == "pending" else "昨日连板样本缺失"
+        st.info(f"{status_text}，不展示其他涨停群体的晋级率或均幅替代值。")
+    elif promo_df.empty:
         st.info("暂无晋级统计数据。")
     else:
         col_tbl, col_chart = st.columns([1.35, 1.0])
@@ -335,7 +354,10 @@ def render_relay_tab(
     with left_col:
         st.markdown("**⚠️ 昨日连板今日断板反馈 (2板及以上)**")
         broken_high = build_broken_high_boards(prev_zt, min_yesterday_lb=2)
-        if prev_zt.empty:
+        if display_summary.get("prev_lb_sample_status") != "ready":
+            status_text = "待核" if display_summary.get("prev_lb_sample_status") == "pending" else "缺失"
+            st.info(f"昨日连板样本{status_text}，无法核对断板反馈。")
+        elif prev_zt.empty:
             st.info("该日暂无昨日涨停池数据，无法核对断板反馈。")
         elif broken_high.empty:
             st.success("昨日2板以上今日全部晋级（或昨日无2板+标的）。")

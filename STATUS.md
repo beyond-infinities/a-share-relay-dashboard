@@ -4,7 +4,7 @@
 - **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE)）
 - **默认分支**：`origin/main`
 - **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)，终端运行 `.\.venv\Scripts\python.exe -m src.config` 可一键核查生效态）
-- **自动化测试基线**　`pytest -q` **369/369 通过，0 警告**。D16b 新增题材观察证据、净流出保留活跃、资金缺失待核、目标日精确读取、版本化 API、独立 React 前端架构、TypeScript 配置和 fallback 展示检查。D04 增加昨日连板样本缺失边界和全链路展示检查。既有覆盖 D16 当日题材证据、按日纠正、重复重跑保护、晚到消息防倒推、本地 HTTP 纠正接口、Streamlit 兼容和完整离线回归。
+- **自动化测试基线**　`pytest -q` **376/376 通过，0 警告**。D16b 新增题材观察证据、净流出保留活跃、资金缺失待核、目标日精确读取、版本化 API、独立 React 前端架构、TypeScript 配置和 fallback 展示检查。D04 增加昨日连板样本缺失边界和全链路展示检查。既有覆盖 D16 当日题材证据、按日纠正、重复重跑保护、晚到消息防倒推、本地 HTTP 纠正接口、Streamlit 兼容和完整离线回归。
 - **[原工程会话通知](docs/INBOX_NOTIFICATION.md)**　支持用户预先授权的单一试点，原产品会话确认待开发或验收通过后定向通知原主写。领取与收尾独立防重。其他需求保持人工查收。
 
 ---
