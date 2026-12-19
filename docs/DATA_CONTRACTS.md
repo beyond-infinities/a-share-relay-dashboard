@@ -113,6 +113,15 @@
 
 只校验结构与日期，不自动判断内容、交易信号或计划成败。正文仅以纯文本呈现，不解析链接、图片或 HTML，不进入简报、剪贴板按钮、笔记、日志或推送。
 
+<a id="review-draft"></a>
+#### 3.3.0 本地盘后草稿 `<data_dir>/review_reports/YYYYMMDD.draft.json`
+
+草稿由用户在页面上按指定交易日手动触发生成，和已确认报告、逐题讨论文件及 `daily_summary.notes` 分开保存。重复运行使用输入指纹去重，不覆盖同日 `.json` 报告或个人笔记。根对象固定含 `schema_version`、`trade_date`、`source_revision`、`generated_at`、`sections`、`warnings` 和 `intraday`。`sections` 固定为市场整体、短线接力、题材龙头、个人交易复盘和次日思考五段纯文本。
+
+草稿只使用当日已入库资料。成交缺失写成待核，不能推断没有交易或补造决策动机。分时只登记按接力候选排序的前 10 只代码及本地缓存命中、缺失和超出清单，不自动扩大请求范围，不自动联网或外发。缺证和超出部分保留在 `warnings`，补跑沿用用户选定的交易日。
+
+实现类型 `ReviewDraft` 和 `DraftWriteResult` 仅承载本地读取与写入回执，不改变交易数据表。
+
 <a id="review-discussion"></a>
 #### 3.3.1 逐题讨论 `<data_dir>/review_reports/YYYYMMDD.discussion.json`
 

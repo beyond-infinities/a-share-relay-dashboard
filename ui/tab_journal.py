@@ -8,6 +8,7 @@ from src.analytics import build_broken_high_boards, generate_daily_brief
 from src.db import update_daily_note
 from src.review_discussion import (DECISIONS, DISPOSITIONS, TRADE_SOURCES, ReviewDiscussion,
                                    load_review_discussion)
+from src.review_draft import generate_review_draft, load_review_draft
 from src.review_report import SECTION_TITLES, load_review_report
 from ui.common import fmt_date, render_section_anchor, track_action
 
@@ -139,6 +140,30 @@ def _remember_draft(editor_key: str, draft_key: str) -> None:
     st.session_state[draft_key] = st.session_state[editor_key]
 
 
+def _render_review_draft(trade_date: str, day_data: dict) -> None:
+    """Show a separate local draft and expose only an explicit manual generator."""
+    render_section_anchor("journal-auto-draft")
+    st.subheader("🧾 本地盘后复盘草稿（独立于已确认报告）")
+    st.caption("按当前选定交易日手动生成。重复运行去重，缺少成交资料只标待核，不覆盖报告或笔记。")
+    if st.button("生成 / 刷新本地五段草稿", key=f"generate_review_draft_{trade_date}"):
+        result = generate_review_draft(trade_date, day_data)
+        if result.status in {"created", "updated", "deduped"}:
+            st.success("本地草稿已生成或保持不变。")
+        else:
+            st.warning("本地草稿生成失败，请核对选定日期和本机数据目录。")
+    draft = load_review_draft(trade_date)
+    if draft.status == "ready":
+        if draft.warnings:
+            st.warning("；".join(draft.warnings))
+        for section, body in draft.sections:
+            st.markdown(f"**{SECTION_TITLES[section]} · 草稿**")
+            st.text(body)
+    elif draft.status == "invalid":
+        st.warning("已有草稿格式无效，请手动重新生成。")
+    elif draft.status == "unreadable":
+        st.warning("已有草稿无法读取，请检查本机目录和权限。")
+
+
 def render_journal_tab(trade_date: str, day_data: dict) -> None:
     """Keep all three journal sections bound to the same selected snapshot."""
     summary = day_data.get("summary")
@@ -149,6 +174,7 @@ def render_journal_tab(trade_date: str, day_data: dict) -> None:
         st.warning("缺少与复盘日期匹配的盘后汇总，暂无法生成简报或编辑笔记。")
         return
     _render_review_report(trade_date)
+    _render_review_draft(trade_date, day_data)
     zt_df = day_data["zt_pool"]
     promo_df = day_data["tier_promotions"]
     broken_high = build_broken_high_boards(day_data["prev_zt_pool"], min_yesterday_lb=2)
