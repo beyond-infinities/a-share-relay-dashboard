@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 
+from src.limit_reasons import review_records
 from src.storage import sqlite_core
 from src.storage.sqlite_core import DEFAULT_DB_PATH
 
@@ -98,6 +99,8 @@ def _upsert_daily_attribution_rows(
                 ELSE zt_daily_attributions.ai_judgment
             END,
             updated_at = excluded.updated_at
+        WHERE excluded.source_status <> 'post_close'
+           OR zt_daily_attributions.source_status IN ('post_close', 'missing')
     """
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows = []
@@ -113,7 +116,7 @@ def _upsert_daily_attribution_rows(
                 str(record.get("source_time", "") or ""),
                 str(record.get("limit_up_time", "") or ""),
                 str(record.get("evidence_time", "") or now),
-                _effective_source_status(record),
+                effective_source_status(record),
                 str(record.get("ai_judgment", "") or ""),
                 now,
             )
@@ -121,25 +124,32 @@ def _upsert_daily_attribution_rows(
     conn.executemany(sql, rows)
 
 
-def _effective_source_status(record: dict[str, Any]) -> str:
+def effective_source_status(record: dict[str, Any]) -> str:
     status = str(record.get("source_status", "pending") or "pending")
     source_time = str(record.get("source_time", "") or "").strip()
     limit_up_time = str(record.get("limit_up_time", "") or "").strip()
-    source_key = _clock_minutes(source_time)
-    limit_key = _clock_minutes(limit_up_time)
+    dated = re.match(r"^(\d{4})-?(\d{2})-?(\d{2})(?:[T\s]|$)", source_time)
+    trade_date = str(record.get("trade_date") or "")
+    if dated and trade_date:
+        source_day = "".join(dated.groups())
+        if source_day != trade_date:
+            return "late" if source_day > trade_date else status
+    source_key = _clock_seconds(source_time)
+    limit_key = _clock_seconds(limit_up_time)
     if source_key is not None and limit_key is not None and source_key > limit_key:
         return "late"
     return status
 
 
-def _clock_minutes(value: str) -> int | None:
-    match = re.search(r"(?:^|\s)(\d{1,2}):(\d{2})(?:\s|$)", value)
+def _clock_seconds(value: str) -> int | None:
+    match = re.search(r"(?:^|[T\s])(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s|$)", value)
     if not match:
         return None
     hour, minute = int(match.group(1)), int(match.group(2))
-    if hour > 23 or minute > 59:
+    second = int(match.group(3) or 0)
+    if hour > 23 or minute > 59 or second > 59:
         return None
-    return hour * 60 + minute
+    return hour * 3600 + minute * 60 + second
 
 
 def save_daily_attributions(
@@ -306,6 +316,8 @@ def save_day_snapshot(
             ],
         )
         _upsert_daily_attribution_rows(conn, _source_attribution_records(trade_date, zt_to_save))
+        if "post_close_reason" in zt_to_save:
+            _upsert_daily_attribution_rows(conn, review_records(trade_date, zt_to_save))
         _replace_pool_rows(
             conn,
             "prev_zt_pool",

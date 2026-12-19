@@ -50,3 +50,29 @@ def test_relay_feedback_and_on_demand_daily_chart_use_market_only_contract():
     assert "/api/v1/stock-kline" in client and "data.trade_date !== date" in client
     assert all(key in chart for key in ("CandlestickChart", "DataZoomComponent", "qfq_open", "amount_yi"))
     assert "POST" not in client and "fetch(" not in chart
+
+
+def test_emotion_is_loaded_on_demand_with_distinct_timelines():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    page = (src / "components/EmotionPage.tsx").read_text(encoding="utf-8")
+    charts = (src / "components/EmotionCharts.tsx").read_text(encoding="utf-8")
+    client = (src / "api/client.ts").read_text(encoding="utf-8")
+    assert 'import("./components/EmotionPage")' in app and 'href="#emotion"' in app
+    assert "/api/v1/emotion" in client and "day?.trade_date !== date" in client
+    assert "fetchEmotion(date" in page and "controller.abort()" in page
+    assert "day.rebuilt_counts" in page and "prev_lb_sample_status" in page
+    assert "day.samples" in charts and "connectNulls: false" in charts
+    assert "echarts.disconnect" in charts and "fetch(" not in charts
+
+
+def test_rotation_uses_dated_readonly_endpoint_and_shared_stock_dialog():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    page = (src / "components/RotationPage.tsx").read_text(encoding="utf-8")
+    client = (src / "api/client.ts").read_text(encoding="utf-8")
+    assert 'import("./components/RotationPage")' in app and 'href="#rotation"' in app
+    assert "/api/v1/rotation" in client and "rotation_readonly" in client
+    assert "fetchRotation(date" in page and "controller.abort()" in page
+    assert "StockButton" in page and "group.codes.includes" in page
+    assert "view.heat" in page and "view.dates" in page and "fetch(" not in page

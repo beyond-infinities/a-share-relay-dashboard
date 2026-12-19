@@ -24,7 +24,7 @@ import pandas as pd
 
 from src.analytics import prepare_prev_lianban_display
 from src.config import LocalConfig, load_local_config
-from src.experience_readonly import _attribution_details_map, _attribution_map
+from src.experience_readonly import _attribution_details_map, _attribution_map, merge_topics
 from src.review_intraday import DAILY_LIMIT, cached_evidence
 from src.review_report import SECTION_TITLES, _unique_fields, _valid_date
 
@@ -200,8 +200,10 @@ def _day_attributions(path: Path, day: str, warnings: list[str]) -> pd.DataFrame
         try:
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='zt_daily_attributions'").fetchone():
+                    columns = {r[1] for r in conn.execute("PRAGMA table_info(zt_daily_attributions)")}
+                    times = "".join(f",{key}" for key in ("source_time", "limit_up_time") if key in columns)
                     return pd.read_sql_query(
-                        "SELECT code,topic,user_correction,source_status FROM zt_daily_attributions "
+                        f"SELECT trade_date,code,topic,user_correction,source_status{times} FROM zt_daily_attributions "
                         "WHERE trade_date=? ORDER BY code,rowid", conn, params=(day,),
                     )
         except (OSError, sqlite3.Error, pd.errors.DatabaseError):
@@ -264,7 +266,7 @@ def _build_payload(trade_date: str, day_data: dict[str, Any], cfg: LocalConfig) 
         attribution = _day_attributions(cfg.market_db_path, trade_date, warnings)
     labels = _attribution_map(zt_df)
     for code, details in _attribution_details_map(attribution).items():
-        labels[code] = [entry["label"] for entry in details if entry["label"]]
+        labels[code] = merge_topics(labels.get(code, []), details)
     themes = Counter(label for code in pool for label in set(labels.get(code, [])))
     counts = "、".join(f"{label} {n} 家" for label, n in sorted(themes.items(), key=lambda x: (-x[1], x[0]))[:5])
     covered = sum(bool(labels.get(code)) for code in pool)

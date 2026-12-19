@@ -50,6 +50,7 @@ export type CycleLayer = {
 };
 
 export type CycleObservation = {
+  source?: "daily_summary";
   status: string;
   reason: string;
   rows: Record<string, unknown>[];
@@ -88,6 +89,7 @@ export type Board = {
   preclose: number; limit_price: number; line_10: number; line_30: number; below: boolean; headroom_pct: number;
 };
 export type LadderRow = {
+  post_close_topics?: string[];
   code: string; name: string; industry: string; lianban_count?: number; first_seal_time: string;
   concept_tags: string[]; daily_attribution: string[]; board_shape: string; anomaly_badge?: string;
   seal_yi: number | null; limit_stat: string | null; bomb_count: number | null; last_seal_time: string | null;
@@ -96,6 +98,17 @@ export type LadderRow = {
 export type Stock = Pick<LadderRow, "code" | "name"> &
   Partial<Omit<LadderRow, "industry">> & { industry?: string | null };
 export type OpenStock = (stock: Stock) => void;
+
+export type RotationSet = {
+  groups: { name: string; count: number; boards: number; height: number; seal_yi: number | null; codes: string[] }[];
+  dates: string[]; heat: { name: string; values: number[] }[];
+};
+export type RotationPayload = {
+  schema_version: 1; kind: "rotation_readonly"; trade_date: string; read_only: true;
+  status: "ready" | "missing" | "unavailable"; tagged_count: number;
+  stocks: (Omit<LadderRow, "daily_attribution"> & { turnover_rate: number | null; amount_yi: number | null })[];
+  concept: RotationSet; industry: RotationSet;
+};
 export type Tier = {
   tier_label: string; from_count: number; promoted_count: number;
   promotion_rate: number | null; avg_pct: number | null; win_rate: number | null;
@@ -117,4 +130,23 @@ export type DailyBar = Record<typeof averages[number], number | null> & {
 export type StockHistory = {
   code: string; trade_date: string; data_date: string | null; truncated: boolean;
   status: "ready" | "partial" | "missing"; reason: string; bars: DailyBar[];
+};
+
+type ReadStatus = "ready" | "missing" | "unavailable";
+export type MarketBreadth = {
+  trade_date: string; status: ReadStatus | "empty"; row_count: number;
+  sample_count: number; invalid_pct_count: number; excluded_status_count: number;
+  advances: number; declines: number; zeros: number; samples: [string, number][];
+  rebuilt_counts: [number, number] | null; summary_matches: boolean | null;
+};
+export type EmotionDay = {
+  trade_date: string; emotion_score: number | null; emotion_phase: string;
+  sh_index_close: number | null; sh_index_pct: number | null; max_height: number | null;
+  zt_count: number | null; dt_count: number | null; lianban_count: number | null; zb_rate: number | null;
+  prev_lb_avg_pct: number | null; promo_1_to_2_rate: number | null; promo_2_to_3_rate: number | null;
+  prev_lb_sample_status: "ready" | "pending" | "missing"; prev_lb_sample_count: number | null;
+};
+export type EmotionPayload = {
+  schema_version: 1; kind: "emotion_readonly"; read_only: true; trade_date: string;
+  breadth: MarketBreadth; history: { status: ReadStatus; rows: EmotionDay[] };
 };

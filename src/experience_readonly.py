@@ -22,6 +22,7 @@ import pandas as pd
 from src.analytics import build_broken_high_boards, enrich_zt_pool, prepare_prev_lianban_display
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.common.stock_codes import get_benchmark_for_code
+from src.storage.sqlite_market import _split_attribution_topics, effective_source_status
 
 
 SCHEMA_VERSION = 1
@@ -59,6 +60,7 @@ _LADDER_FIELDS = (
     "industry",
     "concept_tags",
     "daily_attribution",
+    "post_close_topics",
     "daily_attribution_evidence",
     "lianban_count",
     "anomaly_badge",
@@ -176,13 +178,13 @@ def _attribution_details_map(value: Any) -> dict[str, list[dict[str, Any]]]:
     if not isinstance(value, pd.DataFrame) or "code" not in value.columns:
         return {}
     details: dict[str, list[dict[str, Any]]] = {}
-    for row in value.to_dict(orient="records"):
+    for row in _json_value(value.to_dict(orient="records")):
         code = str(row.get("code", "")).zfill(6)
         topic = str(row.get("topic", "") or "").strip()
         correction = str(row.get("user_correction", "") or "").strip()
         label = correction or topic
-        source_status = str(row.get("source_status", "pending") or "pending")
-        if source_status == "late":
+        source_status = effective_source_status(row)
+        if source_status in {"late", "post_close"} or (source_status == "missing" and not correction):
             label = ""
         details.setdefault(code, []).append(
             {
@@ -202,6 +204,14 @@ def _attribution_details_map(value: Any) -> dict[str, list[dict[str, Any]]]:
             }
         )
     return details
+
+
+def merge_topics(original: Sequence[str], entries: list[dict[str, Any]]) -> list[str]:
+    """Replace just the topic covered by an evidence row, never the whole stock."""
+    covered = {item["topic"] for item in entries}
+    direct = [item["label"] for item in entries if item["label"]]
+    direct.extend(topic for raw in original for topic in _split_attribution_topics(raw) if topic not in covered)
+    return list(dict.fromkeys(direct))
 
 
 def _parse_history(value: Any) -> list[dict[str, Any]]:
@@ -247,21 +257,19 @@ def _add_display_fields(
         enriched["daily_attribution"] = enriched["daily_attribution"].apply(_tags)
     else:
         enriched["daily_attribution"] = [[] for _ in range(len(enriched))]
-    if daily_attribution:
-        enriched["daily_attribution"] = enriched["code"].astype(str).str.zfill(6).map(
-            lambda code: list(daily_attribution.get(code, []))
-        )
-    enriched["daily_attribution_evidence"] = enriched["code"].astype(str).str.zfill(6).map(
-        lambda code: list((attribution_details or {}).get(code, []))
-    )
-    if attribution_details:
-        enriched["daily_attribution"] = enriched["code"].astype(str).str.zfill(6).map(
-            lambda code: [
-                str(item.get("label", ""))
-                for item in attribution_details.get(code, [])
-                if str(item.get("label", ""))
-            ]
-        )
+    labels, evidence, reviews = [], [], []
+    for code, raw in zip(enriched["code"].astype(str).str.zfill(6), enriched["daily_attribution"]):
+        entries = (attribution_details or {}).get(code, [])
+        evidence.append(entries)
+        direct = merge_topics((daily_attribution or {}).get(code, raw), entries)
+        labels.append(direct)
+        reviews.append(list(dict.fromkeys(
+            item["user_correction"] or item["topic"] for item in entries
+            if item["source_status"] == "post_close" and item["topic"] and not direct
+        )))
+    enriched["daily_attribution"] = labels
+    enriched["daily_attribution_evidence"] = evidence
+    enriched["post_close_topics"] = reviews
     enriched["anomaly_badge"] = ""
     if anomaly_badges:
         enriched["anomaly_badge"] = enriched["code"].astype(str).str.zfill(6).map(
@@ -339,9 +347,11 @@ def build_home_relay_payload(
     }
     data = day_data if isinstance(day_data, Mapping) else {}
     attribution_source = data.get("daily_attributions", data.get("daily_attribution"))
+    if isinstance(attribution_source, pd.DataFrame) and "trade_date" in attribution_source:
+        attribution_source = attribution_source[attribution_source["trade_date"].astype(str).eq(trade_date)]
     daily_attribution = _attribution_map(attribution_source)
     attribution_details = _attribution_details_map(attribution_source)
-    if not daily_attribution:
+    if not daily_attribution and isinstance(data.get("daily_attribution"), Mapping):
         daily_attribution = _attribution_map(data.get("daily_attribution"))
     summary = data.get("summary")
     if not isinstance(summary, Mapping) or summary.get("trade_date") != trade_date:
@@ -460,6 +470,7 @@ def load_day_data_readonly(
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
         try:
             row = conn.execute(
                 "SELECT * FROM daily_summary WHERE trade_date = ?", (trade_date,)
@@ -469,6 +480,14 @@ def load_day_data_readonly(
         summary = dict(row) if row else {}
         data: dict[str, Any] = {
             "summary": summary,
+            "cycle_history": _read_only_frame(
+                conn,
+                "SELECT trade_date, emotion_score, emotion_phase FROM daily_summary "
+                "WHERE trade_date < ? AND trade_date GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' "
+                "AND strftime('%Y%m%d',substr(trade_date,1,4)||'-'||substr(trade_date,5,2)||'-'||"
+                "substr(trade_date,7,2),'+0 days')=trade_date ORDER BY trade_date DESC LIMIT 29",
+                trade_date,
+            ),
             "zt_pool": _read_only_frame(
                 conn,
                 "SELECT * FROM zt_pool WHERE trade_date = ? ORDER BY lianban_count DESC, first_seal_time ASC",
@@ -521,29 +540,25 @@ def load_concept_tags_readonly(
     try:
         import duckdb
 
-        conn = duckdb.connect(str(path), read_only=True)
-    except Exception:
+        with duckdb.connect(str(path), read_only=True) as conn:
+            return concept_tags_for_codes(conn, clean)
+    except (duckdb.Error, OSError):
         return {}
-    try:
-        placeholders = ", ".join(["?"] * len(clean))
-        try:
-            rows = conn.execute(
-                f"""
-                SELECT sc.code, cm.concept_name,
-                       CASE WHEN cm.concept_code LIKE 'CUSTOM_%' THEN 0 ELSE 1 END AS priority,
-                       cm.member_count
-                FROM stock_concepts sc
-                INNER JOIN concept_meta cm
-                    ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
-                WHERE sc.code IN ({placeholders})
-                ORDER BY sc.code ASC, priority ASC, cm.member_count ASC, cm.concept_name ASC
-                """,
-                clean,
-            ).fetchall()
-        except Exception:
-            return {}
-    finally:
-        conn.close()
+
+
+def concept_tags_for_codes(conn: Any, codes: Sequence[str]) -> dict[str, list[str]]:
+    """Use the same active overlapping tags for the ladder and the rotation drill-down."""
+    rows = conn.execute(
+        """
+        SELECT sc.code, cm.concept_name,
+               CASE WHEN cm.concept_code LIKE 'CUSTOM_%' THEN 0 ELSE 1 END AS priority,
+               cm.member_count
+        FROM stock_concepts sc
+        INNER JOIN concept_meta cm ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
+        WHERE sc.code IN (SELECT unnest(?)) AND cm.concept_name IS NOT NULL
+        ORDER BY sc.code ASC, priority ASC, cm.member_count ASC, cm.concept_name ASC
+        """, [list(codes)],
+    ).fetchall()
 
     result: dict[str, list[str]] = {}
     for code, concept_name, _, _ in rows:
@@ -850,6 +865,17 @@ def build_cycle_observation(
     }
 
 
+def snapshot_cycle(data: Mapping[str, Any] | None, trade_date: str, themes: list) -> dict[str, Any]:
+    """Use one SQLite snapshot for both the selected session and its comparison series."""
+    summary = (data or {}).get("summary") or {}
+    rows = []
+    if summary.get("trade_date") == trade_date:
+        rows = _json_value(_frame(data.get("cycle_history")).to_dict(orient="records"))
+        display = prepare_prev_lianban_display(summary, data.get("prev_zt_pool"))
+        rows.append({"trade_date": trade_date, **_summary(display)})
+    return build_cycle_observation(rows, trade_date, theme_rows=themes) | {"source": "daily_summary"}
+
+
 def load_cycle_observation_readonly(
     trade_date: str,
     history_db_path: Path | str | None = None,
@@ -1042,11 +1068,15 @@ def load_anomaly_space_readonly(
             by_index[benchmark] = [(day, levels.get(day)) for day in calendar]
         minutes: dict[str, list] = {}
         if "bars_5m" in tables:
-            for code, end, high, close in conn.execute(
-                "SELECT code, bar_time, high, close FROM bars_5m WHERE trade_date = ? "
-                "AND code IN (SELECT unnest(?)) ORDER BY bar_time", [trade_date, codes + benchmarks],
-            ).fetchall():
-                minutes.setdefault(code, []).append((end, high, close))
+            try:
+                for code, end, high, close in conn.execute(
+                    "SELECT code, bar_time, high, close FROM bars_5m WHERE trade_date = ? "
+                    "AND code IN (SELECT unnest(?)) ORDER BY bar_time", [trade_date, codes + benchmarks],
+                ).fetchall():
+                    minutes.setdefault(code, []).append((end, high, close))
+            except duckdb.Error:
+                # Optional intraday evidence cannot invalidate otherwise usable daily bars.
+                minutes.clear()
     except duckdb.Error:
         rows = _pending_anomaly_candidates(candidate_rows, "anomaly_snapshot_unavailable")
         return build_anomaly_space_rows(rows, trade_date) | {"reason": "anomaly_snapshot_unavailable"}
@@ -1064,5 +1094,12 @@ def load_anomaly_space_readonly(
             [row[:-1] for row in bars[-31:]], by_index.get(rule[0], []), trade_date, limit,
             minutes=minutes.get(code), index_minutes=minutes.get(rule[0]),
         )
-        measured.append({**candidate, **projection, "evidence": f"{rule[1]} · {projection['evidence']}"})
+        notes = [rule[1], projection["evidence"]]
+        if rule[0] and not dict(by_index.get(rule[0], [])).get(trade_date):
+            notes.append(f"{rule[0]} 缺 {trade_date} 基准收盘")
+        if not minutes.get(code):
+            notes.append("缺个股 5 分钟线")
+        if rule[0] and not minutes.get(rule[0]):
+            notes.append("缺基准 5 分钟线")
+        measured.append({**candidate, **projection, "evidence": " · ".join(notes)})
     return build_anomaly_space_rows(measured, trade_date)

@@ -10,13 +10,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from src.analytics import prepare_prev_lianban_display
+from src.experience_emotion import load_emotion_readonly
+from src.experience_rotation import load_rotation_readonly
 from src.experience_kline import load_stock_chart_readonly
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.storage.sqlite_market import record_daily_attribution_correction
 from src.experience_readonly import (
     build_home_relay_payload,
-    load_cycle_observation_readonly,
+    snapshot_cycle,
     load_concept_tags_readonly,
     load_day_data_readonly,
     load_anomaly_space_readonly,
@@ -246,10 +247,7 @@ def build_api_payload(
     data = load_day_data_readonly(trade_date, path) if trade_date else None
     data = _attach_concept_tags(data, concept_path)
     theme_observation = load_theme_observations_readonly(trade_date, concept_path)
-    cycle_observation = load_cycle_observation_readonly(
-        trade_date, concept_path, theme_rows=theme_observation.get("rows", []),
-        feedback=prepare_prev_lianban_display(data["summary"], data.get("prev_zt_pool")) if data else None,
-    )
+    cycle_observation = snapshot_cycle(data, trade_date, theme_observation.get("rows", []))
     candidate_rows = []
     if data is not None and hasattr(data.get("zt_pool"), "to_dict"):
         candidate_rows = data["zt_pool"].to_dict(orient="records")
@@ -321,6 +319,19 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path.startswith("/assets/") and self._send_frontend_asset(parsed.path):
+            return
+        if parsed.path in {"/api/v1/emotion", "/api/v1/rotation"}:
+            view = parsed.path.rsplit("/", 1)[1]
+            reader = load_rotation_readonly if view == "rotation" else load_emotion_readonly
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            try:
+                if set(params) != {"date"} or len(params["date"]) != 1:
+                    raise ValueError
+                result = reader(params["date"][0], self.db_path, self.history_db_path)
+            except ValueError:
+                self._send_json({"error": f"invalid_{view}_query"}, 400)
+                return
+            self._send_json(result)
             return
         if parsed.path == "/api/v1/stock-kline":
             params = parse_qs(parsed.query, keep_blank_values=True)

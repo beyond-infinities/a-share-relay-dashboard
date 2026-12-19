@@ -212,6 +212,18 @@ def sync_anomaly_candidates_qfq(
     return len(synced_set), written
 
 
+def _benchmark_closes(raw: pd.DataFrame) -> pd.DataFrame:
+    if not {"date", "close"}.issubset(raw.columns):
+        return pd.DataFrame(columns=["trade_date", "close"])
+    df = pd.DataFrame({
+        "trade_date": pd.to_datetime(raw["date"], errors="coerce").dt.strftime("%Y%m%d"),
+        "close": pd.to_numeric(raw["close"], errors="coerce"),
+    })
+    return df[df["trade_date"].notna() & df["close"].gt(0) & np.isfinite(df["close"])].drop_duplicates(
+        "trade_date", keep="last"
+    )
+
+
 def sync_benchmark_indices(
     *,
     days: int = 120,
@@ -234,25 +246,36 @@ def sync_benchmark_indices(
             f"腾讯{idx_name}({idx_code})",
             bypass_proxy=bypass_proxy,
         )
-        if raw.empty or failed:
-            raw, warn_sina, failed2 = _retry_call(
+        df = _benchmark_closes(raw if not failed else pd.DataFrame())
+        invalid_days = set()
+        if not failed and "date" in raw:
+            requested = pd.to_datetime(raw["date"], errors="coerce").dt.strftime("%Y%m%d")
+            invalid_days = set(requested[requested.between(start_ymd, end_ymd)]) - set(df["trade_date"])
+        if df.empty or invalid_days or (end_date and end_ymd not in set(df["trade_date"])):
+            fallback, warn_sina, failed2 = _retry_call(
                 lambda sym=idx_code: ak.index_zh_daily_sina(symbol=sym),
                 f"新浪{idx_name}({idx_code})",
                 bypass_proxy=bypass_proxy,
             )
-            if raw.empty or failed2:
+            if not failed2:
+                extra = _benchmark_closes(fallback)
+                if df.empty:
+                    df = extra
+                else:
+                    # Fill intervening sessions too, or a multi-session return would be stored as daily.
+                    gap = extra["trade_date"].between(start_ymd, end_ymd) & ~extra["trade_date"].isin(df["trade_date"])
+                    df = pd.concat([df, extra[gap]], ignore_index=True)
+            if df.empty:
                 warnings.append(warn_sina or warn_tx or f"{idx_name}({idx_code}) 拉取失败")
                 continue
-
-        df = raw.copy()
-        if "date" not in df.columns or "close" not in df.columns:
-            warnings.append(f"{idx_name}({idx_code}) 字段缺失")
-            continue
-        df["trade_date"] = pd.to_datetime(df["date"]).dt.strftime("%Y%m%d")
-        df = df.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
-        df["close"] = pd.to_numeric(df["close"], errors="coerce")
-        df = df.dropna(subset=["close"])
+            if end_date and end_ymd not in set(df["trade_date"]):
+                warnings.append(f"{idx_name}({idx_code}) 缺少 {end_ymd} 有效收盘")
+        df = df.sort_values("trade_date")
         df["pct_chg"] = (df["close"].pct_change() * 100.0).round(3)
+        for missing in invalid_days - set(df["trade_date"]):
+            following = df.index[df["trade_date"] > missing]
+            if len(following):
+                df.loc[following[0], "pct_chg"] = np.nan
         df = df[(df["trade_date"] >= start_ymd) & (df["trade_date"] <= end_ymd)]
         if df.empty:
             continue

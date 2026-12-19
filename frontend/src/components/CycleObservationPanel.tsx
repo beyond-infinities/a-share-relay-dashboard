@@ -5,7 +5,7 @@ const names: Record<string, string> = {
   emotion_phase: "阶段", max_height: "最高板", lianban_count: "连板家数", zt_count: "涨停数",
 };
 
-export function CycleObservationPanel({ observation }: { observation: CycleObservation }) {
+export function CycleObservationPanel({ observation, linkToHistory }: { observation: CycleObservation; linkToHistory?: boolean }) {
   const { market, old_cycle, new_cycle_candidates } = observation.cycles;
   const evidence = [
     ["支持证据", market?.support], ["反证", market?.counter_evidence],
@@ -13,7 +13,9 @@ export function CycleObservationPanel({ observation }: { observation: CycleObser
   ] as const;
   return <section className="panel" id="cycle">
     <div className="panel-head"><h2>双层周期观察</h2>
-      <span className="tag">{market?.confirmed ? "证据已满足" : "候选 · 待核"}</span></div>
+      {observation.source === "daily_summary" && <small>依据盘后快照</small>}
+      <span className="tag">{market?.confirmed ? "证据已满足" : "候选 · 待核"}</span>
+      {linkToHistory && <a className="accent cycle-link" href="#emotion">查看情绪走势 →</a>}</div>
     {!market?.phase ? <div className="empty">当日市场周期样本待核</div> : <>
       <div className="phases">
         <div>大周期 <b>{market.phase}</b></div><div>小周期 <b>{market.small_phase ?? "待核"}</b></div>

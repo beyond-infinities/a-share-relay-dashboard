@@ -92,6 +92,6 @@ export default function StockChart({ history, line }: { history: StockHistory; l
     </div>
     <Chart label="前复权日 K、移动均线和成交额" option={option} />
     <p className="hint">共 {bars.length} 根本地日线 · 点击均线图例切换显示，拖动下方滑块缩放区间。</p>
-    <p className="hint">{line == null ? "T+1 测算线待核" : `T+1 测算线 ${line} 元 · 仅为基准收平情景下的测算`}</p>
+    <p className="hint" title={line?.toString()}>{line == null ? "T+1 测算线待核" : `T+1 测算线约 ${line.toFixed(2)} 元 · 仅为基准收平情景下的测算`}</p>
   </>;
 }

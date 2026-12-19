@@ -1,8 +1,9 @@
 import { useState } from "react";
 import type { AnomalySpaceRow, Board, OpenStock } from "../types";
 import { DeviationSpaceChart } from "./DeviationSpaceChart";
+import { fixed } from "../format";
 
-const pct = (value: number | null) => value == null ? "待核" : value.toFixed(2) + "%";
+const pct = (value: number | null) => fixed(value, "%");
 const labels: Record<string, string> = {
   history_snapshot_missing: "缺少历史库", history_snapshot_unavailable: "历史库暂不可读",
   anomaly_snapshot_unavailable: "日线或基准样本不可读",
@@ -10,7 +11,8 @@ const labels: Record<string, string> = {
 
 function Steps({ step }: { step: Board | null }) {
   return step ? <><td>{step.preclose.toFixed(2)} → {step.limit_price.toFixed(2)}</td>
-    <td>{step.line_10} / {step.line_30}</td><td>{step.below ? "未触" : "触线"}</td></> : <td colSpan={3}>观察期外 · 待核</td>;
+    <td title={step.line_10 + " / " + step.line_30}>{fixed(step.line_10, "", 4)} / {fixed(step.line_30, "", 4)}</td>
+    <td>{step.below ? "未触" : "触线"}</td></> : <td colSpan={3}>观察期外 · 待核</td>;
 }
 
 function Scenario({ row, open }: { row: AnomalySpaceRow; open: OpenStock }) {
@@ -35,7 +37,7 @@ function Scenario({ row, open }: { row: AnomalySpaceRow; open: OpenStock }) {
       <div className="table-wrap"><table>
         <thead><tr><th>起始日</th><th>空间变化</th><th>首板前收 → 涨停</th><th>10 日 / 30 日线</th>
           <th>首板</th><th>次日前收 → 涨停</th><th>10 日 / 30 日线</th><th>次日</th><th>两板均未触</th></tr></thead>
-        <tbody>{row.paths.map(p => <tr key={p.start}><td>T+{p.start}</td><td>{p.release_pp > 0 ? "+" : ""}{p.release_pp} pp</td>
+        <tbody>{row.paths.map(p => <tr key={p.start}><td>T+{p.start}</td><td title={String(p.release_pp)}>{fixed(p.release_pp, " pp")}</td>
           <Steps step={p.first} /><Steps step={p.second} />
           <td>{p.both_below == null ? "待核" : p.both_below ? "是" : "否"}</td></tr>)}</tbody>
       </table></div>

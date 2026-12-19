@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fetchStockHistory } from "../api/client";
+import { fixed } from "../format";
 import type { AnomalySpaceRow, Stock, StockHistory } from "../types";
 
 const StockChart = lazy(() => import("./StockChart"));
@@ -7,10 +8,6 @@ const StockChart = lazy(() => import("./StockChart"));
 type Props = {
   stock: Stock; date: string; anomaly?: AnomalySpaceRow; onClose: () => void;
 };
-
-function unit(value: number | null | undefined, suffix: string) {
-  return value == null ? "待核" : value + suffix;
-}
 
 export function StockChartDialog({ stock, date, anomaly, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -56,10 +53,10 @@ export function StockChartDialog({ stock, date, anomaly, onClose }: Props) {
         {stock.board_shape && <div className="stock-context">
           <span>{stock.industry} · {stock.board_shape} {stock.limit_stat}</span>
           <span>首封 {stock.first_seal_time || "待核"}　末封 {stock.last_seal_time || "待核"}</span>
-          <span>炸板 {unit(stock.bomb_count, " 次")}</span>
-          <span>封单 {unit(stock.seal_yi, " 亿")}</span>
-          <span>封单占流值 {unit(stock.float_mv_yi && stock.seal_yi != null ? stock.seal_ratio_pct : null, "%")}</span>
-          <span>流值 {unit(stock.float_mv_yi, " 亿")}</span>
+          <span>炸板 {fixed(stock.bomb_count, " 次", 0)}</span>
+          <span>封单 {fixed(stock.seal_yi, " 亿")}</span>
+          <span>封单占流值 {fixed(stock.float_mv_yi && stock.seal_yi != null ? stock.seal_ratio_pct : null, "%")}</span>
+          <span>流值 {fixed(stock.float_mv_yi, " 亿")}</span>
         </div>}
         {error || unavailable ? <div className="empty" role="alert">
           {error || "历史库暂不可读"}　<button onClick={() => retry(n => n + 1)}>重试</button>

@@ -1,0 +1,24 @@
+.rotation-mode, .rotation-grid { display: grid; gap: 18px; }
+.rotation-mode { grid-template-columns: auto 1fr; align-items: center; color: #516482; font-size: 13px; }
+.rotation-mode .switches { background: #e3eaf5; }
+.rotation-mode .switches button { font-size: 14px; padding: 6px 16px; }
+.rotation-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+.rank-panel .chart { height: 427px; }
+.rotation-heat .table-wrap { max-height: none; margin: 0 14px 14px; }
+.rotation-heat table { border-spacing: 2px; font-size: 12px; }
+.rotation-heat :is(th, td) { padding: 0 6px; min-width: 46px; height: 24px; text-align: center; border: 0; border-radius: 3px; }
+.rotation-heat :is(th,td):first-child { text-align: left; position: sticky; left: 0; background: white; max-width: 135px; text-overflow: ellipsis; overflow: hidden; }
+.rotation-stocks .panel-head { flex-wrap: wrap; justify-content: flex-start; gap: 14px; }
+.rotation-stocks select { max-width: 100%; color: #204f9c; }
+.rotation-stocks :is(th, td):first-child { position: sticky; left: 0; background: white; }
+.rotation-stocks th:first-child { z-index: 2; }
+@media(max-width: 1120px) {
+  .rotation-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media(max-width: 680px) {
+  .rotation-mode { grid-template-columns: 1fr; justify-items: start; gap: 8px; }
+  .rotation-heat .table-wrap { margin: 0 6px 10px; }
+  .rotation-heat :is(th,td):first-child { max-width: 98px; }
+  .rotation-grid { gap: 12px; }
+  .rank-panel .chart { height: 365px; }
+}

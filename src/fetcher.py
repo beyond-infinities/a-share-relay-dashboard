@@ -10,6 +10,9 @@ from typing import Callable, Iterator
 
 import akshare as ak
 import pandas as pd
+import requests
+
+from src.limit_reasons import fetch_review
 
 
 @contextmanager
@@ -110,19 +113,12 @@ def normalize_zt_pool(raw: pd.DataFrame) -> pd.DataFrame:
     """Normalize ak.stock_zt_pool_em output to internal schema."""
     if raw.empty:
         return pd.DataFrame()
-    attribution_field = next(
-        (
-            name
-            for name in ("涨停原因", "涨停原因/概念", "涨停原因及概念", "原因")
-            if name in raw.columns
-        ),
-        None,
-    )
-    daily_attribution = (
-        raw[attribution_field].fillna("").astype(str).str.strip()
-        if attribution_field
-        else pd.Series("", index=raw.index, dtype="object")
-    )
+    daily_attribution = pd.Series("", index=raw.index, dtype="object")
+    for name in ("涨停原因", "涨停原因/概念", "涨停原因及概念", "原因"):
+        if name in raw.columns:
+            daily_attribution = daily_attribution.mask(
+                daily_attribution.eq(""), raw[name].fillna("").astype(str).str.strip()
+            )
     df = pd.DataFrame(
         {
             "code": raw["代码"].astype(str).str.zfill(6),
@@ -379,9 +375,20 @@ def fetch_day_pools(
         warnings.append(err)
     has_failure = has_failure or failed
 
+    unsafe = has_failure or bool(warnings)
+    pool = normalize_zt_pool(zt_raw)
+    if not unsafe and not pool.empty and pool["daily_attribution"].eq("").any():
+        try:
+            reasons = fetch_review(trade_date, pool, bypass_proxy=bypass_proxy)
+        except (requests.RequestException, ValueError, OSError):
+            reasons = {}
+        pool["post_close_reason"] = pool["code"].map(reasons).fillna("")
+        missing = int((pool["daily_attribution"].eq("") & pool["post_close_reason"].eq("")).sum())
+        if missing:
+            warnings.append(f"{trade_date}: {missing} 只涨停股缺可核当日归因，保留行情")
     return (
         {
-            "zt_pool": normalize_zt_pool(zt_raw),
+            "zt_pool": pool,
             "prev_zt_pool": normalize_prev_zt_pool(prev_raw),
             "zb_pool": normalize_zb_pool(zb_raw),
             "dt_pool": normalize_dt_pool(dt_raw),
@@ -389,5 +396,5 @@ def fetch_day_pools(
         warnings,
         # Out-of-window ValueError is not transient, but its empty frame must
         # never replace a retained pool. A legitimate empty DT has no warning.
-        has_failure or bool(warnings),
+        unsafe,
     )

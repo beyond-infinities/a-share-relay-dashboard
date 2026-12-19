@@ -1,9 +1,10 @@
 import { lazy, Suspense, useState } from "react";
 import type { HomeRelayPayload, OpenStock, RiskPools, RiskRow, Tier } from "../types";
-import { StockButton } from "./RelayLadderTable";
+import { Labels, StockButton } from "./RelayLadderTable";
+import { fixed } from "../format";
 
 const Chart = lazy(() => import("./Chart"));
-const pct = (value?: number | null) => value == null ? "待核" : value + "%";
+const pct = (value?: number | null) => fixed(value, "%");
 const sign = (value: number | null) => !value ? "" : value > 0 ? "up" : "down";
 const groups = [
   ["broken_high", "高标断板"], ["limit_up_failed", "炸板"], ["limit_down", "跌停"],
@@ -26,7 +27,7 @@ function PromotionChart({ rows }: { rows: Tier[] }) {
     ],
     series: [
       { name: "晋级率 (%)", type: "bar", barMaxWidth: 34, itemStyle: { color: "#487ddf", borderRadius: 3 },
-        data: rows.map(row => row.promotion_rate), label: { show: true, position: "top", formatter: "{c}%" } },
+        data: rows.map(row => row.promotion_rate) },
       { name: "平均涨幅 (%)", type: "line", yAxisIndex: 1, symbolSize: 8, itemStyle: { color: "#d77a24" },
         data: rows.map(row => row.avg_pct), connectNulls: false },
     ],
@@ -59,16 +60,16 @@ function Funnel({ rows, gap, open }: { rows: Tier[]; gap: string; open: OpenStoc
 function RiskCells({ row, pool }: { row: RiskRow; pool: keyof RiskPools }) {
   switch (pool) {
     case "broken_high": return <>
-      <td>{row.yesterday_lianban} 板</td><td>{pct(row.turnover_rate)}</td><td>{row.amount_yi ?? "待核"}</td>
-      <td className="label-cell">{row.concept_tags?.join("、")}</td>
+      <td>{row.yesterday_lianban} 板</td><td>{pct(row.turnover_rate)}</td><td>{fixed(row.amount_yi)}</td>
+      <td className="label-cell"><Labels items={row.concept_tags ?? []} /></td>
     </>;
     case "limit_up_failed": return <>
       <td>{row.first_seal_time || "待核"}</td><td>{row.bomb_count ?? "待核"}</td>
-      <td>{row.limit_stat || "—"}</td><td>{row.amount_yi ?? "待核"}</td>
+      <td>{row.limit_stat || "—"}</td><td>{fixed(row.amount_yi)}</td>
     </>;
     case "limit_down": return <>
       <td>{row.continuous_dt ?? "待核"}</td><td>{row.open_count ?? "待核"}</td>
-      <td>{row.last_seal_time || "待核"}</td><td>{row.seal_yi ?? "待核"}</td>
+      <td>{row.last_seal_time || "待核"}</td><td>{fixed(row.seal_yi)}</td>
     </>;
   }
 }

@@ -224,9 +224,10 @@
 - D16c 在 D17 升级为 `anomaly_space.schema_version=2`。外层 v1 保持不变。按目标日批量只读个股、基准和交易日，交易日取全市场日线、指数与可用市场日表的并集。连续 11 / 31 个对齐样本分别支持 10 / 30 日原始最大偏离，沿用异动引擎前收复权。窗口缺日、停牌、基准缺失、近 45 日有效交易样本含 ST 或涨停幅度无法核实则不生成未来路径。触线字段可为 null。所有候选保留，缺项写入 `missing`。
 - `distance.close_pct` 为当日两条测算线中较低者相对收盘的空间。`pullback.close_pct` 为当日最高至收盘回落。盘中要求 48 根同日 5 分钟线的时间、最高和收盘与日线相符。取 15:00 前各完成时点，从截至当时最高到该时点收盘的最大回落为 `pullback.intraday_pct`。有同时点基准才计算两线相对各时点收盘的最小距离 `distance.intraday_pct`，缺证为 null。日线最高不作为盘中距离代理。
 - `src.anomaly_projection.project_space` 假设基准及等待期收平、适用涨停幅度不变。分别以 T+1 至 T+5 为首板日，`paths[]` 给出 `start, first, second, both_below, release_pp`。每步按模拟前收重算涨停价（四舍五入到分）、滚动 10/30 日线、相对前收空间及严格未触线标记。第二步使用第一步涨停价。触线含等号，末日起步的第二步及双板结论为 null。`release_pp` 相对当日收盘距离，单位为百分点。`trigger_line_headroom_pct` 专指 T+1 空间。最早通过的起始偏移为 `first_start, pair_start`。`groups` 的 `space_release, first_board_untriggered, two_board_untriggered` 仅存对应 `{code}` 引用，明细统一读取 `rows`。不设置接近或回落阈值，不评级或推断监管事实。
-- D16d 在同一载荷增加 `cycle_observation`。它按 `hist_market_daily` 的目标日前历史快照构建市场大周期和小周期双层观察，并把题材行分为 `old_cycle`、`new_cycle_candidates` 和 `unknown`。市场行同时保留 `support`、`counter_evidence`、`unmet`、`missing`、`evidence_as_of` 和 `big_phase_confirmed`。主升候选只有在连续性证据满足后才确认，单日修复不确认主升。新周期候选不会切换大周期，缺证标为待核，不改历史评分、不回填未来数据、不触发交易。 历史表缺少红盘率列时保持缺项，接口通过 `load_cycle_observation_readonly(..., feedback=...)` 传入同日按 D04 核验的昨日连板反馈。
+- D16d 在同一载荷增加 `cycle_observation`。首页按 SQLite `daily_summary` 所选日和此前最多 29 个有效日期的盘后快照构建市场大周期和小周期双层观察，并把题材行分为 `old_cycle`、`new_cycle_candidates` 和 `unknown`。市场行同时保留 `support`、`counter_evidence`、`unmet`、`missing`、`evidence_as_of` 和 `big_phase_confirmed`。主升候选只有在连续性证据满足后才确认，单日修复不确认主升。新周期候选不会切换大周期，缺证标为待核，不改历史评分、不回填未来数据、不触发交易。 目标日与首页使用同一份 D04 样本，分差和持续性均使用同源历史。独立的 `load_cycle_observation_readonly` 仍可核对日线重建结果，不能将重建值混入盘后快照。
 - D04 对昨日连板反馈增加展示状态 `prev_lb_sample_status` 和 `prev_lb_sample_count`。`ready` 只表示存在可核的 `yesterday_lianban >= 2` 样本，`missing` 表示样本为空，`pending` 表示字段或样本不可核。状态不是重新评分，缺样本时 `prev_lb_avg_pct`、`prev_lb_win_rate`、晋级率和简报中的昨日连板反馈均显示待核，不用全体涨停或首板样本替代。有效样本保留原值，停复牌匹配、评分和存储路径不变。
 - `home` 只允许展示盘面汇总、指数、情绪和同步时间等公开字段，明确排除 `daily_summary.notes`。`relay` 含 `funnel`、按过滤条件生成的 `ladder`、可选 `first_board` 以及 `risk.broken_high / limit_up_failed / limit_down`。梯队行的 `concept_tags` 是 DuckDB F10 长期概念，`daily_attribution` 是按日题材的最终显示标签，两者并列且互不替代。`daily_attribution_evidence` 保留原题材、原始原因、来源、时间、AI 初判、纠正和历史。没有接口字段时返回空数组并保留 pending 证据，不从后续行情反推。
+- 原文与明细按日期和代码逐股合并，有效纠正优先，晚到消息保持隔离。授权盘后同步中东财缺原因时，补查智股网同日公开复盘的逐股涨停原因，验证日期、代码、名称和首封时间。只取匹配的涨停原因，不采纳评论、预案或晚间消息。标为 `source_status=post_close` 的资料仅以 `post_close_topics` 展示，附盘后来源，与盘中归因分开，不回填原始涨停池或加入盘中证据。读取页面不触发外部请求。
 - `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
 - 接力反馈沿用 `relay.funnel` 与 `relay.risk`，独立于梯队筛选。`home.prev_lb_sample_status` 非 ready 时，漏斗与 `broken_high` 为空，`relay.broken_summary` 为 null。样本可核时按昨日二板及以上核对断板，返回断板数 `count`、红盘数 `positive` 及跌幅至少 8% 的 `down_8_or_more`。漏斗直接使用快照统计，分母为零时三个比率为空。有样本时保留原始零值。晋级名单只允许代码、名称、行业和今日板数。
 - 首板与梯队共用展示字段。断板保留 F10 概念与换手率。炸板补充 `amount_yi`，跌停补充 `continuous_dt, open_count, last_seal_time, seal_yi`，金额单位为亿元。两个当日全市场池不受昨日样本状态影响。缺少明细不代表零风险。
@@ -248,6 +249,21 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 - v1 返回 `kind=stock_kline_readonly, read_only=true, schema_version=1, code, trade_date, data_date, status, reason, truncated, bars`。目标日有有效日线为 ready。只有更早记录时为 partial，`data_date` 为末根日期，`reason=target_bar_missing`。缺库、不可读或无有效记录时为 missing，对应 `history_missing, history_unavailable, no_valid_bars`，日期锚点为空，日线列表为空。
 - 仅取截至复盘日的规范交易日期。按日线、可用指数及市场日表的日期并集检查内部缺口。跳过已知停牌，缺行或无效价格会截断复权链，前收无效则从该日开始。发生截断时 `truncated=true`。对可核序列调用既有 `compute_qfq_bars_and_mas`，末根为前复权锚点，先算均线再由前端截取显示范围。
 - `bars` 升序返回 `trade_date, qfq_open, qfq_high, qfq_low, qfq_close, pct_chg, amount_yi, turnover, MA3, MA5, MA7, MA20, MA30, MA250`，成交额为亿元，涨幅与换手为百分数。均线未满窗口或非有限值为 null。T+1 测算线只复用首页同股同日已核的 D16c 首日两线中较低者，缺当日日线或测算证据时隐藏。
+
+#### 3.5.7 情绪周期的日线广度与历史趋势
+
+`GET /api/v1/emotion?date=20240108` 仅接受一份有效的八位复盘日。其他查询返回 HTTP 400 和 `invalid_emotion_query`。调用 `src.experience_emotion.load_emotion_readonly(trade_date, db_path, history_db_path)`，返回 `schema_version=1, kind=emotion_readonly, read_only=true, trade_date, breadth, history`。两库独立只读，缺库或读取失败保留另一侧的结果。无写入、补取或个人数据。
+
+- `breadth` 对应所选日的 [市场广度](#所选复盘日的市场广度与涨幅分布)，保留 `trade_date, row_count, excluded_status_count, invalid_pct_count, sample_count, declines, zeros, advances` 计数与按原值升序的 `samples` 二元组列表（代码、涨跌幅百分数）。`rebuilt_counts` 为同日重建的上涨、下跌家数或 null，`summary_matches` 沿用原有核对口径。状态 `ready, empty, missing, unavailable` 分别为有样本、全部被排除、无明细、读取失败。
+- `history` 返回 `status, rows`，状态为 `ready, missing, unavailable`。沿用情绪页最近入库的最多 60 个有效盘后日期，按日期升序，独立于所选日。明确标注范围，日表倒序。图表与日表共用 `trade_date, emotion_score, emotion_phase, sh_index_close, sh_index_pct, zt_count, dt_count, lianban_count, max_height, zb_rate, prev_lb_avg_pct, promo_1_to_2_rate, promo_2_to_3_rate, prev_lb_sample_status, prev_lb_sample_count`。
+- 仅所选日使用同日昨日涨停池核实连板样本，明细表或字段不可核时待核。其他日期沿用本行样本计数。D04 缺项保留 null，显示断点。既有情绪评分与阶段原样展示，与 D16d 双层观察分别取证，不用趋势末日替代所选日。
+
+#### 3.5.8 题材与行业轮动
+
+`GET /api/v1/rotation?date=20240108` 仅接受一个有效八位日期，非法参数返回 HTTP 400 与 `invalid_rotation_query`。调用 `src.experience_rotation.load_rotation_readonly(trade_date, db_path, history_db_path)`，返回 `schema_version=1, kind=rotation_readonly, read_only=true, trade_date, status, stocks, tagged_count, concept, industry`。缺目标日涨停池为 missing，读取失败为 unavailable，有数据为 ready。
+
+- `stocks` 为按板数降序、首封时间升序的所选日涨停股，字段限股票代码、名称、行业、概念、板数、板型、涨停统计、封板时间、炸板次数、换手率与金额。按代码保留单份记录。概念组允许交叉，行业缺值归为未分类。当前概念关系不作为历史时点的涨停原因。
+- 两个维度各返回 `groups`（名称、成员代码、涨停数、连板数、最高板、封单亿元）、`dates` 与 `heat`（名称、对应各日的涨停数）。按旧页排序取当日前 15 组画堆叠柱，名单可选全部组。热力图按截至所选日最近 10 个有数据日期的累计涨停数取前 15 组，概念取 `concept_daily`，保留全零日期，仅在当日无记录时沿用当日标签统计，行业取已入库涨停池。组内有封单缺项时总额为 `null`，仅沿用已知小计作同档排序。少于两日不绘制趋势。无同步或写入。
 
 ### 3.6 项目级 Codex 岗位（公开配置）
 
@@ -364,6 +380,8 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
+| `v1.16.0-dev` | 2026-12-19 | 盘后数据一致性与题材轮动 | 双层周期按盘后同源序列取证，按股核对盘后来源，补充只读 `/api/v1/rotation`。 |
+| `v1.16.0-dev` | 2026-12-19 | D17 情绪周期迁移 | 只读 `/api/v1/emotion` 分别返回所选日广度与最近入库的情绪趋势。 |
 | `v1.16.0-dev` | 2026-12-19 | D17 接力反馈与日 K 迁移 | 补齐全市场漏斗、断板摘要及风险明细，增加按日只读 `/api/v1/stock-kline`，保留实际末根日期与复权缺口。 |
 | `v1.16.0-dev` | 2026-12-19 | D17 独立首页与复盘 | 异动子载荷 v2，补逐日路径、同日盘中证据和缺项。五段草稿补分时缓存核验、逐日请求额度、按日成交与纠正。保留兼容页面及旧 API。 |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 新增[一次只读试发](INBOX_NOTIFICATION.md)的本机绑定、尝试记录、产品端发送与原主写只读核对命令。日常需求命令不自动投递。 |

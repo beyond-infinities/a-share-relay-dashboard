@@ -1,4 +1,4 @@
-import type { HomeRelayPayload, Filters, StockHistory } from "../types";
+import type { EmotionPayload, HomeRelayPayload, Filters, RotationPayload, StockHistory } from "../types";
 
 export async function fetchHomeRelay(filters: Filters & { date: string }, signal: AbortSignal): Promise<HomeRelayPayload> {
   const params = new URLSearchParams();
@@ -14,6 +14,47 @@ export async function fetchHomeRelay(filters: Filters & { date: string }, signal
       !["ready", "missing"].includes(data.status) || (filters.date && data.trade_date !== filters.date) ||
       (data.status === "ready" && data.anomaly_space?.schema_version !== 2)) {
     throw new Error("日期或接口版本不匹配，请检查本地服务版本。");
+  }
+  return data;
+}
+
+export async function fetchRotation(date: string, signal: AbortSignal): Promise<RotationPayload> {
+  const response = await fetch(`/api/v1/rotation?${new URLSearchParams({ date })}`, {
+    headers: { Accept: "application/json" }, cache: "no-store", signal,
+  });
+  if (!response.ok) throw new Error("轮动数据暂不可用");
+  const data: RotationPayload = await response.json();
+  if (data.kind !== "rotation_readonly" || data.schema_version !== 1 || data.read_only !== true ||
+      data.trade_date !== date || !Array.isArray(data.stocks) || !["ready", "missing", "unavailable"].includes(data.status) ||
+      (data.status === "ready") !== (data.stocks.length > 0) ||
+      [data.concept, data.industry].some(group => !Array.isArray(group.groups) ||
+        !Array.isArray(group.dates) || !Array.isArray(group.heat) ||
+        group.dates.length > 10 || group.dates.some((d, i) => !/^\d{8}$/.test(d) || d > date ||
+          (i > 0 && group.dates[i - 1] >= d)) ||
+        group.heat.some(row => row.values.length !== group.dates.length))) {
+    throw new Error("轮动数据与所选日期不匹配");
+  }
+  return data;
+}
+
+export async function fetchEmotion(date: string, signal: AbortSignal): Promise<EmotionPayload> {
+  const response = await fetch(`/api/v1/emotion?${new URLSearchParams({ date })}`, {
+    headers: { Accept: "application/json" }, cache: "no-store", signal,
+  });
+  if (!response.ok) throw new Error("情绪数据暂不可用");
+  const data: EmotionPayload = await response.json();
+  const day = data.breadth, history = data.history;
+  if (data.kind !== "emotion_readonly" || data.schema_version !== 1 || data.read_only !== true ||
+      data.trade_date !== date || day?.trade_date !== date ||
+      !["ready", "empty", "missing", "unavailable"].includes(day.status) ||
+      !Array.isArray(day.samples) || day.samples.length !== day.sample_count ||
+      (day.status === "ready") !== (day.sample_count > 0) ||
+      day.samples.some(([code, value]) => typeof code !== "string" || !Number.isFinite(value)) ||
+      !["ready", "missing", "unavailable"].includes(history?.status) || !Array.isArray(history.rows) ||
+      history.rows.length > 60 || (history.status === "ready") !== (history.rows.length > 0) ||
+      history.rows.some((row, index) => !/^\d{8}$/.test(row.trade_date) ||
+        (index > 0 && row.trade_date <= history.rows[index - 1].trade_date))) {
+    throw new Error("情绪接口日期或格式不匹配");
   }
   return data;
 }

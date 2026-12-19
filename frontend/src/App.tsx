@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { fetchHomeRelay } from "./api/client";
 import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
@@ -10,6 +10,9 @@ import { ThemePanel } from "./components/ThemePanel";
 import type { HomeRelayPayload, Filters, Stock } from "./types";
 import "./styles.css";
 
+const EmotionPage = lazy(() => import("./components/EmotionPage"));
+const RotationPage = lazy(() => import("./components/RotationPage"));
+const currentAnchor = () => window.location.hash || "#overview";
 const initial: Filters & { date: string } = {
   date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false,
 };
@@ -22,6 +25,23 @@ export default function App() {
   const [error, setError] = useState("");
   const [stock, openStock] = useState<Stock | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [anchor, setAnchor] = useState(currentAnchor);
+  const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
+  const page = emotion ? "emotion" : rotation ? "rotation" : "home";
+
+  useEffect(() => {
+    function navigate() {
+      openStock(null);
+      setAnchor(currentAnchor());
+    }
+    window.addEventListener("hashchange", navigate);
+    return () => window.removeEventListener("hashchange", navigate);
+  }, []);
+
+  useEffect(() => {
+    if (page !== "home") window.scrollTo(0, 0);
+    else if (payload) document.getElementById(anchor.slice(1))?.scrollIntoView();
+  }, [page, anchor, payload?.trade_date]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,13 +75,23 @@ export default function App() {
           <path d="M8 18v5m8-11v8m8-13v9" stroke="white" strokeWidth="4"/>
         </svg>A股短线复盘台
       </a>
-      <nav><a href="#overview">行情总览</a><a href="#ladder">连板梯队</a><a href="#themes">题材观察</a>
-        <a href="#feedback">接力反馈</a><a href="#space">异动空间</a><a href="#cycle">情绪周期</a></nav>
+      <nav aria-label="复盘导航">
+        <a href="#overview" aria-current={anchor === "#overview" ? "page" : undefined}>行情总览</a>
+        <a href="#ladder" aria-current={anchor === "#ladder" ? "page" : undefined}>连板梯队</a>
+        <a href="#rotation" aria-current={rotation ? "page" : undefined}>题材轮动</a>
+        <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
+        <a href="#space" aria-current={anchor === "#space" ? "page" : undefined}>异动空间</a>
+        <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a></nav>
       <span className="mode">本地只读</span>
     </div></header>
     <main id="overview">
       <section className="toolbar">
-        <div><h1>盘后总览</h1>{ready && <span className="muted">{payload.home.synced_at ? "快照 " + payload.home.synced_at : "同步时间待核"}</span>}</div>
+        <div><h1>{emotion ? "情绪周期" : rotation ? "题材轮动" : "盘后总览"}</h1>
+          {ready && <div className="snapshot muted">
+            <span>交易日 {iso(date)}</span>
+            <span>{payload.home.synced_at ? "同步于 " + payload.home.synced_at : "同步时间待核"}</span>
+          </div>}
+        </div>
         <div className="controls">
           <input type="date" aria-label="交易日期" value={iso(date)}
             onChange={e => load({ ...query, date: e.target.value.replace(/-/g, "") })} />
@@ -72,8 +102,14 @@ export default function App() {
       {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query })}>重试</button></div>}
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
       {payload?.status === "missing" && <div className="notice">所选日期没有可核实的盘后快照，请切换交易日。</div>}
-      {ready && <>
-        <MetricCards home={payload.home} />
+      {ready && <MetricCards home={payload.home} />}
+      {emotion && date && (payload || error) && <Suspense fallback={<div className="notice">载入情绪周期…</div>}>
+        <EmotionPage key={date} date={date} cycle={ready ? payload.cycle_observation : undefined} />
+      </Suspense>}
+      {rotation && ready && <Suspense fallback={<div className="notice">载入题材轮动…</div>}>
+        <RotationPage key={date} date={date} open={openStock} />
+      </Suspense>}
+      {page === "home" && ready && <>
         <div className="primary-grid">
           <section className="panel" id="ladder">
             <div className="panel-head">
@@ -110,11 +146,11 @@ export default function App() {
         </div>
         <RelayFeedback payload={payload} open={openStock} />
         <AnomalyPanel rows={payload.anomaly_space.rows} open={openStock} />
-        {stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
-          anomaly={payload.anomaly_space.rows.find(row => row.code === stock.code)} />}
-        <CycleObservationPanel observation={payload.cycle_observation} />
+        <CycleObservationPanel observation={payload.cycle_observation} linkToHistory />
       </>}
-      <footer>本地行情快照 · 梯队筛选仅作用于连板和首板列表
+      {ready && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
+        anomaly={payload.anomaly_space.rows.find(row => row.code === stock.code)} />}
+      <footer>本地行情快照 · {page !== "home" ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
         {ready && <a className="accent" href={`/?classic=1&trade-date=${date}`}>　兼容页与当日归因纠正 ↗</a>}
       </footer>
     </main>
