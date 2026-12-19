@@ -162,6 +162,7 @@
 - `<id>.request.json` 原文不可变。v1 含 `id, role, summary, created`，id 为 32 位小写十六进制。v2 增加 `proposer, kind, priority, blocking, steps, expected, criteria`。来源、提议值与后续评审结果分开。短格式可先留空，评审必须补齐类型、优先级、阻塞、预期、验收标准和目标版本。
 - `<id>.receipt.json` v1 的 `id, status, note, updated, owner` 仍可读，标记历史来源，旧 done 不补造用户验收，旧 active 和 deferred 重新评审后再开发。读取不迁移。v2 含 `id, request_hash, legacy, events`，保留旧回执和顺序历史。每个事件记录 `status, role, actor, note, updated, by_user`，评审附 `plan`，重复项附 `duplicate_of`。读取时校验原文摘要和流转规则。无回执为 pending。损坏条目单列，不覆盖或隐藏其他需求。
 - `status / inbox / check / audit` 只读。`claim / plan / release / takeover / reset / request / triage / confirm / duplicate / verdict / reply` 仅写本机协作文件。固定 `write.lock` 短时非阻塞系统锁内重读，原子替换单个文件。需求更新核对 `ticket`（原文与当前回执摘要合成的 SHA-256），工程操作另核对登记 revision、会话、分支和 HEAD。命令返回 JSON，成功退出 0，拒绝或不可用退出 1，参数错误退出 2。详见[协作约定](AI_COLLABORATION.md)和[需求流程](REQUESTS.md)。
+- `sequence-status` 对活动序列继续校验当前登记 revision、owner、branch、HEAD 和工作范围。活动绑定失效时只返回错误，不能自动换绑。`sequence-rebind --expect REVISION --by-user` 是显式恢复动作，只允许当前登记主写在没有 `reserved` 投递时执行，保留原有顺序、游标、授权、投递记录及投递时的历史 revision/thread 后刷新绑定。已完成但登记已变化的旧序列返回 `bound=false, completed=true, stale=true` 和只读诊断，不阻塞新流程。`sequence-start --expect REVISION --by-user --order ID...` 只接受用户已经逐项确认的显式顺序，要求首项 active、其余项 ready，先把已完成旧序列归档为 `inbox-sequence.json.archive-<sha16>.json`，再创建新绑定。命令不自动续接、补发或改变需求回执。
 - `inbox` 返回 items 和 damaged。每项提供原文、当前 plan、receipt、ticket，重复项含主单当前结果。按 ID 查询附 history 和 legacy。`--brief` 只读摘要，`--open` 排除已关闭及已归并项。缺原文的孤立回执列入 damaged，不自动重建。PM 可用 `verdict` 记录用户验收或退回，主写据此关闭或返工。用户当面向主写验收时可直接留证关闭。
 
 #### 3.5.1 原主写一次只读查收试发

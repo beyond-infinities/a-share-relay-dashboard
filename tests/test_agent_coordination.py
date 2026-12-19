@@ -811,3 +811,115 @@ def test_d13_binding_failure_returns_diagnostic_error(checkout):
     result = invoke("sequence-bind-existing", "--expect", rev)
     assert result["sequence"]["bound"] is False
     assert "one active D13-3" in result["sequence"]["error"]
+
+
+def test_sequence_rebind_requires_explicit_user_action_and_preserves_order(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    controller = example("product", "ENHANCEMENT")
+    next_item = example("product", "RESEARCH")
+    change(controller, "triage", "controller", "--target", "D13-3", "--related", next_item)
+    change(controller, "confirm", "approved", "--by-user")
+    change(next_item, "triage", "next", "--target", "D14")
+    change(next_item, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    active = change(controller, "reply", "active", "start", "--expect", rev)
+    before = json.loads(desk.file(desk.SEQUENCE_FILE).read_bytes())
+    before["deliveries"][controller] = {
+        "taskId": controller,
+        "dispatchId": desk._sequence_digest("dispatch", controller),
+        "messageId": desk._sequence_digest("message", controller),
+        "threadId": before["thread"],
+        "ticket": active["ticket"],
+        "revision": before["revision"],
+        "outcome": "unknown",
+        "updated": desk.now(),
+    }
+    desk._sequence_save(before)
+    monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000015")
+    current = appoint(invoke("status")["revision"], "takeover")
+    rebound = invoke("sequence-rebind", "--expect", current, "--by-user")
+    assert rebound["sequence"]["bound"] is True
+    after = rebound["sequence"]
+    assert after["order"] == before["order"]
+    assert after["cursor"] == before["cursor"]
+    assert after["revision"] == current
+    assert after["controller_ticket"] == active["ticket"]
+    assert after["deliveries"][controller]["revision"] == before["deliveries"][controller]["revision"]
+    assert invoke("sequence-status")["bound"] is True
+
+
+def test_sequence_start_rejects_stale_ready_history_for_active_controller(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    controller = example("product", "ENHANCEMENT")
+    change(controller, "triage", "controller", "--target", "D16b")
+    change(controller, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    change(controller, "reply", "active", "start", "--expect", rev)
+    rev = invoke("status")["revision"]
+    change(controller, "reply", "verify", "pause", "--expect", rev)
+    rev = invoke("status")["revision"]
+    change(controller, "reply", "active", "resume", "--expect", rev)
+    current = invoke("status")["revision"]
+    result = invoke("sequence-start", "--expect", current, "--by-user", "--order", controller)
+    assert result["sequence"]["bound"] is False
+    assert "user-ready" in result["sequence"]["error"]
+
+
+def test_completed_stale_sequence_is_reported_without_blocking_diagnosis(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    controller = example("product", "ENHANCEMENT")
+    change(controller, "triage", "controller", "--target", "D13-3")
+    change(controller, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    change(controller, "reply", "active", "start", "--expect", rev)
+    record = json.loads(desk.file(desk.SEQUENCE_FILE).read_bytes())
+    record["cursor"] = len(record["order"])
+    desk._sequence_save(record)
+    current = invoke("plan", "--expect", invoke("status")["revision"], "--task", "maintenance",
+                     "scripts/agent_coordination.py", "tests/test_agent_coordination.py")
+    status = invoke("sequence-status")
+    assert status["bound"] is False
+    assert status["completed"] is True and status["stale"] is True
+    assert current["revision"] != record["revision"]
+
+
+def test_sequence_start_archives_completed_sequence_and_uses_explicit_order(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    old = example("product", "ENHANCEMENT")
+    change(old, "triage", "old", "--target", "D13-3")
+    change(old, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    change(old, "reply", "active", "start", "--expect", rev)
+    old_record = json.loads(desk.file(desk.SEQUENCE_FILE).read_bytes())
+    old_record["cursor"] = len(old_record["order"])
+    desk._sequence_save(old_record)
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    first = example("product", "RESEARCH")
+    second = example("product", "DATA")
+    change(first, "triage", "first", "--target", "D16b")
+    change(first, "confirm", "approved", "--by-user")
+    change(second, "triage", "second", "--target", "D16c")
+    change(second, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    current = invoke("status")["revision"]
+    change(first, "reply", "active", "start", "--expect", current)
+    current = invoke("status")["revision"]
+    started = invoke("sequence-start", "--expect", current, "--by-user", "--order", first, second)
+    assert started["sequence"]["bound"] is True
+    assert started["sequence"]["order"] == [first, second]
+    assert started["sequence"]["cursor"] == 0
+    archives = list((desk.ROOT / desk.LOCAL).glob("inbox-sequence.json.archive-*.json"))
+    assert len(archives) == 1
+    assert invoke("sequence-status")["current"] == first

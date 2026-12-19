@@ -288,20 +288,30 @@ def _sequence_load():
 def _sequence_save(obj):
     save(SEQUENCE_FILE, encode(obj))
 
-def _sequence_validate(record, *, require_owner=True):
+def _sequence_validate(record, *, require_owner=True, check_registration=True):
     require(record.get("notice") == digest(SEQUENCE_NOTICE.encode()), "sequence notice changed")
     info = status(); state = info.get("state")
-    require(not info["corrupt"] and state and info["revision"] == record["revision"], "sequence registration changed")
-    require(all(state[k] == v for k, v in record["baseline"].items()) and state["owner"] == record["owner"], "sequence owner changed")
+    require(not info["corrupt"] and state, "sequence registration unavailable")
+    if check_registration:
+        require(info["revision"] == record["revision"], "sequence registration changed")
+        require(all(state[k] == v for k, v in record["baseline"].items()) and state["owner"] == record["owner"], "sequence owner changed")
     require(isinstance(record.get("thread"), str)
             and record["thread"] == record["owner"],
             "sequence thread changed")
     if require_owner:
         require(session() == state["owner"], "sequence receiver changed")
     order = record.get("order"); auth = record.get("authorizations"); deliveries = record.get("deliveries")
+    binding_revisions = record.get("binding_revisions", [record.get("revision")])
+    binding_threads = record.get("binding_threads", [record.get("thread")])
     require(isinstance(order, list) and order and all(flow.valid_id(k) for k in order), "invalid sequence order")
     require(type(record.get("cursor")) is int and 0 <= record["cursor"] <= len(order), "invalid sequence cursor")
     require(isinstance(auth, dict) and set(auth) == set(order) and isinstance(deliveries, dict), "invalid sequence records")
+    require(isinstance(binding_revisions, list) and binding_revisions and
+            all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{64}", item) for item in binding_revisions),
+            "invalid sequence binding revisions")
+    require(isinstance(binding_threads, list) and binding_threads and
+            all(isinstance(item, str) and item for item in binding_threads),
+            "invalid sequence binding threads")
     for key in order:
         row, journal = request_item(key); expected = auth[key]
         require(expected["target"] == row["plan"]["target"] and expected["role"] == row["role"], "sequence target changed")
@@ -316,10 +326,10 @@ def _sequence_validate(record, *, require_owner=True):
                 "invalid sequence delivery dispatch")
         require(re.fullmatch(r"[a-f0-9]{64}", item.get("messageId", "")),
                 "invalid sequence delivery message")
-        require(item.get("threadId") == record["thread"], "invalid sequence delivery thread")
+        require(item.get("threadId") in binding_threads, "invalid sequence delivery thread")
         require(isinstance(item.get("ticket"), str) and item["ticket"],
                 "invalid sequence delivery ticket")
-        require(item.get("revision") == record["revision"], "invalid sequence delivery revision")
+        require(item.get("revision") in binding_revisions, "invalid sequence delivery revision")
     for field in ("taskId", "ticket", "threadId", "revision"):
         require(field in record, "invalid sequence controller binding")
     require(record["taskId"] == record["controller"] and flow.valid_id(record["taskId"]),
@@ -328,6 +338,96 @@ def _sequence_validate(record, *, require_owner=True):
             "invalid sequence controller ticket")
     require(record["threadId"] == record["thread"], "invalid sequence controller thread")
     return state
+
+
+def _sequence_archive(record):
+    """Archive a completed sequence before starting a new one."""
+    raw = file(SEQUENCE_FILE).read_bytes()
+    name = f"{SEQUENCE_FILE}.archive-{digest(raw)[:16]}.json"
+    if not file(name).exists():
+        save(name, raw)
+    return name
+
+
+def _sequence_user_ready(row, journal):
+    events = journal.get("events", [])
+    if not events:
+        return False
+    if row["receipt"]["status"] == "ready":
+        return events[-1].get("status") == "ready" and events[-1].get("by_user") is True
+    if row["receipt"]["status"] == "active":
+        return (len(events) >= 2 and events[-1].get("status") == "active" and
+                events[-2].get("status") == "ready" and events[-2].get("by_user") is True)
+    return False
+
+
+def _sequence_rebind(args):
+    """Explicitly rebind an active sequence to the current registration."""
+    with exclusive():
+        record = _sequence_load()
+        _sequence_validate(record, require_owner=False, check_registration=False)
+        require(record["cursor"] < len(record["order"]), "only an active sequence can be rebound")
+        require(not any(item.get("outcome") == "reserved" for item in record["deliveries"].values()),
+                "sequence has a reserved delivery")
+        state = owner(args)
+        current, _ = request_item(record["controller"])
+        require(current["receipt"]["status"] in ("active", "verify"), "sequence controller is not active")
+        prior_revisions = record.get("binding_revisions", [record["revision"]])
+        prior_threads = record.get("binding_threads", [record["thread"]])
+        old_revision = record["revision"]
+        old_thread = record["thread"]
+        record["owner"] = state["owner"]
+        record["thread"] = state["owner"]
+        record["threadId"] = state["owner"]
+        record["revision"] = status()["revision"]
+        record["binding_revisions"] = list(dict.fromkeys([*prior_revisions, old_revision, record["revision"]]))
+        record["binding_threads"] = list(dict.fromkeys([*prior_threads, old_thread, record["thread"]]))
+        record["baseline"] = baseline()
+        record["controller_ticket"] = current["ticket"]
+        record["ticket"] = current["ticket"]
+        _sequence_validate(record)
+        _sequence_save(record)
+        require(_sequence_load() == record, "sequence rebind readback failed")
+    return record
+
+
+def _sequence_start(args):
+    """Start a new explicit sequence and archive any completed prior one."""
+    require(len(args.order) >= 1 and len(set(args.order)) == len(args.order),
+            "sequence order must contain unique IDs")
+    with exclusive():
+        state = owner(args)
+        rows = []
+        for key in args.order:
+            row, journal = request_item(key)
+            rows.append((row, journal))
+        first, first_journal = rows[0]
+        require(first["receipt"]["status"] == "active" and _sequence_user_ready(first, first_journal),
+                "first sequence item must be active from a user-ready request")
+        require(first["plan"]["target"].strip().lower() != "backlog", "sequence item has no target")
+        for row, journal in rows[1:]:
+            require(row["receipt"]["status"] == "ready" and _sequence_user_ready(row, journal),
+                    "sequence items after the controller must be user-ready")
+            require(row["plan"]["target"].strip().lower() != "backlog", "sequence item has no target")
+        if file(SEQUENCE_FILE).exists():
+            old = _sequence_load()
+            _sequence_validate(old, require_owner=False, check_registration=False)
+            require(old["cursor"] >= len(old["order"]), "sequence already active")
+            _sequence_archive(old)
+        auth = {row["id"]: dict(ticket=row["ticket"], target=row["plan"]["target"], role=row["role"])
+                for row, _ in rows}
+        revision = status()["revision"]
+        record = dict(version=1, owner=state["owner"], thread=state["owner"], threadId=state["owner"],
+                      revision=revision, baseline=baseline(), root=digest(os.fsencode(ROOT.resolve())),
+                      controller=first["id"], taskId=first["id"], controller_ticket=first["ticket"],
+                      ticket=first["ticket"], dispatchId=_sequence_digest("dispatch", first["id"]),
+                      messageId=_sequence_digest("message", first["id"]), order=list(args.order), cursor=0,
+                      authorizations=auth, deliveries={}, binding_revisions=[revision], binding_threads=[state["owner"]],
+                      notice=digest(SEQUENCE_NOTICE.encode()), created=now())
+        _sequence_validate(record)
+        _sequence_save(record)
+        require(_sequence_load() == record, "sequence start readback failed")
+    return record
 
 def _sequence_order(row):
     order = [row["id"]]
@@ -368,6 +468,7 @@ def _sequence_arm(result, args):
                       dispatchId=_sequence_digest("dispatch", result["id"]),
                       messageId=_sequence_digest("message", result["id"]),
                       order=order, cursor=0, authorizations=auth, deliveries={},
+                      binding_revisions=[revision], binding_threads=[receiver],
                       notice=digest(SEQUENCE_NOTICE.encode()), created=now())
         _sequence_validate(record); _sequence_save(record); require(_sequence_load() == record, "sequence binding readback failed")
     return record
@@ -453,7 +554,16 @@ def _sequence_receive(args):
 
 def _sequence_status():
     if not file(SEQUENCE_FILE).exists(): return {"bound": False}
-    record = _sequence_load(); _sequence_validate(record); current = record["order"][record["cursor"]] if record["cursor"] < len(record["order"]) else None
+    record = _sequence_load()
+    try:
+        _sequence_validate(record)
+    except Denied as exc:
+        if record.get("cursor", 0) < len(record.get("order", [])):
+            raise
+        _sequence_validate(record, require_owner=False, check_registration=False)
+        return {"bound": False, "completed": True, "stale": True, "reason": str(exc),
+                "cursor": record["cursor"], "order": record["order"]}
+    current = record["order"][record["cursor"]] if record["cursor"] < len(record["order"]) else None
     return dict(bound=True, current=current, cursor=record["cursor"], order=record["order"],
                 controller=dict(taskId=record["taskId"], dispatchId=record["dispatchId"],
                                 messageId=record["messageId"], threadId=record["threadId"],
@@ -963,6 +1073,16 @@ def run(args):
         except (Denied, KeyError, ValueError, OSError) as exc:
             return {"sequence": {"bound": False,
                                   "error": f"{type(exc).__name__}: {exc}"}}
+    if cmd in ("sequence-rebind", "sequence-start"):
+        cfg = write_config()
+        check_location(local_path(LOCAL), cfg)
+        owner(args)
+        try:
+            result = _sequence_rebind(args) if cmd == "sequence-rebind" else _sequence_start(args)
+            return {"sequence": {"bound": True, **result}}
+        except (Denied, KeyError, ValueError, OSError) as exc:
+            return {"sequence": {"bound": False,
+                                  "error": f"{type(exc).__name__}: {exc}"}}
     if cmd == "sequence-receive":
         return _sequence_receive(args)
     if cmd == "runtime-status":
@@ -1096,6 +1216,13 @@ def parser():
     sub.add_parser("sequence-status")
     bind = sub.add_parser("sequence-bind-existing", allow_abbrev=False)
     bind.add_argument("--expect", required=True)
+    rebind = sub.add_parser("sequence-rebind", allow_abbrev=False)
+    rebind.add_argument("--expect", required=True)
+    rebind.add_argument("--by-user", required=True, action="store_true")
+    start = sub.add_parser("sequence-start", allow_abbrev=False)
+    start.add_argument("--expect", required=True)
+    start.add_argument("--by-user", required=True, action="store_true")
+    start.add_argument("--order", nargs="+", required=True)
     seq = sub.add_parser("sequence-receive", allow_abbrev=False)
     for name in ("expect", "current", "ticket"):
         seq.add_argument("--" + name, required=True)
