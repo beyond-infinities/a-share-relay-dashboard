@@ -92,3 +92,11 @@ def test_date_mismatch_and_forbidden_default_path_are_rejected(tmp_path, monkeyp
     monkeypatch.setattr("src.review_draft.load_local_config", lambda: blocked)
     assert generate_review_draft(DAY, _day_data(1)).status == "failed"
     assert not (tmp_path / "private" / "review_reports" / f"{DAY}.draft.json").exists()
+
+
+def test_corrupt_trade_store_keeps_draft_pending(tmp_path):
+    (tmp_path / "market.db").write_bytes(b"not-a-sqlite-database")
+    result = generate_review_draft(DAY, _day_data(1), data_dir=tmp_path)
+    assert result.status == "created"
+    draft = load_review_draft(DAY, data_dir=tmp_path)
+    assert any("成交库读取失败" in warning for warning in draft.warnings)

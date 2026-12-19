@@ -12,6 +12,7 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import stat
 from typing import Any
 
@@ -215,7 +216,7 @@ def _build_payload(trade_date: str, day_data: dict[str, Any], data_dir: Path) ->
             all_trades = load_trade_executions(market_db)
             if not all_trades.empty and "trade_date" in all_trades.columns:
                 trade_rows = all_trades[all_trades["trade_date"].astype(str) == trade_date]
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, sqlite3.Error):
             warnings.append("成交库读取失败，个人交易段待核。")
     trade_status = "已找到当日成交记录，仍需结合交割单和决策时间逐项核对。" if not trade_rows.empty else (
         "成交资料未核对，不能据此认定无交易。"
@@ -295,5 +296,5 @@ def generate_review_draft(trade_date: str, day_data: dict[str, Any], *, data_dir
         return DraftWriteResult("created" if existing.status == "missing" else "updated", trade_date, path, payload["source_revision"], warnings)
     except ValueError as exc:
         return DraftWriteResult("date_mismatch" if str(exc) == "date_mismatch" else "failed", trade_date)
-    except (OSError, TypeError, UnicodeError, RecursionError):
+    except (OSError, TypeError, UnicodeError, RecursionError, sqlite3.Error):
         return DraftWriteResult("failed", trade_date)
