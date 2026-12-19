@@ -4,6 +4,7 @@ import { fixed } from "../format";
 import type { OpenStock, RotationPayload, RotationSet } from "../types";
 import { Labels, StockButton } from "./RelayLadderTable";
 import Chart from "./Chart";
+import TopicStudy from "./TopicStudy";
 import "./rotation.css";
 
 function Ranking({ groups }: { groups: RotationSet["groups"] }) {
@@ -109,5 +110,5 @@ export default function RotationPage({ date, open }: { date: string; open: OpenS
   if (data?.trade_date !== date) return <div className="panel notice" role="status">正在读取题材与行业…</div>;
   if (data.status === "unavailable") return <div className="panel notice" role="alert">暂时无法读取涨停池，请刷新重试。</div>;
   if (!data.stocks.length) return <div className="panel empty">所选日无可核涨停明细。</div>;
-  return <Rotation data={data} open={open} />;
+  return <><TopicStudy date={date}/><Rotation data={data} open={open} /></>;
 }

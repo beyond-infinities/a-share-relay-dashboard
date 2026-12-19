@@ -33,6 +33,9 @@ def test_frontend_uses_versioned_readonly_api_and_professional_chart():
     assert "signal" in client and "anomaly_space?.schema_version" in client
     assert "双层周期观察" in cycle
     assert "/api/v1/home-relay" in backend
+    assert "/api/v1/market-context" in backend and "/api/v1/market-context" in client
+    hook = (ROOT / "frontend/src/components/useMarketSnapshot.ts").read_text(encoding="utf-8")
+    assert "controller.abort()" in hook and 'mode === "off"' in hook and "fetchSnapshot(" in hook
     app = (ROOT / "frontend/src/App.tsx").read_text(encoding="utf-8")
     assert "show_first_board" in app and "board_shape" in app
 

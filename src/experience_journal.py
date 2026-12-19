@@ -16,6 +16,7 @@ from src.experience_readonly import load_day_data_readonly
 from src.review_discussion import DECISIONS, DISPOSITIONS, TRADE_SOURCES, load_review_discussion
 from src.review_draft import ReviewDraft, generate_review_draft, load_review_draft
 from src.review_intraday import sync_review_code
+from src.review_plans import PlanConflict, append_plan, read_plans
 from src.review_report import SECTION_TITLES, _valid_date, load_review_report
 
 
@@ -154,13 +155,24 @@ class Journal:
 
     def request(self, action: str, args: dict) -> dict:
         fields = {
+            "plans": {"date"}, "plan": {"date", "source", "revision", "change"},
             "journal": {"date"}, "review": {"date"}, "note": {"date", "revision", "note"},
             "draft": {"date"}, "intraday": {"date", "revision", "code", "approval"},
         }
         _check(isinstance(args, dict) and set(args) == fields[action] and _valid_date(args["date"]))
         day = args["date"]
         _check(self.path.is_file(), 404)
-        if action == "journal":
+        if action in ("plans", "plan"):
+            _check(self.paired, 403)
+            self._snapshot(day)
+            try:
+                result = (read_plans(self.config, day) if action == "plans" else
+                          append_plan(self.config, day, args["source"], args["revision"], args["change"]))
+            except PlanConflict:
+                raise JournalError(409) from None
+            except (ValueError, OSError, RecursionError):
+                raise JournalError(422) from None
+        elif action == "journal":
             data = self._snapshot(day)
             note = data["summary"].get("notes") or ""
             result = dict(brief=_brief(day, data), note=note, revision=_revision(day, note))

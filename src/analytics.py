@@ -319,6 +319,8 @@ def prepare_prev_lianban_display(
             )
             if sample_count == 0:
                 sample_status = "missing"
+            elif display.get("prev_lb_count") not in (None, sample_count):
+                sample_status = "pending"
             elif valid_pct_count == sample_count:
                 sample_status = "ready"
             else:
@@ -387,7 +389,7 @@ def build_broken_high_boards(prev_zt_df: pd.DataFrame, min_yesterday_lb: int = 2
     valid_pct = pct.replace([float("inf"), float("-inf")], pd.NA).notna()
     if (
         not bool(valid_lianban.all())
-        or not bool(valid_promoted.all())
+        or not bool(valid_promoted[candidate].all())
         or not bool(valid_pct[candidate].all())
     ):
         return pd.DataFrame()
@@ -452,7 +454,9 @@ def generate_daily_brief(
         else 0
     )
 
+    nuclear = "待核"
     if display_summary["prev_lb_sample_status"] == "ready":
+        nuclear = f"{nuclear_count} 家"
         premium_line = (
             f"昨日连板均幅 **{float(display_summary.get('prev_lb_avg_pct') or 0):+.2f}%** "
             f"（红盘率 {float(display_summary.get('prev_lb_win_rate') or 0):.1f}%）"
@@ -465,7 +469,7 @@ def generate_daily_brief(
         f"- **空间高度**: **{height}板**（{top_str}）| 连板 **{summary.get('lianban_count', 0)}** 家 / 涨停 **{summary.get('zt_count', 0)}** 家 / 跌停 **{summary.get('dt_count', 0)}** 家",
         f"- **炸板与溢价**: 炸板率 **{summary.get('zb_rate', 0):.1f}%**（{summary.get('zb_count', 0)}家）| {premium_line}",
         f"- **核心行业**: {top_industries or '分散'}",
-        f"- **高标断板重挫(≤-8%)**: {nuclear_count} 家",
+        f"- **高标断板重挫(≤-8%)**: {nuclear}",
         "",
         "**梯队晋级明细:**",
         *(promo_lines or (["- 昨日连板样本待核，未展示晋级表现"] if display_summary["prev_lb_sample_status"] != "ready" else ["- 昨日无涨停数据"])),

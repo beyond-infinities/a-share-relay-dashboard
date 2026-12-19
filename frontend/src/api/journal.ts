@@ -25,7 +25,7 @@ const sections = (rows: Section[]) => Array.isArray(rows) && rows.length === 5 &
   rows.every((r, i) => r.key === ["market", "relay", "themes", "trades", "outlook"][i] && string(r.body) && string(r.title));
 const thread = (id: string) => string(id) && (!id || /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id));
 
-async function request(path: string, kind: string, date: string, signal?: AbortSignal, args?: object) {
+export async function request(path: string, kind: string, date: string, signal?: AbortSignal, args?: object) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 45000);
   const cancel = () => controller.abort();

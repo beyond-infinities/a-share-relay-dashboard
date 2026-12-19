@@ -25,6 +25,7 @@ DATE = {"date": DAY}
 def _seed(path, day):
     save_day_snapshot(
         day, dict(zt_count=2, lianban_count=1, max_height=3, emotion_phase="修复", emotion_score=61,
+                  prev_lb_count=int(day == DAY), prev_zt_count=int(day == DAY),
                   zb_rate=33.3, zb_count=1, dt_count=1, prev_lb_avg_pct=1.25, prev_lb_win_rate=50),
         pd.DataFrame([dict(code="600001", name="示例甲", industry="软件", lianban_count=3, seal_amount=1e8),
                       dict(code="600002", name="示例乙", industry="电子", lianban_count=1, seal_amount=2e7)]),

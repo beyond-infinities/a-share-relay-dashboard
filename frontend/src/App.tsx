@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { fetchHomeRelay } from "./api/client";
+import { initial, useMarketSnapshot } from "./components/useMarketSnapshot";
+import { MarketToolbar, useUnsavedWarning } from "./components/MarketToolbar";
 import type { NoteEdits } from "./components/JournalPage";
 import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
@@ -8,7 +9,7 @@ import { RelayLadderTable } from "./components/RelayLadderTable";
 import { RelayFeedback } from "./components/RelayFeedback";
 import { StockChartDialog } from "./components/StockChartDialog";
 import { ThemePanel } from "./components/ThemePanel";
-import type { HomeRelayPayload, Filters, Stock } from "./types";
+import type { Filters, Stock } from "./types";
 import { workspace } from "./api/workspace";
 import { selectedTool, WorkspaceNav } from "./components/WorkspaceNav";
 import "./styles.css";
@@ -23,16 +24,8 @@ const Correction = lazy(() => import("./components/Correction"));
 const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达",
   "#anomaly": "严重异动扫描", "#journal": "简报与笔记" };
 const currentAnchor = () => window.location.hash || "#overview";
-const initial: Filters & { date: string } = {
-  date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false,
-};
 const shapes = ["一字板", "T字板", "早盘秒板", "烂板回封", "分歧回封", "尾盘偷袭", "换手封板"];
-const iso = (date: string) => date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
-
 export default function App() {
-  const [query, setQuery] = useState(initial);
-  const [payload, setPayload] = useState<HomeRelayPayload | null>(null);
-  const [error, setError] = useState("");
   const [stock, openStock] = useState<Stock | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [anchor, setAnchor] = useState(currentAnchor);
@@ -40,11 +33,15 @@ export default function App() {
   const journal = anchor === "#journal";
   const tool = selectedTool(anchor);
   const [receipt,report] = useState("");
-  const dashboard = !tool;
   const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
   const radar = anchor === "#radar";
   const scan = anchor === "#anomaly";
   const page = Object.prototype.hasOwnProperty.call(pages, anchor) ? anchor as keyof typeof pages : "home";
+
+  const { query, date, payload, error, reload } = useMarketSnapshot(
+    tool ? "off" : page === "home" || emotion ? "full" : "compact");
+  const pending = Object.keys(edits).filter(day => edits[day]);
+  useUnsavedWarning(pending.length > 0);
 
   useEffect(() => {
     function navigate() {
@@ -63,36 +60,11 @@ export default function App() {
     else if (payload) document.getElementById(anchor.slice(1))?.scrollIntoView();
   }, [page, anchor, payload?.trade_date, tool]);
 
-  useEffect(() => {
-    if (!dashboard) {
-      if (payload) {
-        setQuery(previous => ({ ...previous, date: payload.trade_date || previous.date }));
-        setPayload(null);
-      }
-      setError("");
-      return;
-    }
-    if (payload) return;
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 30000);
-    let current = true;
-    fetchHomeRelay(query, controller.signal).then(data => {
-      if (current) setPayload(data);
-    }).catch(exc => {
-      if (current) setError(controller.signal.aborted ? "读取超时，请稍后重试。" :
-        exc instanceof Error && exc.name === "Error" ? exc.message : "无法连接本地服务。");
-    }).finally(() => window.clearTimeout(timeout));
-    return () => { current = false; window.clearTimeout(timeout); controller.abort(); };
-  }, [query, dashboard, payload]);
-
   function load(next: typeof initial) {
     report("");
-    setError("");
     openStock(null);
-    setPayload(null);
-    setQuery(next);
+    reload(next);
   }
-  const date = payload?.trade_date || query.date;
   const ready = payload?.status === "ready";
   const filtering = query.concept || query.industry || query.board_shape || query.min_lianban !== 2;
   const change = (values: Partial<Filters>) => load({ ...query, date, ...values });
@@ -124,21 +96,9 @@ export default function App() {
         <div className="toolbar"><h1>{tool.title}</h1><a className="accent" href="#overview">返回盘后总览</a></div>
         <Suspense fallback={<div className="notice">正在载入…</div>}><tool.Page selected={date} /></Suspense>
       </> : <>
-      <section className="toolbar">
-        <div><h1>{page === "home" ? "盘后总览" : pages[page]}</h1>
-          {ready && <div className="snapshot muted">
-            <span>交易日 {iso(date)}</span>
-            <span>{payload.home.synced_at ? "同步于 " + payload.home.synced_at : "同步时间待核"}</span>
-          </div>}
-        </div>
-        <div className="controls">
-          <input type="date" aria-label="交易日期" value={iso(date)}
-            onChange={e => load({ ...query, date: e.target.value.replace(/-/g, "") })} />
-          <button onClick={() => load({ ...query, date: "" })}>最新交易日</button>
-          <button className="primary" onClick={() => load({ ...query, date })}>刷新</button>
-        </div>
-      </section>
-      {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query })}>重试</button></div>}
+      <MarketToolbar title={page === "home" ? "盘后总览" : pages[page]} date={date}
+        snapshot={payload} select={value => load({ ...query, date: value })} pending={pending}/>
+      {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query, date })}>重试</button></div>}
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
       {payload?.status === "missing" && <div className="notice">{(radar || scan) && date
         ? "所选日期缺少盘后快照，" + (radar ? "雷达单独查询截至该日的波段存档。" : "异动扫描仅使用本地可核行情。")
@@ -149,7 +109,7 @@ export default function App() {
           <JournalPage key={date} date={date} edit={edits[date]} setEdits={setEdits} />
         </Suspense>}
       {emotion && date && (payload || error) && <Suspense fallback={<div className="notice">载入情绪周期…</div>}>
-        <EmotionPage key={date} date={date} cycle={ready ? payload.cycle_observation : undefined} />
+        <EmotionPage key={date} date={date} cycle={ready && "relay" in payload ? payload.cycle_observation : undefined} />
       </Suspense>}
       {rotation && ready && <Suspense fallback={<div className="notice">载入题材轮动…</div>}>
         <RotationPage key={date} date={date} open={openStock} />
@@ -160,7 +120,7 @@ export default function App() {
       {scan && date && (payload || error) && <Suspense fallback={<div className="notice">载入异动扫描…</div>}>
         <AnomalyScanPage key={date} date={date} />
       </Suspense>}
-      {page === "home" && ready && <>
+      {page === "home" && ready && "relay" in payload && <>
         {receipt && <div className="notice" role="status">{receipt}</div>}
         <div className="primary-grid">
           <section className="panel" id="ladder">
@@ -206,7 +166,7 @@ export default function App() {
         <CycleObservationPanel observation={payload.cycle_observation} linkToHistory />
       </>}
       {ready && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
-        anomaly={payload.anomaly_space.rows.find(row => row.code === stock.code)} />}
+        anomaly={page === "home" && "relay" in payload ? payload.anomaly_space.rows.find(row => row.code === stock.code) : undefined} />}
       <footer>本地行情快照 · {page !== "home" ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
         {ready && <a className="accent" target="_blank" rel="noopener noreferrer"
           href={`/?classic=1&trade-date=${date}`}>　兼容页 ↗</a>}

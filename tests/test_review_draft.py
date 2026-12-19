@@ -139,7 +139,9 @@ def test_failed_replace_and_invalid_existing_draft_preserve_original(tmp_path, m
     monkeypatch.setattr(Path, "replace", deny)
     assert generate_review_draft(DAY, _day_data(1), data_dir=tmp_path).status == "failed"
     assert original.path.read_bytes() == old
-    assert list(original.path.parent.iterdir()) == [original.path]
+    assert set(original.path.parent.iterdir()) == {
+        original.path, original.path.with_name(original.path.name + ".sync.lock")
+    }
     original.path.write_bytes(b"broken")
     assert generate_review_draft(DAY, {}, data_dir=tmp_path).status == "invalid_existing"
     assert original.path.read_bytes() == b"broken"

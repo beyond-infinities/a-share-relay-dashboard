@@ -390,9 +390,7 @@ def build_home_relay_payload(
     broken = pd.DataFrame()
     broken_summary = None
     if sample_ready:
-        # Use the same cohort D04 validated. A bad first-board flag cannot invalidate higher tiers.
-        cohort = previous[pd.to_numeric(previous["yesterday_lianban"], errors="coerce").ge(2)]
-        broken = build_broken_high_boards(cohort, min_yesterday_lb=2)
+        broken = build_broken_high_boards(previous, min_yesterday_lb=2)
         change = pd.to_numeric(broken["pct_chg"], errors="coerce")
         broken_summary = {"count": len(broken), "positive": int(change.gt(0).sum()),
                           "down_8_or_more": int(change.le(-8).sum())}
@@ -522,6 +520,9 @@ def load_day_data_readonly(
     finally:
         conn.close()
 
+    for key in ("zt_pool", "prev_zt_pool", "zb_pool", "dt_pool"):
+        if "code" not in data[key]:
+            data[key] = pd.DataFrame()
     promotions = data["tier_promotions"]
     if not promotions.empty and "promoted_stocks_json" in promotions.columns:
         promotions["promoted_stocks"] = promotions["promoted_stocks_json"].apply(_parse_history)
@@ -590,6 +591,8 @@ def build_theme_observation_rows(
 
     rows: list[dict[str, Any]] = []
     for raw in concept_rows:
+        if raw.get("trade_date", trade_date) != trade_date:
+            continue
         code = str(raw.get("concept_code", ""))
         if not code:
             continue
@@ -598,7 +601,8 @@ def build_theme_observation_rows(
         max_height = _number(raw.get("max_height"), 0)
         active = bool(zt_count or lianban_count or max_height)
         matching = [wave for wave in waves_by_code.get(code, [])
-                    if str(wave.get("launch_date", "")) <= trade_date <= str(wave.get("end_date", ""))]
+                    if wave.get("launch_date") and str(wave["launch_date"]) <= trade_date
+                    and wave.get("end_date") == trade_date]
         wave = sorted(matching, key=lambda item: str(item.get("launch_date", "")), reverse=True)[0] if matching else None
         wave_status = str((wave or {}).get("status", ""))
         stage_map = {"LAUNCH": "启动", "SUSTAINED": "持续", "DIVERGENCE": "分歧", "ENDED": "结束"}
@@ -688,7 +692,7 @@ def load_theme_observations_readonly(
         waves: list[dict[str, Any]] = []
         if "theme_waves" in tables:
             wave_rows = conn.execute(
-                "SELECT * FROM theme_waves WHERE launch_date <= ? AND end_date >= ?",
+                "SELECT * FROM theme_waves WHERE launch_date <= ? AND end_date = ?",
                 [trade_date, trade_date],
             ).fetchall()
             wave_columns = [str(row[0]) for row in conn.execute("DESCRIBE theme_waves").fetchall()]

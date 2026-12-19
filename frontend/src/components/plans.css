@@ -1,0 +1,11 @@
+.plans article { padding-block: 14px; border-top: 1px solid var(--line); }
+.plans fieldset { border: 0; margin: 0; padding: 12px 0; min-width: 0; }
+.plans dl, .plan-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+.plans dd { white-space: pre-wrap; margin: 0; }
+.plans dt, .plans label { color: #536581; font-size: 13px; }
+.plans label { display: block; margin-bottom: 8px; }
+.plans select, .plans button + button { margin-left: 8px; }
+.plans textarea { padding: 8px; resize: vertical; }
+@media (max-width: 640px) {
+  .plans dl, .plan-fields { grid-template-columns: minmax(0, 1fr); }
+}

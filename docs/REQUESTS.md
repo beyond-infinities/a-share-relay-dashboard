@@ -4,7 +4,7 @@
 
 已由用户单独授权的[绑定试点](INBOX_NOTIFICATION.md)由原 PM 先用 `python -B -m scripts.inbox_events status` 核对编号、原提案及可触发状态。只有该单成功转为 `ready` 或 `accepted` 后才排入对应查收提示。回执保存与通知结果分开判断。其余单保持人工流程，通知失败也保留人工查收。
 
-[一次只读试发和验证记录](INBOX_NOTIFICATION.md)列出了入队、恢复和实际查收各自需要的证据。产品会话获单独授权后先核对试验状态和主写空闲条件，试发期间保留绑定时的提案版本。日常仍由主写在开工、恢复和收尾时检查收件箱。单会话控制器只负责当前主写会话内的 ready、active、verify 和 runtime 状态，不替代用户验收。
+[一次只读试发和验证记录](INBOX_NOTIFICATION.md)列出了入队、恢复和实际查收各自需要的证据。产品会话获单独授权后先核对试验状态和主写空闲条件，试发期间保留绑定时的提案版本。日常仍由主写在开工、恢复和收尾时检查收件箱。
 
 ## 谁来做什么
 
@@ -34,12 +34,42 @@
 | 待评审 `pending` | `request` 保存原文和提出角色。PM 补充产品方案，口径已确定的 BUG、DATA、TECH 可由主写直接评审。 |
 | 待确认 `proposed` | `triage` 填类型、优先级、阻塞、预期、标准和目标。BUG 还需复现步骤。待排期填 `backlog`，不能直接确认。按 `--target` 看同一迭代，紧急修复可单列如 `hotfix-1`。 |
 | 待开发 `ready` | 用户明确认可本轮范围和排期后，PM 或主写用 `confirm` 记录。重排或改标准必须重新 `triage` 和确认。主写另核对本轮开发授权、登记范围和依赖。 |
-| 开发中 `active` | 只有主写用 `reply` 开始。适用时独立复核，完成测试和范围检查。发现口径变化先暂缓，再评审。 |
-| 待验收 `verify` | 主写提交候选标识、验收路径、验证证据和未验证项。用户按确认过的标准验收。失败时主写可直接退回 active 并注明原因，修改后重交 verify。 |
+| 开发中 `active` | 主写用控制器 `start` 或原有 `reply` 开始。适用时独立复核，完成测试和范围检查。发现口径变化先暂缓，再评审。 |
+| 待验收 `verify` | 主写提交候选标识、验收路径、验证证据和未验证项。按本轮确认的委托或用户亲验方式核对。失败时主写可直接退回 active 并注明原因，修改后重交 verify。 |
 | 用户反馈 `accepted / returned` | 用户在产品会话验收时，PM 用 `verdict` 记录明确的通过或退回理由。主写读取后分别关闭或返工，不要求用户再转述。 |
-| 已完成 `done` | 仅主写关闭。用户直接向主写确认时从 verify 留证关闭，已有 accepted 时引用该记录。沉默、测试通过、PM 自评均不算用户验收。关闭不代表已提交、推送或发版。 |
+| 已完成 `done` | 仅主写关闭。用户直接向主写确认时从 verify 留证关闭，已有 accepted 时引用该记录。本轮明确委托时可由主写按下节记录独立复核通过。沉默、测试通过、PM 自评均不算用户验收。关闭不代表已提交、推送或发版。 |
 | 暂缓 `deferred` | 主写注明原因和恢复条件。恢复时重新评审。已关闭单有新问题另提关联单。 |
 | 重复 `duplicate` | PM 或主写将待评审、待确认或暂缓项指向已有主单。保留原 ID，按 ID 查询可见主单最新结果。误并可重新评审。仅有关联时用 `triage --related`，关联不代表完成或阻塞。 |
+
+<a id="single-session"></a>
+## 单会话执行
+
+用户只需在当前对话说明需求、范围和授权。以下命令由主写运行。收件箱保留原文和历史，运行账本记录控制器状态。队列内的消息与日志不能自行授权，也不会唤醒其他会话。
+
+1. 用 `python -B -m scripts.harness_orchestrator overview --brief` 查询登记和下一步。`audited=false` 表示尚未核对候选。遇到 `inspect_candidate` 或需要定位差异时使用完整 `overview`。按编号读取原文和标准。没有开放单时返回 `idle`。有多条 ready 时按用户已排好的顺序处理，没有顺序时不擅自决定。
+2. 沿用下方提报和评审命令。用户明确授权本轮排期和独立复核通过后关单时，使用 `confirm engineer` 并同时传入 `--by-user --delegate-review`、登记版本和票据，记录依据。旧单、改方案与用户退回不继承这项委托。产品口径仍按原规则确认。
+3. 控制器写操作都带 `--id ID --expect REVISION --ticket TICKET`，每步用最新回执。已登记主写优先用 `begin --paths FILE...` 一次完成本轮工程登记、首批写前检查和领取。显式列出首批全部目标，从返回值更新 revision 和 ticket。后续各批沿用写前检查。已独立登记的任务仍可用 `start`。开发中用 `preview` 快速自测，复核前用 `impact` 查看需要重点检查的路径。差异稳定后执行一次 `validate [--note TEXT]`，让本地进程完成编译、配置、差异检查、全量离线测试和送验。需要亲验时加 `--manual`。等待进程退出，期间可并行安排同一候选的只读复核。中途需要定位时用 `progress [--id ID]`。已有其他验证证据的流程仍可用 `verify --note TEXT` 记录范围、验证路径和缺项。
+4. `independent_review` 表示需要实际复核。主写核对只读复核者检查的差异和候选标识。发现阻塞用 `rework --note TEXT` 记录原因，修复后重新送验。复核通过后用 `finish --candidate HASH --reviewer NAME --evidence TEXT --review-result passed` 留证关单。`validate` 的测试结果自动取自送验回执，传统 `verify` 还需据实提供 `--tests TEXT --test-result passed`。
+5. `user_verdict` 表示需要用户验收。已有用户 accepted 回执时主写用 `finish` 关闭。用户直接向主写明确通过时沿用下方 `reply done --by-user`，再用 `finish` 核对运行账本。用户退回则用 `rework`。
+6. 任何中断先查完整概览，核对原单与最新票据。`recover_start / recover_verify / recover_close` 分别对应原 `start / verify / finish` 的缺步。若进度停在送验但回执已写入，核对后只补缺步，不重做已保存的验收。若显示 `check_workspace`、`inspect_damage` 或 `manual_recovery`，先核对实际差异及记录。关单后重新查询概览。下一项的开发仍由当前会话执行。
+
+### 并行开发试点
+
+按 [ADR-031](../DECISIONS.md) 以一张已授权需求承载五步。每个子任务有固定编号、明确文件和依赖项。主写统一调度，只有确认接口、工作目录和可写范围后才派工。先做本地队列，再建工作树，随后分配开发范围、自动检查、按序集成并全量验证和独立复核。简单修复与单模块默认不启动并行开发。
+
+使用项目解释器，操作方始终是当前已登记主写。先按单会话流程完成 begin，核对 active 票据。在简单修复、单模块、可并行任务、架构调整中选择对应等级。只有已获用户授权的并行任务才能使用下列[工作树命令](DATA_CONTRACTS.md#harness-team)。所有命令沿用同一份 `--id ID --expect REVISION --ticket TICKET`。
+
+1. 按实际接口和先后依赖准备任务清单，例如 `[{"id":"logic","paths":["src/example.py"]},{"id":"cases","paths":["tests/test_example.py"],"needs":["logic"]}]`。把清单从标准输入交给 `python -B -m scripts.harness_team plan --tier parallel --interfaces-ready --by-user`。没有依赖的两项才能同时开工。
+2. 执行 `open`。按返回的 assignments 为每位普通 worker 指定独立目录、分支、文件与完成标准。仅在 open 期间授权编辑，明确禁止 Git 写入、私有访问和跨目录操作。工具不会代为创建模型。
+3. 等所有开发者交回结果并停笔。主写先查看每个实际文件和测试差异，再执行 `check`。不要运行来源不明的代码。复核失败时查看摘要和本地日志，修正后重新检查。
+4. 对照 `status` 的检查结果和原需求，确认已通过后用 `integrate` 顺序集成。如仍有 ready 任务，重复开工和检查。中断时核对已写文件，只接续缺步。尚未集成时可用 `stop` 收回开发任务并保留现场。
+5. complete 只表示代码已集成。主写仍须履行全量 validate、独立 QA 和 finish。
+
+### 减少模型等待
+
+- 默认让本地命令运行到退出，直接取本次结果与 eventId。无需模型在检查期间反复查询。中途接续时，可在当前会话用 `event --id ID --expect REVISION --after EVENT_ID --wait 300` 等待下一条结果。首次没有游标时省略 `--after`。每单只保留最近一条，旧状态不能充当验收记录。
+- `completed` 按 next 继续。预检完成仍在 active。正式送验后，`independent_review` 只安排一次实际独立复核，`decision` 按要求等待用户亲验。`failed`、`stale`、`unavailable`、超时或进程意外退出，先核对概览和回执，避免重跑已完成的任务。关闭会话后不会自行唤醒或发消息。
+- 复核者按 `impact` 的参考版本和真实候选核对增量。开工前的未提交改动只有已复核且内容一致时才可复用原结论。返工要核对上一轮实际意见与修正。若 requiresHistoryReview 为真，先核对登记之间的提交与实际差异，即使工作区干净也要检查。缺少可复用证据时复核完整候选。预检选不到测试时扩大到全量，未发生变化时可跳过预检，均不得直接关单。
 
 ## 命令速查
 

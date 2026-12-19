@@ -74,6 +74,14 @@ def _retry_call(
     return pd.DataFrame(), f"{label} 获取失败: {last_exc}", True
 
 
+def get_trade_calendar(bypass_proxy: bool = False) -> list[str]:
+    """Return the source calendar including its upper coverage boundary."""
+    df, err, _ = _retry_call(ak.calendar_trade_date_hist_sina, "交易日历", bypass_proxy=bypass_proxy)
+    if df.empty:
+        raise RuntimeError(err or "无法获取A股交易日历")
+    return sorted({d.strftime("%Y%m%d") for d in pd.to_datetime(df["trade_date"]).dt.date})
+
+
 def get_recent_trade_dates(
     count: int = 30,
     end_date: str | None = None,
@@ -92,12 +100,8 @@ def get_recent_trade_dates(
         if now.hour < 9 or (now.hour == 9 and now.minute < 30):
             target_end = (pd.Timestamp(target_end) - pd.Timedelta(days=1)).date()
 
-    df, err, _ = _retry_call(ak.calendar_trade_date_hist_sina, "交易日历", bypass_proxy=bypass_proxy)
-    if df.empty:
-        raise RuntimeError(err or "无法获取A股交易日历")
-    dates = pd.to_datetime(df["trade_date"]).dt.date
-    valid = sorted(d for d in dates if d <= target_end)
-    return [d.strftime("%Y%m%d") for d in valid[-count:]]
+    end = target_end.strftime("%Y%m%d")
+    return [d for d in get_trade_calendar(bypass_proxy) if d <= end][-count:]
 
 
 def format_hhmmss(val: object) -> str:

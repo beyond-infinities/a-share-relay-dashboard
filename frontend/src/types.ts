@@ -19,9 +19,15 @@ export type ThemeObservation = {
   missing: string[];
 };
 
+export type MarketContext = Pick<HomeRelayPayload, "trade_date" | "status" | "home" | "navigation" | "pool_issues"> & {
+  kind: "market_context_readonly";
+};
+
 export type HomeRelayPayload = {
+  navigation: { previous: string; next: string; latest: string };
+  pool_issues: string[];
   schema_version: number;
-  kind: string;
+  kind: "home_relay_readonly";
   trade_date: string;
   status: "ready" | "missing";
   reason: string;

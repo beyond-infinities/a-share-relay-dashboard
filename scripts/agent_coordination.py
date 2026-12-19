@@ -85,9 +85,9 @@ def private(name):
             "private file must be ignored and untracked")
 
 
-def ignored(name):
+def ignored(*names):
     try:
-        return bool(git("check-ignore", "--", name))
+        return bool(git("check-ignore", "--", *names))
     except subprocess.CalledProcessError as exc:
         if exc.returncode != 1:
             raise
@@ -116,6 +116,7 @@ def check_location(path, cfg):
 
 def check_paths(role, names, cfg):
     require(role in NOTES and names, "read-only role or empty scope")
+    public = []
     for name in names:
         path = local_path(name)
         check_location(path, cfg)
@@ -138,8 +139,11 @@ def check_paths(role, names, cfg):
                          or name.startswith(("src/", "ui/", "frontend/", "tests/", "scripts/", "docs/",
                                              ".agents/skills/", ".agents/rules/"))),
                     "outside engineering files")
-            require(not path.resolve().is_relative_to(cfg.data_dir.resolve()) and not ignored(name),
-                    "private or ignored path")
+            require(not path.resolve().is_relative_to(cfg.data_dir.resolve()), "private or ignored path")
+            public.append(name)
+    # A single match anywhere in the batch vetoes the entire public scope.
+    if public:
+        require(not ignored(*public), "private or ignored path")
 
 
 def file(name):
@@ -147,10 +151,10 @@ def file(name):
 
 
 @contextmanager
-def exclusive():
+def exclusive(lock_name="write.lock"):
     """Lock one byte on a stable file, never the file being replaced."""
-    file("write.lock").parent.mkdir(exist_ok=True)
-    with file("write.lock").open("a+b") as handle:
+    file(lock_name).parent.mkdir(exist_ok=True)
+    with file(lock_name).open("a+b") as handle:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -1054,10 +1058,23 @@ def profiles(args):
     return result
 
 
-def run(args):
+def require_primary_checkout():
     require(local_path(".git").is_dir(), "use the primary checkout")
     private(LOCAL + "/")
     file("state.json")  # Check the coordination directory before even listing it.
+
+
+def runtime_status(task_id=None):
+    record = _runtime_read()
+    _runtime_validate(record)
+    if task_id:
+        return _runtime_summary(record, task_id) | {"revision": record["revision"]}
+    return {"revision": record["revision"], "tasks": [
+        _runtime_summary(record, key) for key in sorted(record["tasks"])]}
+
+
+def run(args):
+    require_primary_checkout()
     cmd = args.command
     if cmd == "status":
         return {"self": session(), **status()}
@@ -1087,12 +1104,7 @@ def run(args):
     if cmd == "sequence-receive":
         return _sequence_receive(args)
     if cmd == "runtime-status":
-        record = _runtime_read()
-        _runtime_validate(record)
-        if args.task_id:
-            return _runtime_summary(record, args.task_id) | {"revision": record["revision"]}
-        return {"revision": record["revision"], "tasks": [
-            _runtime_summary(record, key) for key in sorted(record["tasks"])]}
+        return runtime_status(args.task_id)
     if cmd == "runtime-reconcile":
         return _runtime_reconcile(args.task_id)
     if cmd == "runtime-create":
@@ -1180,6 +1192,9 @@ def request_commands(sub):
             p.add_argument("role", choices=("product",))
         elif cmd != "reply":
             p.add_argument("role", choices=flow.SOURCES if cmd == "request" else flow.PLANNERS)
+        if cmd == "confirm":
+            p.add_argument("--delegate-review", action="store_true",
+                           help="explicit user delegation for this proposal only")
         if cmd != "inbox":
             p.add_argument("--expect", help="mandatory registration revision for engineer")
         if cmd in ("request", "triage", "inbox"):

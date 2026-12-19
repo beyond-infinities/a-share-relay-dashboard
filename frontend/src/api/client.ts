@@ -1,4 +1,4 @@
-import type { EmotionPayload, HomeRelayPayload, Filters, RadarCatalog, RadarDay, RotationPayload, ScanPayload, StockHistory } from "../types";
+import type { EmotionPayload, HomeRelayPayload, MarketContext, Filters, RadarCatalog, RadarDay, RotationPayload, ScanPayload, StockHistory } from "../types";
 
 export async function fetchAnomalyScan(date: string, min10: number, min30: number, signal: AbortSignal) {
   const params = new URLSearchParams({ date, min10: String(min10), min30: String(min30) });
@@ -6,6 +6,7 @@ export async function fetchAnomalyScan(date: string, min10: number, min30: numbe
   if (!response.ok) throw new Error("无法读取异动扫描");
   const data: ScanPayload = await response.json();
   const valid = (d: string) => typeof d === "string" && /^\d{8}$/.test(d) && d <= date;
+  if (data.status === "unavailable") throw new Error("异动行情暂不可读，请稍后重试。");
   const c = data.coverage;
   if (data.kind !== "anomaly_readonly" || data.schema_version !== 1 || data.read_only !== true ||
       data.trade_date !== date || data.min10 !== min10 || data.min30 !== min30 ||
@@ -22,19 +23,26 @@ export async function fetchAnomalyScan(date: string, min10: number, min30: numbe
   return data;
 }
 
-export async function fetchHomeRelay(filters: Filters & { date: string }, signal: AbortSignal): Promise<HomeRelayPayload> {
+export async function fetchSnapshot(filters: Filters & { date: string }, signal: AbortSignal,
+  compact: boolean): Promise<HomeRelayPayload | MarketContext> {
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(filters)) {
+  for (const [key, value] of Object.entries(compact ? {date: filters.date} : filters)) {
     if (value) params.set(key, value === true ? "1" : String(value).trim());
   }
-  const response = await fetch(`/api/v1/home-relay?${params}`, {
+  const path = compact ? "/api/v1/market-context" : "/api/v1/home-relay";
+  const response = await fetch(`${path}?${params}`, {
     headers: { Accept: "application/json" }, cache: "no-store", signal,
   });
   if (!response.ok) throw new Error("无法读取本地行情，请检查数据服务。");
   const data = await response.json();
-  if (data.kind !== "home_relay_readonly" || data.schema_version !== 1 ||
+  const validDay = (day: unknown) => typeof day === "string" && (!day || /^\d{8}$/.test(day));
+  if (data.kind !== (compact ? "market_context_readonly" : "home_relay_readonly") ||
+      data.schema_version !== 1 || !data.read_only || !validDay(data.trade_date) ||
+      (data.status === "ready" && (!data.trade_date || !data.home)) ||
+      ![data.navigation?.previous, data.navigation?.next, data.navigation?.latest].every(validDay) ||
+      !Array.isArray(data.pool_issues) || data.pool_issues.some((s: unknown) => typeof s !== "string") ||
       !["ready", "missing"].includes(data.status) || (filters.date && data.trade_date !== filters.date) ||
-      (data.status === "ready" && data.anomaly_space?.schema_version !== 2)) {
+      (!compact && data.status === "ready" && data.anomaly_space?.schema_version !== 2)) {
     throw new Error("日期或接口版本不匹配，请检查本地服务版本。");
   }
   return data;
@@ -63,6 +71,7 @@ async function readRadar<T extends RadarCatalog | RadarDay>(path: string, params
   const response = await fetch(path + "?" + params, { cache: "no-store", signal });
   if (!response.ok) throw new Error("读取雷达失败");
   const data: T = await response.json();
+  if (data.status === "unavailable") throw new Error("波段存档暂不可读，请稍后重试。");
   if (data.schema_version !== 1 || data.read_only !== true || data.trade_date !== params.get("date") ||
       !["ready", "missing"].includes(data.status)) throw new Error("雷达日期或状态不可核");
   return data;

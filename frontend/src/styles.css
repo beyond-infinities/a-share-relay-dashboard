@@ -50,6 +50,7 @@ nav a[aria-current=page] { font-weight: 650; }
 main, section { scroll-margin-top: 115px; min-width: 0; }
 main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-top: 18px; }
 .toolbar, .panel-head, .ladder-foot { justify-content: space-between; gap: 8px; }
+.market-toolbar, .market-toolbar .controls { flex-wrap: wrap; }
 .toolbar > div:first-child { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
 .snapshot { display: flex; flex-wrap: wrap; gap: 2px 14px; }
 .snapshot span:first-child { color: #354f72; font-weight: 600; }

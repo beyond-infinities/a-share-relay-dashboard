@@ -46,8 +46,8 @@ def checkout(tmp_path, monkeypatch):
                 return changes["conflicts"]
             return changes["new"] if "--others" in args else ""
         assert args[0] == "check-ignore", args
-        name = args[-1]
-        return name if ".local." in name or name.startswith((".agent-local/", "data/", "alt/")) else ""
+        return "\n".join(name for name in args[2:] if ".local." in name
+                         or name.startswith((".agent-local/", "data/", "alt/")))
 
     monkeypatch.setattr(desk, "git", git)
     return changes

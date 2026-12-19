@@ -46,6 +46,22 @@ def _checked_config() -> LocalConfig:
     return cfg
 
 
+def coverage_gaps(day: str, snapshot: dict, bars: dict, daily: dict) -> list[str]:
+    """Same minimum market evidence for the job receipt and a later draft-only resume."""
+    missing = []
+    if snapshot.get("date") != day or not snapshot.get("snapshot"):
+        missing.append("daily_summary")
+    if not snapshot.get("sh_index"):
+        missing.append("sh_index")
+    if snapshot.get("missing_benchmarks") != []:
+        missing.append("benchmarks")
+    if bars.get("date") != day or not bars.get("covered"):
+        missing.append("daily_bars")
+    if daily.get("date") != day or not daily.get("daily_rows"):
+        missing.append("concept_daily")
+    return missing
+
+
 def _result(day: str, job: SyncJobSnapshot) -> dict:
     """Only expose stage facts and known reason codes, never raw exceptions or trade details."""
     report = job.report
@@ -72,22 +88,13 @@ def _result(day: str, job: SyncJobSnapshot) -> dict:
     daily = concepts.get("target_concepts", {})
     if day not in eod.get("synced_dates", []):
         missing.append("eod_refresh")
-    if snapshot.get("date") != day or not snapshot.get("snapshot"):
-        missing.append("daily_summary")
-    if not snapshot.get("sh_index"):
-        missing.append("sh_index")
-    if snapshot.get("missing_benchmarks") != []:
-        missing.append("benchmarks")
+    missing.extend(coverage_gaps(day, snapshot, bars, daily))
     if not snapshot.get("qfq_rows"):
         warnings.append("no_target_qfq")
     if history.get("history_target_date") != day or history.get("strategy_tier") == "skipped_intraday":
         missing.append("history_target")
-    if bars.get("date") != day or not bars.get("covered"):
-        missing.append("daily_bars")
     if history.get("needs_manual_backfill"):
         warnings.append("manual_backfill")
-    if daily.get("date") != day or not daily.get("daily_rows"):
-        missing.append("concept_daily")
     if report.steps[-1].ok and not trades.get("trips_refreshed"):
         warnings.append("no_local_trips")
     return result

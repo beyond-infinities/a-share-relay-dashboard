@@ -21,11 +21,12 @@ from src.experience_workspace import Workspace, WorkspaceError
 from src.review_report import _unique_fields
 from src.storage.sqlite_market import record_daily_attribution_correction
 from src.sync_jobs import _lock_stores
+from src.experience_context import read_snapshot
+from src.experience_study import load_study
 from src.experience_readonly import (
     build_home_relay_payload,
     snapshot_cycle,
     load_concept_tags_readonly,
-    load_day_data_readonly,
     load_anomaly_space_readonly,
     load_theme_observations_readonly,
     payload_json,
@@ -35,7 +36,7 @@ from src.experience_readonly import (
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 JOURNAL = "/api/v1/journal"
 WORKSPACE = "/api/v1/workspace/"
-JOURNAL_WRITES = {f"{JOURNAL}/{action}": action for action in ("note", "draft", "intraday")}
+JOURNAL_WRITES = {f"{JOURNAL}/{action}": action for action in ("note", "draft", "intraday", "plan")}
 
 
 HTML = r"""<!doctype html>
@@ -195,21 +196,6 @@ $("reload").addEventListener("click", load); $("save-correction").addEventListen
 </html>"""
 
 
-def _latest_trade_date(db_path: Path) -> str:
-    if not db_path.is_file():
-        return ""
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-        try:
-            row = conn.execute("SELECT MAX(trade_date) FROM daily_summary").fetchone()
-        except sqlite3.Error:
-            return ""
-        return str(row[0] or "") if row else ""
-    finally:
-        conn.close()
-
-
 def _int_param(params: dict[str, list[str]], name: str, default: int) -> int:
     try:
         return max(1, min(20, int(params.get(name, [str(default)])[0])))
@@ -252,8 +238,8 @@ def build_api_payload(
     path = Path(db_path) if db_path is not None else get_default_market_db_path()
     concept_path = Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
     requested_date = params.get("date", [""])[0].strip()
-    trade_date = requested_date or _latest_trade_date(path)
-    data = load_day_data_readonly(trade_date, path) if trade_date else None
+    context, data = read_snapshot(path, requested_date)
+    trade_date = context["trade_date"]
     data = _attach_concept_tags(data, concept_path)
     theme_observation = load_theme_observations_readonly(trade_date, concept_path)
     cycle_observation = snapshot_cycle(data, trade_date, theme_observation.get("rows", []))
@@ -272,7 +258,7 @@ def build_api_payload(
         theme_observation=theme_observation,
         anomaly_space=anomaly_space,
         cycle_observation=cycle_observation,
-    )
+    ) | {key: context[key] for key in ("navigation", "pool_issues")}
 
 
 class ExperienceRequestHandler(BaseHTTPRequestHandler):
@@ -374,7 +360,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
-        if parsed.path in (JOURNAL, JOURNAL + "/review") and not parsed.params:
+        if parsed.path in (JOURNAL, JOURNAL + "/review", JOURNAL + "/plans") and not parsed.params:
             self._private_request(parsed.path.rsplit("/", 1)[1], parsed.query)
             return
         if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in Workspace.reads and not parsed.params:
@@ -432,6 +418,17 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(result)
             return
+        if parsed.path == "/api/v1/topic-study":
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=3, strict_parsing=True)
+                if set(params) != {"date", "mode", "target"}:
+                    raise ValueError
+                result = load_study(params["date"][0], params["mode"][0], params["target"][0], self.db_path)
+            except ValueError:
+                self._send_json({"error": "invalid_study_query"}, 400)
+                return
+            self._send_json(result)
+            return
         if parsed.path in {"/api/v1/emotion", "/api/v1/rotation"}:
             view = parsed.path.rsplit("/", 1)[1]
             reader = load_rotation_readonly if view == "rotation" else load_emotion_readonly
@@ -456,11 +453,23 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(result)
             return
-        if parsed.path not in {"/api/home-relay", "/api/v1/home-relay"}:
-            self._send_json({"error": "not_found"}, 404)
-            return
-
-        self._send_json(build_api_payload(parsed.query, self.db_path, self.history_db_path))
+        try:
+            if parsed.path == "/api/v1/market-context":
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=1, strict_parsing=True)
+                if set(params) - {"date"}:
+                    raise ValueError
+                result, _ = read_snapshot(self.db_path, params.get("date", [""])[0])
+            elif parsed.path in {"/api/home-relay", "/api/v1/home-relay"}:
+                result = build_api_payload(parsed.query, self.db_path, self.history_db_path)
+            else:
+                self._send_json({"error": "not_found"}, 404)
+                return
+        except ValueError:
+            self._send_json({"error": "invalid_market_query"}, 400)
+        except (OSError, sqlite3.Error):
+            self._send_json({"error": "market_unavailable"}, 503)
+        else:
+            self._send_json(result)
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)

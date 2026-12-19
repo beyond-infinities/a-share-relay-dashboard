@@ -16,7 +16,6 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import tempfile
 from typing import Any
 
@@ -25,6 +24,8 @@ import pandas as pd
 from src.analytics import prepare_prev_lianban_display
 from src.config import LocalConfig, load_local_config
 from src.experience_readonly import _attribution_details_map, _attribution_map, merge_topics
+from src.review_files import review_path
+from src.sync_jobs import _lock_stores
 from src.review_intraday import DAILY_LIMIT, cached_evidence
 from src.review_report import SECTION_TITLES, _unique_fields, _valid_date
 
@@ -57,28 +58,7 @@ class DraftWriteResult:
 def _draft_path(data_dir: Path, trade_date: str, cfg: LocalConfig) -> Path:
     if not _valid_date(trade_date):
         raise ValueError("invalid_date")
-    root = data_dir.resolve()
-    if root.as_posix().startswith("//"):
-        raise OSError("network_path")
-    folder = root / "review_reports"
-    target = folder / f"{trade_date}.draft.json"
-    for entry in (root, folder):
-        if entry.exists():
-            info = entry.lstat()
-            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise OSError("unsafe_path")
-    try:
-        info = target.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            raise OSError("unsafe_path")
-    except FileNotFoundError:
-        pass
-    for blocked in cfg.forbidden_legacy_paths:
-        forbidden = (cfg.repo_root / blocked).resolve()
-        if target.is_relative_to(forbidden):
-            raise OSError("forbidden_path")
-    return target
+    return review_path(replace(cfg, data_dir=data_dir), f"{trade_date}.draft.json")
 
 
 def _read(path: Path, trade_date: str) -> ReviewDraft:
@@ -334,6 +314,35 @@ def _build_payload(trade_date: str, day_data: dict[str, Any], cfg: LocalConfig) 
     return payload, tuple(warnings)
 
 
+def _write_draft(path: Path, trade_date: str, day_data: dict, cfg: LocalConfig) -> DraftWriteResult:
+    existing = _read(path, trade_date)
+    if existing.status not in ("missing", "ready"):
+        return DraftWriteResult("invalid_existing", trade_date)
+    payload, warnings = _build_payload(trade_date, day_data, cfg)
+    if (existing.status == "ready" and existing.source_revision == payload["source_revision"]
+            and dict(existing.sections) == payload["sections"] and existing.intraday == payload["intraday"]
+            and existing.warnings == warnings):
+        return DraftWriteResult("deduped", trade_date, path, existing.source_revision, existing.warnings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_BYTES:
+        return DraftWriteResult("too_large", trade_date, path, payload["source_revision"], warnings)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(raw)
+        if _read(temp, trade_date).status != "ready" or _read(path, trade_date) != existing:
+            return DraftWriteResult("conflict", trade_date)
+        temp.replace(path)
+        saved = _read(path, trade_date)
+        if saved.status != "ready" or saved.source_revision != payload["source_revision"]:
+            return DraftWriteResult("failed", trade_date)
+    finally:
+        temp.unlink(missing_ok=True)
+    return DraftWriteResult("created" if existing.status == "missing" else "updated", trade_date, path, payload["source_revision"], warnings)
+
+
 def generate_review_draft(trade_date: str, day_data: dict[str, Any], *, data_dir: Path | None = None,
                           config: LocalConfig | None = None) -> DraftWriteResult:
     """Generate or idempotently refresh one selected day's separate draft file."""
@@ -348,32 +357,8 @@ def generate_review_draft(trade_date: str, day_data: dict[str, Any], *, data_dir
             cfg = replace(cfg, data_dir=data_dir, market_db_path=data_dir / "market.db",
                           history_db_path=data_dir / "history.duckdb")
         path = _draft_path(cfg.data_dir, trade_date, cfg)
-        existing = _read(path, trade_date)
-        if existing.status not in ("missing", "ready"):
-            return DraftWriteResult("invalid_existing", trade_date)
-        payload, warnings = _build_payload(trade_date, day_data, cfg)
-        if (existing.status == "ready" and existing.source_revision == payload["source_revision"]
-                and dict(existing.sections) == payload["sections"] and existing.intraday == payload["intraday"]
-                and existing.warnings == warnings):
-            return DraftWriteResult("deduped", trade_date, path, existing.source_revision, existing.warnings)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        if len(raw) > MAX_BYTES:
-            return DraftWriteResult("too_large", trade_date, path, payload["source_revision"], warnings)
-        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-        temp = Path(stream.name)
-        try:
-            with stream:
-                stream.write(raw)
-            if _read(temp, trade_date).status != "ready" or _read(path, trade_date) != existing:
-                return DraftWriteResult("conflict", trade_date)
-            temp.replace(path)
-            saved = _read(path, trade_date)
-            if saved.status != "ready" or saved.source_revision != payload["source_revision"]:
-                return DraftWriteResult("failed", trade_date)
-        finally:
-            temp.unlink(missing_ok=True)
-        return DraftWriteResult("created" if existing.status == "missing" else "updated", trade_date, path, payload["source_revision"], warnings)
+        with _lock_stores(path):
+            return _write_draft(path, trade_date, day_data, cfg)
     except ValueError as exc:
         return DraftWriteResult("date_mismatch" if str(exc) == "date_mismatch" else "failed", trade_date)
     except (OSError, TypeError, UnicodeError, RecursionError, sqlite3.Error):

@@ -1,6 +1,7 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { fetchJournal, Rejected, saveNote, type Journal } from "../api/journal";
 import JournalReview, { CopyText } from "./JournalReview";
+import PlanPanel from "./PlanPanel";
 import "./journal.css";
 
 type Edit = { text: string; revision: string; saving?: boolean; error?: string };
@@ -118,6 +119,7 @@ export default function JournalPage({ date, edit, setEdits }: Props) {
         </div>
       </section>
     </div>
+    <PlanPanel date={date} />
     <JournalReview date={date} />
   </div>;
 }

@@ -67,6 +67,14 @@ def event(args, row, actor, updated):
         args.command, getattr(args, "status", None))
     entry = dict(status=stage, role=getattr(args, "role", "engineer"), actor=actor,
                  note=args.note, updated=updated, by_user=args.by_user)
+    if getattr(args, "delegate_review", False):
+        entry["delegate_review"] = True
+    if getattr(args, "manual", False):
+        entry["manual"] = True
+    # Supplied by the guarded controller, never by reply CLI.
+    for field in ("candidate", "review", "validation"):
+        if getattr(args, field, None) is not None:
+            entry[field] = getattr(args, field)
     if stage == "proposed":
         # An edit starts from the last proposal, not the original suggestion.
         old = row["plan"]
@@ -77,6 +85,26 @@ def event(args, row, actor, updated):
     if stage == "duplicate":
         entry["duplicate_of"] = args.primary
     return entry
+
+
+def delegation(previous, entry):
+    """Only a current, explicitly confirmed proposal can delegate sign-off."""
+    if entry["status"] == "ready":
+        return entry.get("delegate_review") is True
+    if entry.get("manual") or entry["status"] in ("proposed", "deferred", "returned", "accepted", "done"):
+        return False
+    return previous
+
+
+def delegated(journal):
+    allowed = False
+    for entry in journal["events"]:
+        allowed = delegation(allowed, entry)
+    return allowed
+
+
+def test_summary(stamp):
+    return f"pytest {stamp['passed']} passed, 0 warnings (run {stamp['runId']})"
 
 
 def replay(item, journal):
@@ -99,6 +127,7 @@ def replay(item, journal):
         receipt = {**old, "legacy": True}
     history = journal["events"]
     check(isinstance(history, list), "invalid history")
+    allowed = False
     for entry in history:
         text_fields(entry, "status", "role", "actor", "updated", "note")
         previous, stage = receipt["status"], entry["status"]
@@ -109,8 +138,37 @@ def replay(item, journal):
         if stage in ("accepted", "returned"):
             roles = ("product",)
         check(entry["role"] in roles, "role cannot change this stage")
-        decision = stage in ("ready", "accepted", "returned") or (stage == "done" and previous == "verify")
+        if "delegate_review" in entry:
+            check(stage == "ready" and entry["role"] == "engineer"
+                  and entry["delegate_review"] is True, "invalid review delegation")
+        if "manual" in entry:
+            check(stage == "verify" and entry["manual"] is True, "invalid manual verdict flag")
+        if "candidate" in entry:
+            check(stage == "verify" and isinstance(entry["candidate"], str)
+                  and re.fullmatch("[0-9a-f]{64}", entry["candidate"]), "invalid candidate")
+        if "validation" in entry:
+            stamp = entry["validation"]
+            check(stage == "verify" and isinstance(stamp, dict)
+                  and set(stamp) == {"runId", "candidate", "passed", "elapsedMs"}
+                  and valid_id(stamp["runId"]) and "candidate" in entry
+                  and stamp["candidate"] == entry["candidate"]
+                  and type(stamp["passed"]) is int and stamp["passed"] > 0
+                  and type(stamp["elapsedMs"]) is int and stamp["elapsedMs"] >= 0,
+                  "invalid validation evidence")
+        if "review" in entry:
+            review = entry["review"]
+            check(allowed and stage == "done" and previous == "verify", "review not delegated")
+            text_fields(review, "candidate", "reviewer", "evidence", "tests")
+            check(review.get("review_result") == review.get("test_result") == "passed",
+                  "independent review and tests must both pass")
+            check(set(review) == {"candidate", "reviewer", "evidence", "tests", "review_result", "test_result"}
+                  and review["candidate"] == receipt.get("candidate"), "review candidate changed")
+            if "validation" in receipt:
+                check(review["tests"] == test_summary(receipt["validation"]), "test evidence changed")
+        decision = stage in ("ready", "accepted", "returned") or (
+            stage == "done" and previous == "verify" and "review" not in entry)
         check(entry.get("by_user") is decision, "use --by-user only for an explicit user decision")
+        allowed = delegation(allowed, entry)
         if stage == "proposed":
             plan = entry.get("plan")
             check(isinstance(plan, dict), "invalid proposal")
