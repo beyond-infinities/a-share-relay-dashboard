@@ -4,7 +4,7 @@
 - **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE)）
 - **默认分支**：`origin/main`
 - **运行环境**：仓库相对路径 `.venv`（Python 3.10+，推荐 3.12）；本机可选覆盖见 `config.local.toml`（模板：[config.local.example.toml](config.local.example.toml)，终端运行 `.\.venv\Scripts\python.exe -m src.config` 可一键核查生效态）
-- **自动化测试基线**　`pytest -q` **355/355 通过，0 警告**。D16b 新增题材观察证据、净流出保留活跃、资金缺失待核、目标日精确读取、版本化 API、独立 React 前端架构、TypeScript 配置和 fallback 展示检查。既有覆盖 D16 当日题材证据、按日纠正、重复重跑保护、晚到消息防倒推、本地 HTTP 纠正接口、Streamlit 兼容和完整离线回归。
+- **自动化测试基线**　`pytest -q` **357/357 通过，0 警告**。D16b 新增题材观察证据、净流出保留活跃、资金缺失待核、目标日精确读取、版本化 API、独立 React 前端架构、TypeScript 配置和 fallback 展示检查。既有覆盖 D16 当日题材证据、按日纠正、重复重跑保护、晚到消息防倒推、本地 HTTP 纠正接口、Streamlit 兼容和完整离线回归。
 - **[原工程会话通知](docs/INBOX_NOTIFICATION.md)**　支持用户预先授权的单一试点，原产品会话确认待开发或验收通过后定向通知原主写。领取与收尾独立防重。其他需求保持人工查收。
 
 ---
@@ -33,7 +33,7 @@
 ## 2. 本地数据底座结构与自检指引
 
 - **会话协作**　[权限和接管](docs/AI_COLLABORATION.md#roles)与[需求管理](docs/REQUESTS.md)支持分类提报、版本规划、去重、用户确认和验收退回。主写维护 `ENGINEERING.local.md`，本机需求、回执、runtime ledger 和单会话控制器绑定存放于忽略目录 `.agent-local/`。无后台轮询，已接管主写可在当前会话完成 ready → active → verify。
-- **D16-4 独立前端试点**　首页与连板梯队先看今日高标，再看完整梯队。F10 长期概念从 DuckDB 只读读取，涨停接口提供的“涨停原因”保存为按日 `zt_pool.daily_attribution` 并与概念标签并列展示。缺字段留空，不排除关联股。D16b 已增加题材活跃度、资金证据和波段阶段的只读观察层，并搭起 `frontend/` React + TypeScript + Vite + ECharts 前端基础。当前未迁移 Streamlit 页面、写入路径、后台同步或账户体系。
+- **D16-4 独立前端试点**　首页与连板梯队先看今日高标，再看完整梯队。F10 长期概念从 DuckDB 只读读取，涨停接口提供的“涨停原因”保存为按日 `zt_pool.daily_attribution` 并与概念标签并列展示。缺字段留空，不排除关联股。D16b 已增加题材活跃度、资金证据和波段阶段的只读观察层，D16c 增加 10/30 日原始偏离、盘中与收盘空间及未触线观察。T+1 测算线距收盘沿用异动引擎 headroom，日线最高价仅作盘中距离代理，分时回落缺证时待核。前端基础为 `frontend/` React + TypeScript + Vite + ECharts。当前未迁移 Streamlit 页面、写入路径、后台同步或账户体系。
 - **D16 完整多题材归因**　新增 `zt_daily_attributions` 证据表，按交易日、股票和题材保存原始原因、来源、时间、AI 初判、用户纠正和历史。独立前端增加仅限 localhost 的当日归因纠正入口，重跑保留纠正，晚于涨停时间的消息标记为 `late` 并不进入当日显示归因。原始行情、长期概念和精选题材不改，题材分组允许重叠，市场总数按股票去重。
 - **[Codex 项目级岗位](docs/NATIVE_AGENTS.md)**　产品、工程、复盘、同步与独立复核按需委派。通过 `roles` 核对五份配置及最小需求摘要，子角色只读，父会话按既有权限执行。
 

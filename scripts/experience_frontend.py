@@ -16,6 +16,7 @@ from src.experience_readonly import (
     build_home_relay_payload,
     load_concept_tags_readonly,
     load_day_data_readonly,
+    load_anomaly_space_readonly,
     load_theme_observations_readonly,
     payload_json,
 )
@@ -70,6 +71,7 @@ HTML = r"""<!doctype html>
   <div id="status" class="status">正在加载…</div>
   <section id="cards" class="cards"></section>
   <section class="panel"><h2>题材观察</h2><div class="muted" style="margin-bottom:10px">活跃度、资金证据和波段阶段分开显示，缺证留待核。</div><div id="theme-observation" class="scroll"></div></section>
+  <section class="panel"><h2>高标异动空间观察</h2><div class="muted" style="margin-bottom:10px">盘中和收盘显示原始距离与回落幅度，不做自动评级。</div><div id="anomaly-space" class="scroll"></div></section>
   <section class="panel"><h2>今日高标</h2><div id="high-board" class="scroll"></div></section>
   <section class="panel"><h2>当日归因纠正</h2><div class="muted" style="margin-bottom:10px">只改指定交易日、股票和题材，原始行情与长期概念不变。</div><div class="toolbar" style="padding:0;border:0;margin:0;background:transparent;grid-template-columns:repeat(4,minmax(120px,1fr))"><label>股票代码<input id="correction-code" inputmode="numeric" maxlength="6" placeholder="600001"></label><label>原题材<input id="correction-topic" placeholder="原始题材"></label><label>纠正为<input id="correction-value" placeholder="可留空清除纠正"></label><div><label>&nbsp;</label><button id="save-correction" type="button">保存纠正</button></div></div><div id="correction-status" class="muted" style="margin-top:8px"></div></section>
   <div class="grid">
@@ -106,6 +108,10 @@ function renderThemeObservation(observation) {
   const rows = observation && observation.rows ? observation.rows : [];
   $("theme-observation").innerHTML = table(["题材", "活跃度", "资金方向", "阶段", "证据状态", "提示"], rows, (r) => `<tr><td>${escapeHtml(r.concept_name)}</td><td>${escapeHtml(r.activity?.zt_count)} 涨停 · ${escapeHtml(r.activity?.lianban_count)} 连板</td><td>${escapeHtml(r.funds?.direction)}</td><td>${escapeHtml(r.stage)}</td><td>${escapeHtml(r.funds?.status === "pending" ? "待核" : "已提供")}</td><td>${escapeHtml((r.alerts || []).join("；"))}</td></tr>`);
 }
+function renderAnomalySpace(observation) {
+  const rows = observation && observation.rows ? observation.rows : [];
+  $("anomaly-space").innerHTML = table(["代码", "板数", "10日原始偏离", "30日原始偏离", "T+1测算线距收盘", "收盘回落", "盘中回落", "未触线分组"], rows, (r) => `<tr><td>${escapeHtml(r.code)} ${escapeHtml(r.name)}</td><td>${escapeHtml(r.lianban_count)}</td><td>${escapeHtml(r.raw_deviation_10d_pct)}%</td><td>${escapeHtml(r.raw_deviation_30d_pct)}%</td><td>${escapeHtml(r.trigger_line_headroom_pct ?? r.distance?.close_pct)}%</td><td>${escapeHtml(r.pullback?.close_pct)}%</td><td>${escapeHtml(r.pullback?.intraday_pct)}%</td><td>${r.first_board_untriggered ? "首板" : r.two_board_untriggered ? "两板" : "—"}</td></tr>`);
+}
 async function load() {
   const params = new URLSearchParams();
   const date = $("trade-date").value.trim(); if (date) params.set("date", date);
@@ -117,8 +123,8 @@ async function load() {
     const payload = await response.json(); if (!response.ok) throw new Error(payload.error || "接口读取失败");
     if (payload.trade_date && !$("trade-date").value) $("trade-date").value = payload.trade_date;
     $("data-meta").textContent = payload.trade_date ? `数据日 ${payload.trade_date} · ${payload.read_only ? "只读" : "未知"}` : "未找到本地快照";
-    if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderThemeObservation(payload.theme_observation); renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
-    $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderThemeObservation(payload.theme_observation); renderRelay(payload.relay || {});
+    if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderThemeObservation(payload.theme_observation); renderAnomalySpace(payload.anomaly_space); renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
+    $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderThemeObservation(payload.theme_observation); renderAnomalySpace(payload.anomaly_space); renderRelay(payload.relay || {});
   } catch (error) { $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
 }
 async function saveCorrection() {
@@ -203,6 +209,10 @@ def build_api_payload(
     data = load_day_data_readonly(trade_date, path) if trade_date else None
     data = _attach_concept_tags(data, concept_path)
     theme_observation = load_theme_observations_readonly(trade_date, concept_path)
+    candidate_rows = []
+    if data is not None and hasattr(data.get("zt_pool"), "to_dict"):
+        candidate_rows = data["zt_pool"].to_dict(orient="records")
+    anomaly_space = load_anomaly_space_readonly(trade_date, candidate_rows, concept_path)
     return build_home_relay_payload(
         data,
         trade_date,
@@ -212,6 +222,7 @@ def build_api_payload(
         board_shape=params.get("board_shape", [""])[0].strip(),
         show_first_board=_bool_param(params, "show_first_board"),
         theme_observation=theme_observation,
+        anomaly_space=anomaly_space,
     )
 
 

@@ -30,4 +30,22 @@ export type HomeRelayPayload = {
   home: Record<string, string | number | null>;
   relay: { ladder: Record<string, unknown>[]; first_board: Record<string, unknown>[]; funnel: Record<string, unknown>[] };
   theme_observation: { status: string; reason: string; rows: ThemeObservation[] };
+  anomaly_space: { status: string; reason: string; rows: AnomalySpaceRow[]; groups: Record<string, AnomalySpaceRow[]> };
+};
+
+export type AnomalySpaceRow = {
+  code: string;
+  name: string;
+  lianban_count: number;
+  raw_deviation_10d_pct: number | null;
+  raw_deviation_30d_pct: number | null;
+  trigger_line_headroom_pct: number | null;
+  triggered_10d: boolean;
+  triggered_30d: boolean;
+  distance: { intraday_pct: number | null; close_pct: number | null };
+  pullback: { intraday_pct: number | null; close_pct: number | null };
+  status: string;
+  missing: string[];
+  first_board_untriggered: boolean;
+  two_board_untriggered: boolean;
 };

@@ -7,8 +7,11 @@ import pandas as pd
 import duckdb
 
 from src.experience_readonly import (
+    _benchmark_index_for_code,
     build_home_relay_payload,
+    build_anomaly_space_rows,
     build_theme_observation_rows,
+    load_anomaly_space_readonly,
     load_theme_observations_readonly,
     payload_json,
 )
@@ -171,3 +174,54 @@ def test_theme_observation_reader_does_not_fallback_to_previous_date(tmp_path):
     payload = load_theme_observations_readonly("20261219", history)
     assert payload["status"] == "missing"
     assert payload["reason"] == "concept_sample_missing"
+
+
+def test_anomaly_space_keeps_raw_distance_and_groups_untriggered_boards():
+    payload = build_anomaly_space_rows(
+        [
+            {"code": "600001", "name": "甲", "lianban_count": 1, "dev_10d": 42.0, "dev_30d": 78.0,
+             "close_distance_pct": 13.2, "close_pullback_pct": 1.1, "intraday_distance_pct": 15.5,
+             "triggered_10d": False, "triggered_30d": False},
+            {"code": "000002", "name": "乙", "lianban_count": 2, "dev_10d": 110.0, "dev_30d": 160.0,
+             "close_distance_pct": -1.2, "triggered_10d": True, "triggered_30d": False},
+        ],
+        "20261219",
+    )
+    assert payload["status"] == "ready"
+    assert payload["groups"]["first_board_untriggered"][0]["code"] == "600001"
+    assert payload["groups"]["two_board_untriggered"] == []
+    assert payload["rows"][0]["distance"]["intraday_pct"] == 15.5
+    assert payload["rows"][1]["triggered_10d"] is True
+
+
+def test_anomaly_space_pending_rows_are_not_untriggered_groups():
+    payload = build_anomaly_space_rows(
+        [{"code": "600003", "name": "缺证", "lianban_count": 1, "data_status": "pending"}],
+        "20261219",
+    )
+    assert payload["rows"][0]["status"] == "pending"
+    assert payload["groups"]["first_board_untriggered"] == []
+
+
+def test_anomaly_space_maps_star_benchmark_before_shanghai_main_board():
+    assert _benchmark_index_for_code("688001") == "sh000688"
+    assert _benchmark_index_for_code("600001") == "sh000002"
+
+
+def test_anomaly_space_reader_keeps_missing_target_date_pending(tmp_path):
+    history = tmp_path / "history.duckdb"
+    conn = duckdb.connect(str(history))
+    try:
+        conn.execute("CREATE TABLE daily_bars (trade_date VARCHAR, code VARCHAR, close DOUBLE, high DOUBLE, preclose DOUBLE, pct_chg DOUBLE)")
+        conn.execute("CREATE TABLE index_daily_bars (trade_date VARCHAR, index_code VARCHAR, close DOUBLE)")
+        conn.execute("INSERT INTO daily_bars VALUES ('20261218','600001',10,10.2,9.8,2.04)")
+        conn.execute("INSERT INTO index_daily_bars VALUES ('20261218','sh000002',3000)")
+    finally:
+        conn.close()
+    payload = load_anomaly_space_readonly(
+        "20261219", [{"code": "600001", "name": "甲", "lianban_count": 1}], history,
+    )
+    assert len(payload["rows"]) == 1
+    assert payload["rows"][0]["status"] == "pending"
+    assert payload["rows"][0]["missing"]
+    assert payload["groups"]["first_board_untriggered"] == []

@@ -875,6 +875,36 @@ def test_sequence_start_rejects_stale_ready_history_for_active_controller(checko
     assert "user-ready" in result["sequence"]["error"]
 
 
+def test_sequence_rebind_uses_current_item_after_sequence_advances(checkout, monkeypatch):
+    writer = "00000000-0000-4000-8000-000000000013"
+    product = "00000000-0000-4000-8000-000000000014"
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    first = example("product", "ENHANCEMENT")
+    second = example("product", "RESEARCH")
+    change(first, "triage", "first", "--target", "D16b")
+    change(first, "confirm", "approved", "--by-user")
+    change(second, "triage", "second", "--target", "D16c")
+    change(second, "confirm", "approved", "--by-user")
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    rev = appoint()
+    change(first, "reply", "active", "start", "--expect", rev)
+    current = invoke("status")["revision"]
+    started = invoke("sequence-start", "--expect", current, "--by-user", "--order", first, second)
+    assert started["sequence"]["bound"] is True
+    change(first, "reply", "verify", "送验", "--expect", current)
+    monkeypatch.setenv("CODEX_THREAD_ID", product)
+    accepted = invoke("verdict", "product", first, "accepted", "通过", "--by-user", "--ticket", details(first)["ticket"])
+    assert accepted["status"] == "accepted"
+    monkeypatch.setenv("CODEX_THREAD_ID", writer)
+    current = invoke("status")["revision"]
+    accepted_ticket = details(first)["ticket"]
+    received = invoke("sequence-receive", "--expect", current, "--current", first, "--ticket", accepted_ticket, "--manual")
+    assert received["next"]["id"] == second and received["next"]["status"] == "active"
+    changed = invoke("plan", "--expect", current, "--task", "rebind", "scripts/agent_coordination.py", "tests/test_agent_coordination.py")
+    rebound = invoke("sequence-rebind", "--expect", changed["revision"], "--by-user")
+    assert rebound["sequence"]["bound"] is True
+
+
 def test_completed_stale_sequence_is_reported_without_blocking_diagnosis(checkout, monkeypatch):
     writer = "00000000-0000-4000-8000-000000000013"
     product = "00000000-0000-4000-8000-000000000014"

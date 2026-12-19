@@ -370,7 +370,8 @@ def _sequence_rebind(args):
         require(not any(item.get("outcome") == "reserved" for item in record["deliveries"].values()),
                 "sequence has a reserved delivery")
         state = owner(args)
-        current, _ = request_item(record["controller"])
+        current_key = record["order"][record["cursor"]]
+        current, _ = request_item(current_key)
         require(current["receipt"]["status"] in ("active", "verify"), "sequence controller is not active")
         prior_revisions = record.get("binding_revisions", [record["revision"]])
         prior_threads = record.get("binding_threads", [record["thread"]])
