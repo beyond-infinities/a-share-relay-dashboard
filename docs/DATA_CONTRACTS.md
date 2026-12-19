@@ -231,7 +231,7 @@
 - `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
 - 接力反馈沿用 `relay.funnel` 与 `relay.risk`，独立于梯队筛选。`home.prev_lb_sample_status` 非 ready 时，漏斗与 `broken_high` 为空，`relay.broken_summary` 为 null。样本可核时按昨日二板及以上核对断板，返回断板数 `count`、红盘数 `positive` 及跌幅至少 8% 的 `down_8_or_more`。漏斗直接使用快照统计，分母为零时三个比率为空。有样本时保留原始零值。晋级名单只允许代码、名称、行业和今日板数。
 - 首板与梯队共用展示字段。断板保留 F10 概念与换手率。炸板补充 `amount_yi`，跌停补充 `continuous_dt, open_count, last_seal_time, seal_yi`，金额单位为亿元。两个当日全市场池不受昨日样本状态影响。缺少明细不代表零风险。
-- `payload_json` 使用无 NaN 的规范 JSON，便于本地 HTTP 或静态前端传输。纠正写入只允许指定交易日、股票和原题材，服务不提供笔记、行情或长期概念写接口。
+- `payload_json` 使用无 NaN 的规范 JSON，便于本地 HTTP 或静态前端传输。纠正写入只允许指定交易日、股票和原题材，首页不读写个人笔记，不提供行情或长期概念写接口。
 - `scripts/experience_frontend.py` 提供仅绑定 `127.0.0.1` 的本地 HTTP 试点。`GET /` 返回独立首页，`GET /api/home-relay` 返回同一 JSON 契约，`GET /healthz` 回报服务存活和受限写路径，`POST /api/attribution-corrections` 记录一条局部纠正并追加历史。查询参数沿用上述筛选字段，省略 `date` 时读取已有 `daily_summary` 的最新日期。概念筛选只读现有 DuckDB 标签，标签可重叠，缺标签时保留空值。`zt_pool.daily_attribution` 与 `zt_daily_attributions` 通过 SQLite 只读查询带入页面。
 - 启动命令为 `& '.\\.venv\\Scripts\\python.exe' -B -m scripts.experience_frontend --host 127.0.0.1 --port 8765`，浏览器访问 `http://127.0.0.1:8765/`。这是本地试点入口，不替换 `streamlit run app.py`，也不代表其他页面已经迁移。
 
@@ -240,7 +240,7 @@
 
 `frontend/` 是独立的 React + TypeScript + Vite 应用，图表使用 Apache-2.0 的 Apache ECharts。它通过 `frontend/src/api/client.ts` 调用版本化的 `GET /api/v1/home-relay`，不导入 Streamlit、不访问 SQLite 或 DuckDB。`frontend/src/components/` 只接收契约数据并负责展示，`ActivityStageChart` 将题材活跃度绘制成 ECharts 图表，`RelayLadderTable` 保持 F10 概念与当日归因并列。Vite 开发服务器仅绑定 `127.0.0.1`，将 `/api` 代理到本地 Python 服务。
 
-Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.html`，`scripts/experience_frontend.py` 会提供构建后的静态前端，否则回退到已有自包含试点页面。`/api/home-relay` 继续兼容旧调用，`/api/v1/home-relay` 是新前端使用的稳定版本入口。新首页仅调用 GET，原有纠正表单与风险池仍可从 `/?classic=1` 打开。图表使用按需加载的 ECharts 公共组件。同步、账户与复盘写入仍在原有入口。
+Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.html`，`scripts/experience_frontend.py` 会提供构建后的静态前端，否则回退到已有自包含试点页面。`/api/home-relay` 继续兼容旧调用，`/api/v1/home-relay` 是新前端使用的稳定版本入口。新首页仅调用 GET，原有纠正表单与风险池仍可从 `/?classic=1` 打开。图表使用按需加载的 ECharts 公共组件。同步与账户保留原有入口。独立的简报与笔记页使用下述私有接口。
 
 #### 3.5.6 按交易日查看个股日线
 
@@ -280,6 +280,15 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 - 返回 `kind=anomaly_readonly, schema_version=1, read_only=true, trade_date, min10, min30, status, coverage, totals, rows`。ready 表示已扫描可核样本，missing 表示基础行情不足，unavailable 表示必要库表不可读。按需加载，不调用建表、同步或联网。与首页涨停池的 `anomaly_space` 情景路径分开。
 - 截至所选日使用最近 45 个日线日期、四条对应基准、可用的前复权缓存及晚于日线的盘后四池数据。沿用原扫描的非 ST 预筛、滚动偏离、涨停测算及排序。只读页排除无法核实非 ST 身份的缓存独有标的，前复权和盘后补充不能绕过 ST 过滤。按日线、历史日汇总、指数、前复权、盘后快照及四池的日期并集核对窗口。已知停牌可跳过，缺失的交易日或基准不跨缺口拼接，不用未来指数替代。无可核候选且没有可比较的连续股指样本时返回 missing，保留覆盖信息，不给出零命中统计。行情不同步时逐行标明实际数据日，结果是可计算样本的历史测算。
 - `coverage` 含日线及前复权末日、融合日期、窗口覆盖、目标日及区间基准缺口、涨停池可用性。全量 `totals` 含日线非 ST 样本数、10 / 30 日入池和达到测算线数量、次日涨停触线数。所选日涨停筛选只影响明细。行含股票、行业、当前概念、基准、实际数据日、前复权价格、偏离和对应天数、测算状态以及五日 `steps`。每步给出触发比值、空间百分数、测算价及约束规则。图表使用同一行，假设基准走平，不认定监管事实。
+
+#### 3.5.11 简报与笔记
+
+仅在 `/#journal` 单独请求 `/api/v1/journal` 下的接口。限定本机 Host、同源请求、自定义头 `X-Relay-Journal: 1`，POST 另需同源 Origin 和 JSON。Vite 保留本机开发 Host。禁止缓存和嵌入页面。成功响应均含 `schema_version=1, trade_date, kind, status`。只接受一份有效八位交易日。缺同日汇总返回 404，参数错误 400，越权 403，版本冲突 409，不返回私有路径、异常或旧原文。首页行情载荷保持原样。
+
+- `GET /api/v1/journal?date=D` 由 `src.experience_journal.Journal` 复用按日只读快照与原系统简报，返回 `kind=journal, brief, note, revision`。简报缺证沿用原样本口径，生成异常只置简报为空。笔记版本绑定日期和原文。
+- `POST /api/v1/journal/note` 仅收 `date, revision, note`，只在手动保存时更新已有行的 `daily_summary.notes`，允许清空。写锁内核对原文版本与影响行数，提交后返回 `kind=note, status=saved, revision`。行情重抓在取得写锁后保留笔记。会话内按日保留未保存修改。
+- `GET /api/v1/journal/review?date=D` 返回 `kind=review, report, discussion, draft`。沿用本地报告、讨论、五段草稿校验，章节为有序的 `key, title, body`。仅对匹配原稿返回逐题纪要、进度、独立确认和接续定位，正文只显示纯文本。每 3 秒仅局部读取，不获取笔记。服务指定的双库若与配置不符，不读取或改写配置目录的复盘文件。
+- `POST /api/v1/journal/draft` 仅收 `date`，手动离线生成或去重。`POST /api/v1/journal/intraday` 仅收 `date, revision, code, approval`，限该草稿尚缺且仍在当日涨停池的一只股票。首次 approval 为空。沿用按日累计额度，超额返回 `approval_required` 和绑定日期、草稿版本及代码的一次性凭据，须再次点击才使用。核对成功后重建草稿。两者返回 `kind=draft` 和草稿处理结果，保留原稿、讨论与个人笔记。`load_review_draft`、`generate_review_draft` 和 `sync_review_code` 可传入同一份 `config`，原调用默认行为不变。
 
 ### 3.6 项目级 Codex 岗位（公开配置）
 
@@ -396,6 +405,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
+| `v1.16.0-dev` | 2026-12-19 | D17 简报与笔记 | 单独的按日私有接口，保留手动保存、生成、逐只补取与只读讨论。重抓和笔记保存串行保留原文。 |
 | `v1.16.0-dev` | 2026-12-19 | D17 严重异动扫描 | 只读 `/api/v1/anomaly` 提供筛选阈值、样本覆盖、候选与逐日测算。 |
 | `v1.16.0-dev` | 2026-12-19 | D17 主线龙头雷达 | 只读 `/api/v1/radar` 与 `/api/v1/radar-day` 分别限定波段截止日与候选证据日。 |
 | `v1.16.0-dev` | 2026-12-19 | 盘后数据一致性与题材轮动 | 双层周期按盘后同源序列取证，按股核对盘后来源，补充只读 `/api/v1/rotation`。 |

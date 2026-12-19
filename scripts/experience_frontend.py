@@ -1,4 +1,4 @@
-"""Run the D16 home and relay read-only browser pilot on localhost."""
+"""Run the dashboard and its isolated journal endpoints on localhost."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from src.experience_emotion import load_emotion_readonly
 from src.experience_radar import load_radar_day_readonly, load_radar_readonly
 from src.experience_rotation import load_rotation_readonly
 from src.experience_kline import load_stock_chart_readonly
-from src.config import get_default_history_db_path, get_default_market_db_path
+from src.config import get_default_history_db_path, get_default_market_db_path, load_local_config
+from src.experience_journal import Journal, JournalError
+from src.review_report import _unique_fields
 from src.storage.sqlite_market import record_daily_attribution_correction
 from src.experience_readonly import (
     build_home_relay_payload,
@@ -29,6 +31,8 @@ from src.experience_readonly import (
 
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+JOURNAL = "/api/v1/journal"
+JOURNAL_WRITES = {f"{JOURNAL}/{action}": action for action in ("note", "draft", "intraday")}
 
 
 HTML = r"""<!doctype html>
@@ -274,6 +278,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
     db_path: Path = get_default_market_db_path()
     history_db_path: Path = get_default_history_db_path()
     server_version = "D16Experience/1.1"
+    journal: Journal
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -283,6 +288,8 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
@@ -302,8 +309,60 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         self._send(candidate.read_bytes(), content_types.get(candidate.suffix.lower(), "application/octet-stream"))
         return True
 
+    def _journal_request(self, action: str, query: str) -> None:
+        host = self.headers.get("Host", "")
+        origins = self.headers.get_all("Origin", [])
+        write = self.command == "POST"
+        port = self.server.server_port
+        # Drain a bounded request before returning 403/400. On Windows, closing
+        # with unread body bytes can reset the socket and lose the rejection.
+        if write:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if (len(self.headers.get_all("Content-Length", [])) != 1
+                        or self.headers.get("Transfer-Encoding") or not 0 < length <= 1024 * 1024):
+                    raise ValueError
+                self.connection.settimeout(10)
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError
+            except (ValueError, OSError):
+                self._send_json({"error": "invalid_journal_request"}, 400)
+                return
+        if (host not in {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1:5173"}
+                or len(self.headers.get_all("Host", [])) != 1
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                or self.headers.get_all("X-Relay-Journal") != ["1"]
+                or ((write or origins) and origins != [f"http://{host}"])):
+            self._send_json({"error": "journal_forbidden"}, 403)
+            return
+        try:
+            if write:
+                if query or self.headers.get_content_type() != "application/json":
+                    raise ValueError
+                args = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+            else:
+                args = {k: v[0] for k, v in parse_qs(query, max_num_fields=1, keep_blank_values=True,
+                                                     strict_parsing=True).items()}
+        except (ValueError, RecursionError):
+            self._send_json({"error": "invalid_journal_request"}, 400)
+            return
+        try:
+            payload = self.journal.request(action, args)
+            body = payload_json(payload).encode("utf-8")
+        except JournalError as exc:
+            self._send_json({"error": "journal_rejected"}, exc.status)
+        except Exception:
+            # Keep local file names, exceptions and private text out of HTTP errors.
+            self._send_json({"error": "journal_unavailable"}, 503)
+        else:
+            self._send(body, "application/json; charset=utf-8")
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
+        if parsed.path in (JOURNAL, JOURNAL + "/review") and not parsed.params:
+            self._journal_request(parsed.path.rsplit("/", 1)[1], parsed.query)
+            return
         if parsed.path in {"/", "/experience/", "/index.html"}:
             classic = parse_qs(parsed.query).get("classic") == ["1"]
             if not classic and self._send_frontend_asset("index.html"):
@@ -316,7 +375,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "read_only": False,
                     "kind": "home_relay_readonly",
-                    "write_paths": ["/api/attribution-corrections"],
+                    "write_paths": ["/api/attribution-corrections", *JOURNAL_WRITES],
                 }
             )
             return
@@ -387,6 +446,9 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
+        if parsed.path in JOURNAL_WRITES and not parsed.params:
+            self._journal_request(JOURNAL_WRITES[parsed.path], parsed.query)
+            return
         if parsed.path != "/api/attribution-corrections":
             self._send_json({"error": "not_found"}, 404)
             return
@@ -420,6 +482,9 @@ def make_handler(
     BoundExperienceRequestHandler.db_path = Path(db_path) if db_path is not None else get_default_market_db_path()
     BoundExperienceRequestHandler.history_db_path = (
         Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+    )
+    BoundExperienceRequestHandler.journal = Journal(
+        BoundExperienceRequestHandler.db_path, BoundExperienceRequestHandler.history_db_path, load_local_config(),
     )
     return BoundExperienceRequestHandler
 

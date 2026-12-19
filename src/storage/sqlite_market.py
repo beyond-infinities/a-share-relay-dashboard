@@ -280,11 +280,6 @@ def save_day_snapshot(
     """Persist one trading day's pools, tier promotions, and summary while preserving user notes."""
     sqlite_core.init_db(db_path)
     with sqlite_core.get_connection(db_path) as conn:
-        existing_note_row = conn.execute(
-            "SELECT notes FROM daily_summary WHERE trade_date = ?", (trade_date,)
-        ).fetchone()
-        existing_notes = existing_note_row["notes"] if existing_note_row else ""
-
         zt_to_save = zt_df.copy()
         if "daily_attribution" not in zt_to_save.columns:
             zt_to_save["daily_attribution"] = ""
@@ -406,9 +401,14 @@ def save_day_snapshot(
             ],
         )
 
+        # Pool replacements have now acquired the write lock. Reading before
+        # the first DELETE could restore an old note over a concurrent save.
+        existing_note_row = conn.execute(
+            "SELECT notes FROM daily_summary WHERE trade_date = ?", (trade_date,)
+        ).fetchone()
         payload = dict(summary)
         payload["trade_date"] = trade_date
-        payload["notes"] = existing_notes
+        payload["notes"] = existing_note_row["notes"] if existing_note_row else ""
         payload["synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cols = list(payload.keys())
         placeholders = ", ".join(["?"] * len(cols))

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { fetchHomeRelay } from "./api/client";
+import type { NoteEdits } from "./components/JournalPage";
 import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
 import { MetricCards } from "./components/MetricCards";
@@ -14,7 +15,9 @@ const EmotionPage = lazy(() => import("./components/EmotionPage"));
 const RotationPage = lazy(() => import("./components/RotationPage"));
 const RadarPage = lazy(() => import("./components/RadarPage"));
 const AnomalyScanPage = lazy(() => import("./components/AnomalyScanPage"));
-const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达", "#anomaly": "严重异动扫描" };
+const JournalPage = lazy(() => import("./components/JournalPage"));
+const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达",
+  "#anomaly": "严重异动扫描", "#journal": "简报与笔记" };
 const currentAnchor = () => window.location.hash || "#overview";
 const initial: Filters & { date: string } = {
   date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false,
@@ -29,6 +32,8 @@ export default function App() {
   const [stock, openStock] = useState<Stock | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [anchor, setAnchor] = useState(currentAnchor);
+  const [edits, setEdits] = useState<NoteEdits>({});
+  const journal = anchor === "#journal";
   const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
   const radar = anchor === "#radar";
   const scan = anchor === "#anomaly";
@@ -88,8 +93,9 @@ export default function App() {
         <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
         <a href="#anomaly" aria-current={scan ? "page" : undefined}>异动扫描</a>
         <a href="#space" aria-current={anchor === "#space" ? "page" : undefined}>异动空间</a>
-        <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a></nav>
-      <span className="mode">本地只读</span>
+        <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a>
+        <a href="#journal" aria-current={journal ? "page" : undefined}>简报与笔记</a></nav>
+      <span className="mode">{journal ? "本地复盘" : "本地只读"}</span>
     </div></header>
     <main id="overview">
       <section className="toolbar">
@@ -112,6 +118,10 @@ export default function App() {
         ? "所选日期缺少盘后快照，" + (radar ? "雷达单独查询截至该日的波段存档。" : "异动扫描仅使用本地可核行情。")
         : "所选日期没有可核实的盘后快照，请切换交易日。"}</div>}
       {ready && <MetricCards home={payload.home} />}
+      {journal && ready && date && date === (query.date || date) &&
+        <Suspense fallback={<div className="notice">载入简报与笔记…</div>}>
+          <JournalPage key={date} date={date} edit={edits[date]} setEdits={setEdits} />
+        </Suspense>}
       {emotion && date && (payload || error) && <Suspense fallback={<div className="notice">载入情绪周期…</div>}>
         <EmotionPage key={date} date={date} cycle={ready ? payload.cycle_observation : undefined} />
       </Suspense>}
@@ -166,7 +176,8 @@ export default function App() {
       {ready && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
         anomaly={payload.anomaly_space.rows.find(row => row.code === stock.code)} />}
       <footer>本地行情快照 · {page !== "home" ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
-        {ready && <a className="accent" href={`/?classic=1&trade-date=${date}`}>　兼容页与当日归因纠正 ↗</a>}
+        {ready && <a className="accent" target="_blank" rel="noopener noreferrer"
+          href={`/?classic=1&trade-date=${date}`}>　兼容页与当日归因纠正 ↗</a>}
       </footer>
     </main>
   </>;

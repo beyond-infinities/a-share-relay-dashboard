@@ -104,3 +104,23 @@ def test_market_wide_scan_stays_separate_from_home_projection():
     assert "r.steps.length !== 5" in client and "r.data_date" in client
     assert "controller.abort()" in page and "data.rows.filter(r => r.in_pool)" in page
     assert "row.steps.map" in page and "StockChartDialog stock={stock} date={data.trade_date}" in page
+
+
+def test_journal_private_actions_are_lazy_and_separate_from_market_reads():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    api = (src / "api/journal.ts").read_text(encoding="utf-8")
+    page = (src / "components/JournalPage.tsx").read_text(encoding="utf-8")
+    review = (src / "components/JournalReview.tsx").read_text(encoding="utf-8")
+    assert 'import("./components/JournalPage")' in app and 'href="#journal"' in app
+    assert "journal && ready" in app and "edit={edits[date]}" in app
+    assert 'target="_blank" rel="noopener noreferrer"' in app
+    assert '!local.saving && local.text === row.note' in page
+    assert '"X-Frame-Options": "DENY"' in (ROOT / "frontend/vite.config.ts").read_text(encoding="utf-8")
+    assert "/api/v1/journal" in api and "X-Relay-Journal" in api and "data.trade_date !== date" in api
+    assert 'result.status !== "saved"' in api and "saveNote(date, text, edit.revision)" in page
+    assert "edit?.text ?? data.note" in page and "onClick={save}" in page and "text={data.brief}" in page
+    assert "fetchReview(date" in review and "controller.abort()" in review and "setTimeout(read, 3000)" in review
+    assert "fetchJournal" not in review and "approval.revision === draft.revision" in review
+    assert all(k not in page + review + api for k in ("localStorage", "sessionStorage", "dangerouslySetInnerHTML"))
+    assert "journal" not in (src / "api/client.ts").read_text(encoding="utf-8")

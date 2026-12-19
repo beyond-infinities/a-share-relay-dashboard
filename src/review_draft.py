@@ -54,7 +54,7 @@ class DraftWriteResult:
     warnings: tuple[str, ...] = ()
 
 
-def _draft_path(data_dir: Path, trade_date: str) -> Path:
+def _draft_path(data_dir: Path, trade_date: str, cfg: LocalConfig) -> Path:
     if not _valid_date(trade_date):
         raise ValueError("invalid_date")
     root = data_dir.resolve()
@@ -74,7 +74,6 @@ def _draft_path(data_dir: Path, trade_date: str) -> Path:
             raise OSError("unsafe_path")
     except FileNotFoundError:
         pass
-    cfg = load_local_config()
     for blocked in cfg.forbidden_legacy_paths:
         forbidden = (cfg.repo_root / blocked).resolve()
         if target.is_relative_to(forbidden):
@@ -94,7 +93,8 @@ def _read(path: Path, trade_date: str) -> ReviewDraft:
             "sections", "warnings", "intraday",
         }:
             return ReviewDraft("invalid", trade_date)
-        if data["schema_version"] != SCHEMA_VERSION or data["trade_date"] != trade_date:
+        if (type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION
+                or data["trade_date"] != trade_date):
             return ReviewDraft("invalid", trade_date)
         if not isinstance(data["source_revision"], str) or not re.fullmatch("[a-f0-9]{64}", data["source_revision"]):
             return ReviewDraft("invalid", trade_date)
@@ -109,6 +109,11 @@ def _read(path: Path, trade_date: str) -> ReviewDraft:
             return ReviewDraft("invalid", trade_date)
         warnings = data["warnings"]
         if not isinstance(warnings, list) or any(not isinstance(item, str) for item in warnings):
+            return ReviewDraft("invalid", trade_date)
+        try:
+            # Escaped lone surrogates can survive JSON decoding but are not text.
+            json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except ValueError:
             return ReviewDraft("invalid", trade_date)
         intraday = data["intraday"]
         if not isinstance(intraday, dict) or intraday.get("limit") != DAILY_LIMIT:
@@ -129,12 +134,14 @@ def _read(path: Path, trade_date: str) -> ReviewDraft:
         return ReviewDraft("unreadable", trade_date)
 
 
-def load_review_draft(trade_date: str, *, data_dir: Path | None = None) -> ReviewDraft:
+def load_review_draft(trade_date: str, *, data_dir: Path | None = None,
+                      config: LocalConfig | None = None) -> ReviewDraft:
     """Read only the selected day's draft without creating directories or files."""
     if not _valid_date(trade_date):
         return ReviewDraft("invalid", str(trade_date or ""))
     try:
-        path = _draft_path(data_dir or load_local_config().data_dir, trade_date)
+        cfg = config or load_local_config()
+        path = _draft_path(data_dir or cfg.data_dir, trade_date, cfg)
         return _read(path, trade_date)
     except (OSError, ValueError):
         return ReviewDraft("unreadable", trade_date)
@@ -327,7 +334,8 @@ def _build_payload(trade_date: str, day_data: dict[str, Any], cfg: LocalConfig) 
     return payload, tuple(warnings)
 
 
-def generate_review_draft(trade_date: str, day_data: dict[str, Any], *, data_dir: Path | None = None) -> DraftWriteResult:
+def generate_review_draft(trade_date: str, day_data: dict[str, Any], *, data_dir: Path | None = None,
+                          config: LocalConfig | None = None) -> DraftWriteResult:
     """Generate or idempotently refresh one selected day's separate draft file."""
     if not _valid_date(trade_date):
         return DraftWriteResult("invalid", trade_date)
@@ -335,11 +343,11 @@ def generate_review_draft(trade_date: str, day_data: dict[str, Any], *, data_dir
         now = datetime.now(timezone(timedelta(hours=8)))
         if trade_date > now.strftime("%Y%m%d") or (trade_date == now.strftime("%Y%m%d") and now.hour < 15):
             return DraftWriteResult("not_closed", trade_date)
-        cfg = load_local_config()
+        cfg = config or load_local_config()
         if data_dir is not None:
             cfg = replace(cfg, data_dir=data_dir, market_db_path=data_dir / "market.db",
                           history_db_path=data_dir / "history.duckdb")
-        path = _draft_path(cfg.data_dir, trade_date)
+        path = _draft_path(cfg.data_dir, trade_date, cfg)
         existing = _read(path, trade_date)
         if existing.status not in ("missing", "ready"):
             return DraftWriteResult("invalid_existing", trade_date)

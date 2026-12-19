@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                 lambda row: print(json.dumps(row, allow_nan=False)))
 
 
-def sync_review_code(date: str, code: str, *, approved: bool = False) -> str:
+def sync_review_code(date: str, code: str, *, approved: bool = False, config: LocalConfig | None = None) -> str:
     """Manual single-code entry for the draft. Same validation, budget and logging as CLI."""
     now = datetime.now(timezone(timedelta(hours=8)))
     if not re.fullmatch(r"[0-9]{6}", code) or not get_benchmark_for_code(code) or not re.fullmatch(r"[0-9]{8}", date):
@@ -238,7 +238,7 @@ def sync_review_code(date: str, code: str, *, approved: bool = False) -> str:
     if day > now.date() or (day == now.date() and now.hour < 15):
         return "not_closed"
     rows = []
-    failed = _run(date, [code], True, {code} if approved else set(), "15:00", 1, now, rows.append)
+    failed = _run(date, [code], True, {code} if approved else set(), "15:00", 1, now, rows.append, config=config)
     if not rows or (failed and "bars" in rows[0]):
         return "batch_or_log_error"
     return rows[0]["status"]
@@ -266,8 +266,8 @@ def cached_evidence(cfg: LocalConfig, date: str, codes: list[str]) -> dict[str, 
     return evidence
 
 
-def _run(date, codes, sync, approved, at, last, now, emit) -> int:
-    cfg = load_local_config()
+def _run(date, codes, sync, approved, at, last, now, emit, *, config=None) -> int:
+    cfg = config or load_local_config()
     if sync:
         for blocked in cfg.forbidden_legacy_paths:
             forbidden = (cfg.repo_root / blocked).resolve()
