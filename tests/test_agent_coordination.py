@@ -115,6 +115,10 @@ def test_reject_ambiguous_private_or_escaped_engineering_paths(checkout):
             desk.check_paths("engineer", [name], desk.write_config())
 
 
+def test_frontend_source_is_an_engineering_scope(checkout):
+    desk.check_paths("engineer", ["frontend/src/App.tsx"], desk.write_config())
+
+
 def test_damaged_config_allows_diagnosis_but_no_writes(checkout, tmp_path, monkeypatch):
     rev = appoint()
     config = tmp_path / "invalid.toml"

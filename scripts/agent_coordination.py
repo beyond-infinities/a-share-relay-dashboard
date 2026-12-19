@@ -135,7 +135,7 @@ def check_paths(role, names, cfg):
                          or name in {"AGENTS.md", "GEMINI.md", "DECISIONS.md", "STATUS.md", "README.md",
                                   ".gitignore", "app.py", "run.bat", "LICENSE", "requirements.txt",
                                   "config.local.example.toml", ".streamlit/config.toml"}
-                         or name.startswith(("src/", "ui/", "tests/", "scripts/", "docs/",
+                         or name.startswith(("src/", "ui/", "frontend/", "tests/", "scripts/", "docs/",
                                              ".agents/skills/", ".agents/rules/"))),
                     "outside engineering files")
             require(not path.resolve().is_relative_to(cfg.data_dir.resolve()) and not ignored(name),

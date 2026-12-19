@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pandas as pd
+import duckdb
 
-from src.experience_readonly import build_home_relay_payload, payload_json
+from src.experience_readonly import (
+    build_home_relay_payload,
+    build_theme_observation_rows,
+    load_theme_observations_readonly,
+    payload_json,
+)
 
 
 def _sample() -> dict:
@@ -96,3 +103,71 @@ def test_payload_json_is_canonical_and_stable():
     text = payload_json(payload)
     assert text == payload_json(json.loads(text))
     assert '"kind":"home_relay_readonly"' in text
+
+
+def test_theme_observation_keeps_active_outflow_and_marks_missing_funds():
+    rows = build_theme_observation_rows(
+        [
+            {"concept_code": "A", "concept_name": "算力", "zt_count": 10, "lianban_count": 4,
+             "max_height": 5, "member_count": 20, "avg_pct": 4.0, "rank_by_zt": 1,
+             "funds_net": -2_000_000_000, "funds_source": "synthetic"},
+            {"concept_code": "B", "concept_name": "机器人", "zt_count": 2, "lianban_count": 1,
+             "max_height": 2, "member_count": 10, "rank_by_zt": 2},
+        ],
+        [{"wave_id": "wave-a", "concept_code": "A", "launch_date": "20261218", "end_date": "20261219", "status": "SUSTAINED"}],
+        "20261219",
+    )
+    assert rows[0]["active"] is True
+    assert rows[0]["funds"]["direction"] == "outflow"
+    assert rows[0]["divergence"] is True
+    assert rows[0]["stage"] == "持续"
+    assert rows[1]["funds"]["status"] == "pending"
+    assert rows[1]["missing"] == ["funds_net"]
+    invalid = build_theme_observation_rows(
+        [{"concept_code": "C", "concept_name": "无效样例", "zt_count": 1, "funds_net": "unknown"}], [], "20261219"
+    )[0]
+    assert invalid["funds"]["status"] == "pending"
+
+
+def test_theme_observation_missing_history_is_explicit(tmp_path):
+    payload = load_theme_observations_readonly("20261219", tmp_path / "missing.duckdb")
+    assert payload["status"] == "missing"
+    assert payload["reason"] == "history_snapshot_missing"
+
+
+def test_theme_observation_reader_uses_duckdb_read_only(tmp_path):
+    history = tmp_path / "history.duckdb"
+    conn = duckdb.connect(str(history))
+    try:
+        conn.execute("""
+            CREATE TABLE concept_daily (
+                trade_date VARCHAR, concept_code VARCHAR, concept_name VARCHAR,
+                member_count INTEGER, zt_count INTEGER, zt_20cm_count INTEGER,
+                zt_10cm_count INTEGER, has_resonance INTEGER, lianban_count INTEGER,
+                max_height INTEGER, zb_count INTEGER, zb_rate DOUBLE, avg_pct DOUBLE,
+                up_ratio DOUBLE, total_amount DOUBLE, rank_by_zt INTEGER
+            )
+        """)
+        conn.execute("CREATE TABLE theme_waves (wave_id VARCHAR, concept_code VARCHAR, concept_name VARCHAR, launch_date VARCHAR, end_date VARCHAR, status VARCHAR, duration_days INTEGER, sustained_3d INTEGER, launch_score DOUBLE, has_launch_resonance INTEGER, peak_zt_count INTEGER, peak_max_height INTEGER, divergence_dates_json VARCHAR)")
+        conn.execute("INSERT INTO concept_daily VALUES ('20261219','A','算力',20,10,0,10,1,4,5,0,0,4.0,0.6,2000000000,1)")
+        conn.execute("INSERT INTO theme_waves VALUES ('w1','A','算力','20261218','20261219','DIVERGENCE',2,1,1,1,10,5,'[]')")
+    finally:
+        conn.close()
+    before = history.stat().st_mtime_ns
+    payload = load_theme_observations_readonly("20261219", history)
+    assert payload["status"] == "ready"
+    assert payload["rows"][0]["stage"] == "分歧"
+    assert history.stat().st_mtime_ns == before
+
+
+def test_theme_observation_reader_does_not_fallback_to_previous_date(tmp_path):
+    history = tmp_path / "history.duckdb"
+    conn = duckdb.connect(str(history))
+    try:
+        conn.execute("CREATE TABLE concept_daily (trade_date VARCHAR, concept_code VARCHAR, concept_name VARCHAR, member_count INTEGER, zt_count INTEGER, zt_20cm_count INTEGER, zt_10cm_count INTEGER, has_resonance INTEGER, lianban_count INTEGER, max_height INTEGER, zb_count INTEGER, zb_rate DOUBLE, avg_pct DOUBLE, up_ratio DOUBLE, total_amount DOUBLE, rank_by_zt INTEGER)")
+        conn.execute("INSERT INTO concept_daily VALUES ('20261218','A','旧日',20,10,0,10,1,4,5,0,0,4.0,0.6,2000000000,1)")
+    finally:
+        conn.close()
+    payload = load_theme_observations_readonly("20261219", history)
+    assert payload["status"] == "missing"
+    assert payload["reason"] == "concept_sample_missing"

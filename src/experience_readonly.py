@@ -73,6 +73,7 @@ _LADDER_FIELDS = (
 _FIRST_BOARD_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "first_seal_time", "board_shape")
 _BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "yesterday_lianban", "today_lianban", "pct_chg", "amount_yi")
 _RISK_FIELDS = ("code", "name", "industry", "pct_chg", "bomb_count", "first_seal_time", "limit_stat")
+THEME_OBSERVATION_SCHEMA = 1
 
 
 def _json_value(value: Any) -> Any:
@@ -95,6 +96,20 @@ def _json_value(value: Any) -> Any:
         except (TypeError, ValueError):
             pass
     return str(value)
+
+
+def _number(value: Any, default: Any = 0.0) -> Any:
+    if value is None or value is pd.NA or value == "":
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not isfinite(number):
+        return default
+    if isinstance(default, int) and number.is_integer():
+        return int(number)
+    return number
 
 
 def _frame(value: Any) -> pd.DataFrame:
@@ -272,6 +287,7 @@ def build_home_relay_payload(
     board_shape: str = "",
     show_first_board: bool = False,
     anomaly_badges: Mapping[str, str] | None = None,
+    theme_observation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a stable, read-only home plus relay payload from existing day data.
 
@@ -300,6 +316,8 @@ def build_home_relay_payload(
             "tier_promotions",
             "zb_pool",
             "dt_pool",
+            "concept_daily",
+            "theme_waves",
         ],
         "write_capabilities": {"attribution_correction": True},
     }
@@ -316,6 +334,7 @@ def build_home_relay_payload(
             "reason": "snapshot_missing_or_date_mismatch",
             "home": {},
             "relay": {"funnel": [], "ladder": [], "first_board": [], "risk": {"broken_high": [], "limit_up_failed": [], "limit_down": []}},
+            "theme_observation": dict(theme_observation or {"status": "pending", "reason": "not_loaded", "rows": []}),
         }
 
     zt_frame = _add_display_fields(
@@ -360,6 +379,7 @@ def build_home_relay_payload(
                 "limit_down": _records(dt, _RISK_FIELDS),
             },
         },
+        "theme_observation": dict(theme_observation or {"status": "pending", "reason": "not_loaded", "rows": []}),
     }
 
 
@@ -495,3 +515,134 @@ def load_concept_tags_readonly(
         if name not in labels:
             labels.append(name)
     return result
+
+
+def build_theme_observation_rows(
+    concept_rows: Sequence[Mapping[str, Any]],
+    wave_rows: Sequence[Mapping[str, Any]],
+    trade_date: str,
+) -> list[dict[str, Any]]:
+    """Combine daily concept evidence and wave state without inventing fund data.
+
+    The helper accepts plain rows so the observation contract can be replayed with
+    synthetic samples. A net outflow supplied by a future source stays visible as
+    a divergence hint and never removes an active theme. Missing fund evidence is
+    represented as pending instead of zero.
+    """
+    waves_by_code: dict[str, list[Mapping[str, Any]]] = {}
+    for wave in wave_rows:
+        code = str(wave.get("concept_code", ""))
+        if code:
+            waves_by_code.setdefault(code, []).append(wave)
+
+    rows: list[dict[str, Any]] = []
+    for raw in concept_rows:
+        code = str(raw.get("concept_code", ""))
+        if not code:
+            continue
+        zt_count = _number(raw.get("zt_count"), 0)
+        lianban_count = _number(raw.get("lianban_count"), 0)
+        max_height = _number(raw.get("max_height"), 0)
+        active = bool(zt_count or lianban_count or max_height)
+        matching = [wave for wave in waves_by_code.get(code, [])
+                    if str(wave.get("launch_date", "")) <= trade_date <= str(wave.get("end_date", ""))]
+        wave = sorted(matching, key=lambda item: str(item.get("launch_date", "")), reverse=True)[0] if matching else None
+        wave_status = str((wave or {}).get("status", ""))
+        stage_map = {"LAUNCH": "启动", "SUSTAINED": "持续", "DIVERGENCE": "分歧", "ENDED": "结束"}
+        stage = stage_map.get(wave_status, "观察" if active else "待核")
+        evidence = []
+        if active:
+            evidence.append(f"当日涨停{int(zt_count)}家，连板{int(lianban_count)}家")
+        if max_height:
+            evidence.append(f"最高连板{int(max_height)}板")
+        if wave_status:
+            evidence.append(f"波段状态{stage_map.get(wave_status, wave_status)}")
+        funds_value = raw.get("funds_net")
+        parsed_funds = _number(funds_value, None)
+        if funds_value is None or funds_value == "" or parsed_funds is None:
+            funds = {"direction": "待核", "status": "pending", "net": None, "source": "缺少净流向字段"}
+            missing = ["funds_net"]
+        else:
+            funds_number = parsed_funds
+            direction = "inflow" if funds_number > 0 else "outflow" if funds_number < 0 else "flat"
+            funds = {"direction": direction, "status": "ready", "net": funds_number, "source": str(raw.get("funds_source", "provided"))}
+            missing = []
+        divergence = funds["direction"] == "outflow" and active
+        rows.append({
+            "concept_code": code,
+            "concept_name": str(raw.get("concept_name", "")),
+            "trade_date": trade_date,
+            "active": active,
+            "activity": {
+                "zt_count": int(zt_count),
+                "lianban_count": int(lianban_count),
+                "max_height": int(max_height),
+                "member_count": int(_number(raw.get("member_count"), 0)),
+                "avg_pct": _number(raw.get("avg_pct"), None),
+                "up_ratio": _number(raw.get("up_ratio"), None),
+                "total_amount": _number(raw.get("total_amount"), None),
+                "rank_by_zt": int(_number(raw.get("rank_by_zt"), 999)),
+            },
+            "funds": funds,
+            "stage": stage,
+            "wave": {
+                "wave_id": str((wave or {}).get("wave_id", "")),
+                "status": wave_status or "MISSING",
+                "launch_date": str((wave or {}).get("launch_date", "")),
+                "end_date": str((wave or {}).get("end_date", "")),
+            },
+            "divergence": divergence,
+            "alerts": ["活跃与净流出并存，保留观察并提示分歧"] if divergence else [],
+            "evidence": evidence,
+            "missing": missing,
+        })
+    return rows
+
+
+def load_theme_observations_readonly(
+    trade_date: str,
+    history_db_path: Path | str | None = None,
+    *,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Load concept-day and wave evidence from DuckDB in read-only mode."""
+    path = Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+    base = {"schema_version": THEME_OBSERVATION_SCHEMA, "trade_date": trade_date, "rows": []}
+    if not trade_date or not path.is_file():
+        return base | {"status": "missing", "reason": "history_snapshot_missing"}
+    try:
+        import duckdb
+        conn = duckdb.connect(str(path), read_only=True)
+    except Exception:
+        return base | {"status": "missing", "reason": "history_snapshot_unavailable"}
+    try:
+        tables = {str(row[0]) for row in conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+        ).fetchall()}
+        if "concept_daily" not in tables:
+            return base | {"status": "missing", "reason": "concept_daily_missing"}
+        concept_rows = conn.execute(
+            """
+            SELECT * FROM concept_daily
+            WHERE trade_date = ?
+            ORDER BY rank_by_zt ASC, zt_count DESC, concept_name ASC
+            LIMIT ?
+            """,
+            [trade_date, max(1, min(100, int(limit)))],
+        ).fetchall()
+        columns = [str(row[0]) for row in conn.execute("DESCRIBE concept_daily").fetchall()]
+        concept = [dict(zip(columns, row)) for row in concept_rows]
+        waves: list[dict[str, Any]] = []
+        if "theme_waves" in tables:
+            wave_rows = conn.execute(
+                "SELECT * FROM theme_waves WHERE launch_date <= ? AND end_date >= ?",
+                [trade_date, trade_date],
+            ).fetchall()
+            wave_columns = [str(row[0]) for row in conn.execute("DESCRIBE theme_waves").fetchall()]
+            waves = [dict(zip(wave_columns, row)) for row in wave_rows]
+    except Exception:
+        return base | {"status": "missing", "reason": "history_snapshot_unavailable"}
+    finally:
+        conn.close()
+    rows = build_theme_observation_rows(concept, waves, trade_date)
+    return base | {"status": "ready" if rows else "missing", "reason": "" if rows else "concept_sample_missing", "rows": rows}

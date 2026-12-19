@@ -1,6 +1,8 @@
 # Python virtual environment & caches
 .venv/
 venv/
+frontend/node_modules/
+frontend/dist/
 __pycache__/
 *.py[cod]
 *$py.class

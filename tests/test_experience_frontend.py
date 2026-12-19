@@ -92,11 +92,30 @@ def test_readonly_loader_and_http_api_do_not_mutate_database(tmp_path: Path):
 
 def test_frontend_shell_and_missing_snapshot_are_safe(tmp_path: Path):
     missing = tmp_path / "missing.db"
-    assert "只读独立前端试点" in HTML and "今日高标" in HTML and "当日归因" in HTML and "/api/home-relay" in HTML
+    assert "只读独立前端试点" in HTML and "今日高标" in HTML and "当日归因" in HTML and "题材观察" in HTML and "/api/home-relay" in HTML
     payload = build_api_payload("date=20261219", missing)
     assert payload["status"] == "missing"
     assert payload["reason"] == "snapshot_missing_or_date_mismatch"
     assert not missing.exists()
+
+
+def test_versioned_api_alias_returns_same_readonly_contract(tmp_path: Path):
+    db = tmp_path / "market.db"
+    _seed_db(db)
+    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("GET", "/api/v1/home-relay?date=20261219")
+        response = conn.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        conn.close()
+        assert response.status == 200 and payload["kind"] == "home_relay_readonly"
+        assert payload["theme_observation"]["status"] in {"missing", "ready"}
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_server_rejects_non_loopback_binding():

@@ -16,8 +16,12 @@ from src.experience_readonly import (
     build_home_relay_payload,
     load_concept_tags_readonly,
     load_day_data_readonly,
+    load_theme_observations_readonly,
     payload_json,
 )
+
+
+FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
 
 HTML = r"""<!doctype html>
@@ -65,6 +69,7 @@ HTML = r"""<!doctype html>
   </section>
   <div id="status" class="status">正在加载…</div>
   <section id="cards" class="cards"></section>
+  <section class="panel"><h2>题材观察</h2><div class="muted" style="margin-bottom:10px">活跃度、资金证据和波段阶段分开显示，缺证留待核。</div><div id="theme-observation" class="scroll"></div></section>
   <section class="panel"><h2>今日高标</h2><div id="high-board" class="scroll"></div></section>
   <section class="panel"><h2>当日归因纠正</h2><div class="muted" style="margin-bottom:10px">只改指定交易日、股票和题材，原始行情与长期概念不变。</div><div class="toolbar" style="padding:0;border:0;margin:0;background:transparent;grid-template-columns:repeat(4,minmax(120px,1fr))"><label>股票代码<input id="correction-code" inputmode="numeric" maxlength="6" placeholder="600001"></label><label>原题材<input id="correction-topic" placeholder="原始题材"></label><label>纠正为<input id="correction-value" placeholder="可留空清除纠正"></label><div><label>&nbsp;</label><button id="save-correction" type="button">保存纠正</button></div></div><div id="correction-status" class="muted" style="margin-top:8px"></div></section>
   <div class="grid">
@@ -97,6 +102,10 @@ function renderRelay(relay) {
   const groups = [["断板高标", risk.broken_high], ["炸板", risk.limit_up_failed], ["跌停", risk.limit_down]];
   $("risk").innerHTML = groups.map(([label, items]) => `<div><div class="muted" style="margin:8px 0 5px">${label} · ${(items || []).length}</div>${(items || []).length ? (items || []).map((r) => `<div class="risk-row"><span>${escapeHtml(r.code)} ${escapeHtml(r.name)}</span><span class="${pctClass(r.pct_chg)}">${escapeHtml(r.pct_chg)}%</span></div>`).join("") : `<div class="empty">暂无</div>`}</div>`).join("");
 }
+function renderThemeObservation(observation) {
+  const rows = observation && observation.rows ? observation.rows : [];
+  $("theme-observation").innerHTML = table(["题材", "活跃度", "资金方向", "阶段", "证据状态", "提示"], rows, (r) => `<tr><td>${escapeHtml(r.concept_name)}</td><td>${escapeHtml(r.activity?.zt_count)} 涨停 · ${escapeHtml(r.activity?.lianban_count)} 连板</td><td>${escapeHtml(r.funds?.direction)}</td><td>${escapeHtml(r.stage)}</td><td>${escapeHtml(r.funds?.status === "pending" ? "待核" : "已提供")}</td><td>${escapeHtml((r.alerts || []).join("；"))}</td></tr>`);
+}
 async function load() {
   const params = new URLSearchParams();
   const date = $("trade-date").value.trim(); if (date) params.set("date", date);
@@ -108,8 +117,8 @@ async function load() {
     const payload = await response.json(); if (!response.ok) throw new Error(payload.error || "接口读取失败");
     if (payload.trade_date && !$("trade-date").value) $("trade-date").value = payload.trade_date;
     $("data-meta").textContent = payload.trade_date ? `数据日 ${payload.trade_date} · ${payload.read_only ? "只读" : "未知"}` : "未找到本地快照";
-    if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
-    $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderRelay(payload.relay || {});
+    if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderThemeObservation(payload.theme_observation); renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
+    $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderThemeObservation(payload.theme_observation); renderRelay(payload.relay || {});
   } catch (error) { $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
 }
 async function saveCorrection() {
@@ -193,6 +202,7 @@ def build_api_payload(
     trade_date = requested_date or _latest_trade_date(path)
     data = load_day_data_readonly(trade_date, path) if trade_date else None
     data = _attach_concept_tags(data, concept_path)
+    theme_observation = load_theme_observations_readonly(trade_date, concept_path)
     return build_home_relay_payload(
         data,
         trade_date,
@@ -201,6 +211,7 @@ def build_api_payload(
         industry=params.get("industry", [""])[0].strip(),
         board_shape=params.get("board_shape", [""])[0].strip(),
         show_first_board=_bool_param(params, "show_first_board"),
+        theme_observation=theme_observation,
     )
 
 
@@ -225,8 +236,23 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         self._send(payload_json(payload).encode("utf-8"), "application/json; charset=utf-8", status)
 
+    def _send_frontend_asset(self, path: str) -> bool:
+        root = FRONTEND_DIST.resolve()
+        candidate = (root / path.lstrip("/")).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            return False
+        content_types = {
+            ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
+        }
+        self._send(candidate.read_bytes(), content_types.get(candidate.suffix.lower(), "application/octet-stream"))
+        return True
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
+        if parsed.path in {"/", "/experience/", "/index.html"} and self._send_frontend_asset("index.html"):
+            return
         if parsed.path in {"/", "/experience/", "/index.html"}:
             self._send(HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -240,7 +266,9 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                 }
             )
             return
-        if parsed.path != "/api/home-relay":
+        if parsed.path.startswith("/assets/") and self._send_frontend_asset(parsed.path):
+            return
+        if parsed.path not in {"/api/home-relay", "/api/v1/home-relay"}:
             self._send_json({"error": "not_found"}, 404)
             return
 

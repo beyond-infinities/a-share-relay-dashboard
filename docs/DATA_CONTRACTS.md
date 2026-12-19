@@ -42,7 +42,7 @@
 | `concept_meta` | `PK (concept_code)` | `src/concept_sync.py` / `src/history_store.py` | 概念板块元数据：`concept_name`, `member_count`, `is_noise`, `updated_at`（前缀 `CUSTOM_*` / `EM_*`） | **`CUSTOM_*` 置顶且永不被 F10 自动覆盖** |
 | `stock_concepts` | `PK (concept_code, code)` | `src/concept_sync.py` / `src/history_store.py` | 多对多概念标签映射：`concept_code`, `concept_name`, `code` | 标签自由重叠、底层行情不复制 |
 | `concept_daily` | `PK (trade_date, concept_code)` | `src/concept_sync.py` (`rebuild_concept_daily`) | 概念日度强度：`member_count`, `zt_count`, `zt_20cm_count`, `zt_10cm_count`, `has_resonance`, `lianban_count`, `max_height`, `zb_count`, `zb_rate`, `avg_pct`, `up_ratio`, `total_amount`, `rank_by_zt` | 支持 `incremental_days=30` 极速增量合并 |
-| `theme_waves` | `PK (wave_id)` | `src/theme_engine.py` (`build_theme_waves_and_dragons`) | 主线波段状态机：`concept_code`, `concept_name`, `launch_date`, `end_date`, `status` (`ACTIVE`/`ENDED`), `duration_days`, `sustained_3d`, `launch_score`, `has_launch_resonance`, `peak_zt_count`, `peak_max_height`, `divergence_dates_json` | 30 天活跃窗口增量合并保留完整历史 |
+| `theme_waves` | `PK (wave_id)` | `src/theme_engine.py` (`build_theme_waves_and_dragons`) | 主线波段状态机：`concept_code`, `concept_name`, `launch_date`, `end_date`, `status` (`LAUNCH`/`SUSTAINED`/`DIVERGENCE`/`ENDED`), `duration_days`, `sustained_3d`, `launch_score`, `has_launch_resonance`, `peak_zt_count`, `peak_max_height`, `divergence_dates_json` | 30 天活跃窗口增量合并保留完整历史 |
 | `dragon_candidates` | `PK (wave_id, trade_date, code)` | `src/theme_engine.py` | 波段 Top-3 剪枝核心龙头评分：`concept_code`, `concept_name`, `name`, `wave_day_num`, `cum_ret_since_launch`, `gain_rank_in_theme`, `lianban_count`, `is_divergence_day`, `daily_initiative_score`, `intraday_5m_score`, `total_dragon_score`, `evidence_tags`, `close_above_vwap`, `above_vwap_ratio`, `intraday_div_to_zt`, `first_mover_rank` | 展示时按「主线 × 龙头」平铺不裁剪 |
 | `bars_5m` | `PK (trade_date, bar_time, code)` | `src/theme_engine.py` (`sync_pruned_5m_bars`) | 仅分歧日剪枝核心标的 5 分钟 K 线：`open`, `high`, `low`, `close`, `volume`, `amount` | 仅拉取剪枝分歧日，严控库体积 |
 | `stock_f10_checkpoint` | `PK (code)` | `src/concept_sync.py` (`upsert_f10_stock_concepts`) | 个股 F10 打标缓存检查点：`tag_count`, `updated_at` | 避免重复抓取已打标股票 |
@@ -201,11 +201,19 @@
 `src.experience_readonly.build_home_relay_payload(day_data, trade_date, ...)` 将现有 `load_day_data` 结果转换为独立前端试点使用的 JSON-safe 字典。适配器不导入 Streamlit，不打开数据库，不写入本地文件，也不携带个人笔记正文。`load_day_data_readonly(trade_date, db_path)` 使用 SQLite `query_only` 读取已有快照，不创建数据库、不迁移表。`load_concept_tags_readonly(codes, history_db_path)` 使用 DuckDB `read_only=True` 读取现有多标签概念，保持一股多标签重叠，不初始化历史库。`scripts/experience_probe.py` 只用脱敏合成样例输出同一契约，用于离线比较和启动边界验证。
 
 - 顶层固定为 `schema_version=1`、`kind="home_relay_readonly"`、`trade_date`、`status`、`reason`、`read_only=true`、`write_capabilities`、`source_tables`、`filters`、`home` 和 `relay`。这里的 `read_only=true` 只描述 GET 数据载荷，`write_capabilities.attribution_correction=true` 表示本地前端另有一个受限纠正写入口。`status` 为 `ready` 或 `missing`。缺少汇总或日期不匹配时保留前端外壳，返回固定 `reason="snapshot_missing_or_date_mismatch"` 和空的 relay 数组。
+- D16b 在同一载荷增加 `theme_observation`。它包含 `schema_version=1`、`trade_date`、`status`、`reason` 和 `rows`。每行把 `activity`、`funds` 和 `stage` 分开。`activity` 只使用 `concept_daily` 的涨停家数、连板家数、最高板、成员数、平均涨幅、上涨比例、成交额和排序。`stage` 沿用 `theme_waves` 的 `LAUNCH / SUSTAINED / DIVERGENCE / ENDED`，没有波段证据时标为观察或待核。`funds` 只有明确的净流向字段才会给出方向，缺失时为 `status=pending, direction=待核`。净流出不会剔除活跃题材，且通过 `divergence=true` 和 `alerts` 保留分歧提示。该层不把成交额当净流入，不补写历史，也不触发交易。
 - `home` 只允许展示盘面汇总、指数、情绪和同步时间等公开字段，明确排除 `daily_summary.notes`。`relay` 含 `funnel`、按过滤条件生成的 `ladder`、可选 `first_board` 以及 `risk.broken_high / limit_up_failed / limit_down`。梯队行的 `concept_tags` 是 DuckDB F10 长期概念，`daily_attribution` 是按日题材的最终显示标签，两者并列且互不替代。`daily_attribution_evidence` 保留原题材、原始原因、来源、时间、AI 初判、纠正和历史。没有接口字段时返回空数组并保留 pending 证据，不从后续行情反推。
 - `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
 - `payload_json` 使用无 NaN 的规范 JSON，便于本地 HTTP 或静态前端传输。纠正写入只允许指定交易日、股票和原题材，服务不提供笔记、行情或长期概念写接口。
 - `scripts/experience_frontend.py` 提供仅绑定 `127.0.0.1` 的本地 HTTP 试点。`GET /` 返回独立首页，`GET /api/home-relay` 返回同一 JSON 契约，`GET /healthz` 回报服务存活和受限写路径，`POST /api/attribution-corrections` 记录一条局部纠正并追加历史。查询参数沿用上述筛选字段，省略 `date` 时读取已有 `daily_summary` 的最新日期。概念筛选只读现有 DuckDB 标签，标签可重叠，缺标签时保留空值。`zt_pool.daily_attribution` 与 `zt_daily_attributions` 通过 SQLite 只读查询带入页面。
 - 启动命令为 `& '.\\.venv\\Scripts\\python.exe' -B -m scripts.experience_frontend --host 127.0.0.1 --port 8765`，浏览器访问 `http://127.0.0.1:8765/`。这是本地试点入口，不替换 `streamlit run app.py`，也不代表其他页面已经迁移。
+
+<a id="experience-frontend-architecture"></a>
+#### 3.5.5 D16 独立前端架构基础
+
+`frontend/` 是独立的 React + TypeScript + Vite 应用，图表使用 Apache-2.0 的 Apache ECharts。它通过 `frontend/src/api/client.ts` 调用版本化的 `GET /api/v1/home-relay`，不导入 Streamlit、不访问 SQLite 或 DuckDB。`frontend/src/components/` 只接收契约数据并负责展示，`ActivityStageChart` 将题材活跃度绘制成 ECharts 图表，`RelayLadderTable` 保持 F10 概念与当日归因并列。Vite 开发服务器仅绑定 `127.0.0.1`，将 `/api` 代理到本地 Python 服务。
+
+Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.html`，`scripts/experience_frontend.py` 会提供构建后的静态前端，否则回退到已有自包含试点页面。`/api/home-relay` 继续兼容旧调用，`/api/v1/home-relay` 是新前端使用的稳定版本入口。该阶段只迁移首页、题材观察和连板梯队，Streamlit 主应用、同步、写库和账户页面保持不变。
 
 ### 3.6 项目级 Codex 岗位（公开配置）
 
