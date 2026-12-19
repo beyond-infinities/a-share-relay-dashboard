@@ -158,6 +158,13 @@
 - **逐股输出**　按输入首次出现顺序去重，标准输出每个代码一行 JSON，含 `code, trade_date, status`。缺库或缺有效日线返回 `no_daily`。成功为 `cached` 或 `synced`，`bars` 返回截至指定时刻已结束的末 N 条（默认 1 条，默认截止 15:00），各条含 `time, open, high, low, close, volume, amount, vwap`。均价为当日截至该条的累计成交额除以累计成交股数，零量时为 null。首条之前返回空数组。无未来分钟、无秒内先后推断。
 - **整次退出码**　全部成功退出 0。任一股票失败或维护日志写入失败退出 1，保留逐股输出与已保存的缓存。日志失败另报标准错误。逐股判断使用 `status`，仅非空成功行可用于核对分时。
 
+<a id="review-screenshot"></a>
+### 3.4.1 会话内截图证据整理
+
+`src.screenshot_review.analyze_screenshot_evidence` 接收当前会话已识别的逐行字段，只返回 `ScreenshotReview` 和 `ScreenshotEvent`。它按显式交易日分组，分别保留委托、成交、撤单、委托量、成交量、事件时间和显式决策时间。跨日不按筛选截止日归并，缺少或模糊字段标记待核。相同事实的重复截图合并来源引用并标记重复，一委托多笔成交保留多行，撤单不计为成交，部分成交不补齐剩余数量。空输入只说明没有证据，不能推断零成交。
+
+该能力不保存图片或 OCR 原文，不创建上传页，不写入 `trade_executions`、`trade_round_trips` 或其他正式流水。`format_screenshot_timeline` 仅生成当前会话可复制的讨论材料，后续账本核对仍须走既有授权流程。实现类型 `ScreenshotReview` 和 `ScreenshotEvent` 为只读内存结构。
+
 ---
 
 <a id="agent-coordination"></a>
