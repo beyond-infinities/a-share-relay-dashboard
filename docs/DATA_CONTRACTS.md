@@ -321,6 +321,12 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 本地工作区 `GET trades` 返回独立账户视图的 `revision, executions, trips, tags, kpi, groups`。`POST trade-filter` 按概念名筛选全部重叠标签。绩效、累计曲线与五维分组沿用原引擎。`POST trade-chart` 以 `id, revision` 查选定回合对应股票的本地前复权日线及同股买卖点，缺对应日线不投影。`GET trade-sample` 返回原 CSV 模板。
 
+<a id="trade-review"></a>
+`POST trade-review` 只接收正整数 `id` 和账本 `revision`，同一只读 SQLite 快照返回 `id, revision, code, execution, result`。无库、版本过期或无唯一回合返回 409。无需行情库。账面列表和全股图保持原范围。回合证据不含交易备注、账户、委托号、内部键或主观标签。
+
+- `execution.state` 取 `matched / partial / unknown`。用原 FIFO 按日期、流水时间、ID 重放同股全部回合，核对回合键、状态、进出日期、买卖量额和费用。不能对应时 `rows=[]`。仅返回所选回合的 `day, time, side, price, quantity, matchedQuantity, amount, fees`。原单股数与本回合计入股数分列，超卖部分未计入时为 partial。金额与费用为原笔人民币金额。缺失、无效或占位午夜时间返回 null。流水时间可能是委托时间，不推断决策时点。
+- `result.state` 取 `closed / open / unknown`，`reason` 取 `verified / open / membership / fees / mismatch`。仅完整平仓且按原撮合分摊核对一致时，返回 `buyAmount, sellAmount, fees, netPnl, returnPct`，保留真实零值。核对时按佣金、印花税、过户费顺序相加，逐笔费用不预先舍入。净盈亏按卖出额减买入额和全部费用取两位小数，收益率以买入额加全部费用为分母。持仓、归属不全、费用字段缺失或结果不符时上述五项为 null。账面核对无法区分导入时缺省为零与真实零费用。单笔结果和盘后画像不能用于自动评价执行质量、交易动机或规则有效性。
+
 `POST trade-add, trade-import, trade-tags, trade-delete, trade-clear` 均携带账本版本。分别为手工成交、文件字节和五列映射、回合标签心得、删除单行和清空。导入沿用现有成交去重键，同键不改费用。删除和清空须显式确认。流水与 FIFO 归因同一 SQLite 事务提交。`match_round_trips` 可通过可选 `memberships` 输出回合对应的流水 ID，用于核对已打标回合，归属变化不自动覆盖。仅修改标签时保留心得原始换行和空格。
 
 #### 3.5.14 策略实验室
@@ -479,6 +485,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | `v1.16.0-dev` | 2026-12-19 | D17 简报与笔记 | 单独的按日私有接口，保留手动保存、生成、逐只补取与只读讨论。重抓和笔记保存串行保留原文。 |
 | `v1.16.0-dev` | 2026-12-19 | 归因纠正与工作区入口 | 分组导航与归因纠正迁入独立前端，写入检查版本。 |
 | `v1.16.0-dev` | 2026-12-19 | 数据质量与复盘验证 | 补充入库导航、样本核查、独立预案、盘后补跑与可选多题材比较，见 3.5.17 至 3.5.20。 |
+| `v1.16.0-dev` | 2026-12-20 | 交割单 | 新增[只读回合复盘](#trade-review)，分列流水归属、账面结果与规则证据边界。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | 新增[分级队列与双工作树试点](#harness-team)，按依赖分配，独立测试后由主写集成。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | [单会话控制器](#harness-controller)合并登记与领取，增加开发期选测、增量复核范围和本地终态事件。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | [单会话控制器](#harness-controller)增加简要概览、一次本地校验送验、进度及回执测试证据。 |

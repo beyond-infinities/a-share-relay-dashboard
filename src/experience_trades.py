@@ -21,12 +21,15 @@ from src.kline_engine import MA_WINDOWS, adjust_executions_to_qfq, compute_qfq_b
 from src.storage import sqlite_core, sqlite_trades
 from src.storage.duckdb_core import get_history_connection
 from src.sync_jobs import _lock_stores
+from src.trade_execution_evidence import build_execution_evidence
 from src.trade_importer import CSVExcelTradeAdapter, build_execution_record, generate_sample_csv_bytes
+from src.trade_result_evidence import build_result_evidence
 
 DIMENSIONS = ("entry_emotion_phase", "entry_tier_label", "entry_bs_diagnosis", "exit_bs_diagnosis", "strategy_tag")
 FIELDS = {
     "trades": set(), "trade-filter": {"tag"}, "trade-sample": set(),
     "trade-chart": {"revision", "id"}, "trade-delete": {"revision", "id", "confirm"},
+    "trade-review": {"revision", "id"},
     "trade-clear": {"revision", "confirm"}, "trade-tags": {"revision", "id", "strategy", "mistake", "note"},
     "trade-import": {"revision", "file", "extension", "columns"},
     "trade-add": {"revision", "trade_date", "trade_time", "code", "name", "price", "quantity", "side", "fees", "notes"},
@@ -158,16 +161,22 @@ def trades(api, action, args):
         args[key].encode()
     if action == "trade-sample":
         return {"csv": base64.b64encode(generate_sample_csv_bytes()).decode()}
-    if action in ("trades", "trade-filter", "trade-chart"):
+    if action in ("trades", "trade-filter", "trade-chart", "trade-review"):
         if not api.market.is_file():
-            require(action != "trade-chart", "changed", 409)
+            require(action not in ("trade-chart", "trade-review"), "changed", 409)
             return _report(api, pd.DataFrame(), pd.DataFrame(), "empty", args.get("tag", ""))
         with closing(sqlite3.connect(api.market.as_uri() + "?mode=ro", uri=True)) as conn:
             conn.execute("BEGIN")
             records, trips, rev = _snapshot(conn)
-        if action == "trade-chart":
+        if action in ("trade-chart", "trade-review"):
             selected = trips[trips.id == args["id"]]
             require(args["revision"] == rev and len(selected) == 1, "changed", 409)
+            if action == "trade-review":
+                # The review depends on the ledger snapshot alone, even when the market chart is unavailable.
+                trip = selected.to_dict("records")[0]
+                execution = build_execution_evidence(records, trips, args["id"])
+                return dict(id=args["id"], revision=rev, code=trip["code"], execution=execution,
+                            result=build_result_evidence(trip, execution))
             return _chart(api, selected.iloc[0], records)
         return _report(api, records, trips, rev, args.get("tag", ""))
 

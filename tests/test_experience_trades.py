@@ -126,3 +126,58 @@ def test_post_exit_batch_uses_one_connection_for_100_trips(account, monkeypatch)
     trips = analytics._enrich_trips(pd.DataFrame(rows), {}, {}, account.history)
     assert len(calls) == 1 and len(trips) == 100
     assert trips[0]["post_exit_3d_max_pct"] == 20 and trips[1]["post_exit_3d_max_pct"] is None
+
+
+def test_trip_review_is_read_only_and_bound_to_current_revision(account, monkeypatch):
+    assert "trade-review" in Workspace.posts and "trade-review" not in Workspace.writes
+    with pytest.raises(WorkspaceError) as missing:
+        call(account, "trade-review", id=1, revision="empty")
+    assert missing.value.status == 409 and not account.market.exists()
+    write(account, **BUY)
+    original = call(account)
+    selected = original["trips"][0]
+    opened = call(account, "trade-review", id=selected["id"], revision=original["revision"])
+    assert opened["result"]["state"] == "open" and opened["result"]["netPnl"] is None
+    write(account, **dict(BUY, side="SELL", trade_date="2024-01-09", price=12))
+    write(account, **dict(BUY, trade_date="2024-01-10", price=11))
+    view = call(account)
+    with pytest.raises(WorkspaceError) as stale:
+        call(account, "trade-review", id=selected["id"], revision=original["revision"])
+    assert stale.value.status == 409
+    monkeypatch.setattr(account, "check_write", lambda: pytest.fail("unexpected write"))
+    closed = next(t for t in view["trips"] if t["status"] == "CLOSED")
+    review = call(account, "trade-review", id=closed["id"], revision=view["revision"])
+    assert review["revision"] == view["revision"] and review["code"] == BUY["code"]
+    assert review["execution"]["state"] == "matched"
+    assert [row["day"] for row in review["execution"]["rows"]] == ["20240108", "20240109"]
+    assert review["result"]["netPnl"] == 198 and review["result"]["fees"] == 2
+    assert all(key not in str(review) for key in ["私有备注", "trip_key", "order_id", "review_note", "exec_hash"])
+    assert call(account)["revision"] == view["revision"]
+
+
+def test_trip_review_hides_unmatched_results(account):
+    import sqlite3
+    write(account, **BUY)
+    write(account, **dict(BUY, side="SELL", trade_date="2024-01-09", price=12))
+    with sqlite3.connect(account.market) as conn:
+        conn.execute("UPDATE trade_round_trips SET buy_qty=buy_qty+1")
+    view = call(account)
+    review = call(account, "trade-review", id=view["trips"][0]["id"], revision=view["revision"])
+    assert review["execution"] == {"state": "unknown", "rows": []}
+    assert review["result"]["state"] == "unknown" and review["result"]["netPnl"] is None
+
+
+def test_trip_review_partial_sale_and_real_zero_remain_distinct(account):
+    write(account, **dict(BUY, fees=0))
+    write(account, **dict(BUY, trade_date="2024-01-09", side="SELL", fees=0))
+    write(account, **dict(BUY, trade_date="2024-01-10"))
+    write(account, **dict(BUY, trade_date="2024-01-11", side="SELL", quantity=150))
+    view = call(account)
+    last, first = view["trips"]
+    zero = call(account, "trade-review", id=first["id"], revision=view["revision"])
+    assert zero["result"]["state"] == "closed" and zero["result"]["netPnl"] == 0
+    partial = call(account, "trade-review", id=last["id"], revision=view["revision"])
+    assert partial["execution"]["state"] == "partial"
+    sale = partial["execution"]["rows"][-1]
+    assert sale["quantity"] == 150 and sale["matchedQuantity"] == 100
+    assert partial["result"]["reason"] == "membership" and partial["result"]["netPnl"] is None

@@ -144,3 +144,14 @@ def test_workspace_pages_share_private_transport_and_leave_home_readonly():
     trades = (src / "components/TradesPage.tsx").read_text(encoding="utf-8")
     assert 'useState(trip.review_note ?? "")' in trades and 'value={note}' in trades
     assert 'fields.get("note")' not in trades and '交易心得<textarea' in trades
+
+
+def test_trip_review_distinguishes_selected_fills_from_stock_chart():
+    components = ROOT / "frontend/src/components"
+    page = (components / "TradesPage.tsx").read_text(encoding="utf-8")
+    review = (components / "TripEvidence.tsx").read_text(encoding="utf-8")
+    assert "同股全部成交（含其他回合）" in page and "未结算" in page
+    assert '<TripEvidence id={trip.id} code={trip.code} revision={revision}' in page
+    assert 'workspace<Evidence>("trade-review"' in review and "fetch(" not in review
+    assert all(part in review for part in ("data.id !== id", "data.code !== code", "data.revision !== revision",
+                                           "abort.signal.aborted", "流水时间", "计入股数", "单笔无法判定"))

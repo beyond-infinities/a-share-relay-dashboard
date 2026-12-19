@@ -4,6 +4,7 @@ import type { StockHistory } from "../types";
 import Chart from "./Chart";
 import StockChart, { type TradePoint } from "./StockChart";
 import { TradeEntry, Executions, type Execution, type Write } from "./TradeEditor";
+import TripEvidence from "./TripEvidence";
 
 type Trip = { id: number; code: string; name: string; tags: string[]; status: string; entry_date: string; exit_date: string;
   buy_qty: number; avg_buy_price: number; avg_sell_price: number; net_pnl: number; return_pct: number; holding_days: number;
@@ -39,10 +40,11 @@ function Review({trip, revision, write, busy}:{trip:Trip;revision:string;write:W
     return ()=>c.abort();
   },[trip.id,trip.code,revision]);
   return <section className="panel">
-    <div className="panel-head"><h2>{trip.name} {trip.code} · 前复权买卖点</h2><small>{trip.entry_date} — {trip.exit_date || "持仓中"}</small></div>
+    <div className="panel-head"><h2>{trip.name} {trip.code} · 回合复盘</h2><small>{trip.entry_date} — {trip.exit_date || "持仓中"}</small></div>
     <div className="tool-body">
+      <TripEvidence id={trip.id} code={trip.code} revision={revision} />
       {chart?.bars.length ? <>
-        <small>同股全部成交 · B 买入 / S 卖出 · 日线截至 {chart.bars[chart.bars.length-1].trade_date}　
+        <small>前复权买卖点 · 同股全部成交（含其他回合） · B 买入 / S 卖出 · 日线截至 {chart.bars[chart.bars.length-1].trade_date}{" "}
           {chart.truncated && "仅展示连续复权区间。"}{chart.missing > 0 && chart.missing + " 笔缺同日日线，未标点。"}</small>
         <StockChart history={chart} points={chart.points} line={null} />
       </> : <p className="muted">{error || (chart ? "本地无可核日线，买卖点待核。" : "正在读取日线…")}</p>}
@@ -102,10 +104,10 @@ export default function TradesPage() {
     {data && <>
       {!trip && <div className="notice">{tag?"没有匹配的回合。":data.executions.length?"暂无回合，请核对归因任务。":"暂无成交记录。可导入交割单或手工补录。"}</div>}
       {trip && k && <>
-        <section className="metrics">{[["已平仓 / 持仓",k.closed_count+" / "+k.open_count],["净盈亏（元）",num(k.total_pnl)],
-          ["回合胜率",num(k.win_rate,"%")],["盈亏比",num(k.profit_factor)],["平均持有",num(k.avg_holding_days," 天")],["费用（元）",num(k.total_fees)]]
+        <section className="metrics">{[["已平仓 / 持仓",k.closed_count+" / "+k.open_count],["账面净盈亏（元）",k.closed_count ? num(k.total_pnl) : "—"],
+          ["回合胜率",k.closed_count ? num(k.win_rate,"%") : "—"],["盈亏比",k.closed_count ? num(k.profit_factor) : "—"],["平均持有",k.closed_count ? num(k.avg_holding_days," 天") : "—"],["费用（元）",num(k.total_fees)]]
           .map(([label,value])=><article key={label}><span>{label}</span><strong>{value}</strong></article>)}</section>
-        <small>收益按已平仓回合计算，费用含持仓。均幅 {num(k.avg_return_pct,"%")} · 平均盈利 {num(k.avg_win_pct,"%")} · 平均亏损 {num(k.avg_loss_pct,"%")}</small>
+        <small>账面收益按已平仓回合计算，费用含持仓。{k.closed_count ? <>均幅 {num(k.avg_return_pct,"%")} · 平均盈利 {num(k.avg_win_pct,"%")} · 平均亏损 {num(k.avg_loss_pct,"%")}</> : "暂无已平仓回合。"}</small>
         {!!data.history.length && <div className="tool-pair">
           <section className="panel"><div className="panel-head"><h2>已平仓盈亏</h2></div>
             <Chart label="累计盈亏" option={dual(data.history.map(r=>r.exit_date+" "+(r.name||r.code)),data.history.map(r=>r.net_pnl),data.history.map(r=>r.cumulative),["单笔净盈亏","累计盈亏"])} /></section>
@@ -117,13 +119,15 @@ export default function TradesPage() {
               <tbody>{groups.map(g=><tr key={String(g[dim])}>{[dim,"交易笔数","总盈亏","胜率","平均收益率","平均持有天数"].map(key=><td key={key}>{g[key]}</td>)}</tr>)}</tbody></table></div>
           </section>
         </div>}
-        <section className="panel"><div className="panel-head"><h2>逐笔交易回合</h2><small>点击股票查看买卖点与标签</small></div>
-          <div className="table-wrap"><table className="tool-table"><thead><tr>{["股票","买入日","卖出日","买入股数","买均价","卖均价","净盈亏","收益率","持有天","概念标签","买入情绪","情绪分","量能比","行业排名","板型","买点","卖点","卖后3日最高","策略","失误"].map(t=><th key={t}>{t}</th>)}</tr></thead>
+        <section className="panel"><div className="panel-head"><h2>逐笔交易回合</h2><small>点击股票核对本回合流水、结果与标签</small></div>
+          <div className="table-wrap"><table className="tool-table"><thead><tr>{["股票","买入日","卖出日","买入股数","买均价","卖均价","账面净盈亏","账面收益率","持有天","概念标签","买入情绪","情绪分","量能比","行业排名","板型","盘后买点画像","盘后卖点画像","卖后3日最高","策略","失误"].map(t=><th key={t}>{t}</th>)}</tr></thead>
             <tbody>{data.trips.map(t=><tr key={t.id} aria-selected={t.id===trip.id}>
               <td><button onClick={()=>select(t.id)} disabled={busy}>{t.code} {t.name}</button></td>
               <td>{t.entry_date}</td><td>{t.exit_date || "持仓中"}</td><td>{t.buy_qty}</td>
-              <td>{num(t.avg_buy_price)}</td><td>{num(t.avg_sell_price)}</td><td className={pnl(t.net_pnl)}>{num(t.net_pnl)}</td>
-              <td>{num(t.return_pct,"%")}</td><td>{t.holding_days}</td><td title={t.tags.join("、")}>{t.tags.slice(0,5).join("、")}</td>
+              <td>{num(t.avg_buy_price)}</td><td>{num(t.avg_sell_price)}</td>
+              <td className={t.status === "CLOSED" ? pnl(t.net_pnl) : ""}>{t.status === "CLOSED" ? num(t.net_pnl) : t.status === "OPEN" ? "未结算" : "待核"}</td>
+              <td>{t.status === "CLOSED" ? num(t.return_pct,"%") : "—"}</td><td>{t.status === "CLOSED" ? t.holding_days : "—"}</td>
+              <td title={t.tags.join("、")}>{t.tags.slice(0,5).join("、")}</td>
               <td>{t.entry_emotion_phase}</td><td>{t.entry_emotion_score}</td><td>{t.entry_amount_ratio}</td><td>{t.entry_sector_rank}</td>
               <td>{t.entry_tier_label}</td><td>{t.entry_bs_diagnosis}</td><td>{t.exit_bs_diagnosis}</td><td>{num(t.post_exit_3d_max_pct,"%")}</td>
               <td>{t.strategy_tag}</td><td>{t.mistake_tag}</td>

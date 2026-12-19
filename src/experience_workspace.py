@@ -70,10 +70,11 @@ def _preview(conn, rows, args):
 class Workspace:
     reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current"}
     posts = {"correction-read", "correction-save", "theme-preview", "theme-save", "theme-delete", "trade-add", "trade-import", "trade-delete",
-             "trade-tags", "trade-clear", "trade-filter", "trade-chart",
+             "trade-tags", "trade-clear", "trade-filter", "trade-chart", "trade-review",
              "strategy-backtest", "strategy-probe", "strategy-save", "strategy-send",
              "sync-launch", "sync-history", "usage", "usage-view", "usage-clear"}
-    writes = posts - {"correction-read", "trade-chart", "trade-filter", "theme-preview", "sync-history", "usage"}
+    writes = posts - {"correction-read", "trade-chart", "trade-review", "trade-filter",
+                      "theme-preview", "sync-history", "usage"}
 
     def __init__(self, market: Path, history: Path, config: LocalConfig):
         self.market, self.history = market.resolve(), history.resolve()

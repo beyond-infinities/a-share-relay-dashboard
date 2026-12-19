@@ -1,0 +1,25 @@
+.trip-evidence {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 18px;
+}
+.trip-evidence .trip-summary {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr 1fr;
+  background: #f6f9fe;
+}
+.trip-summary > div { padding: 14px 18px; min-width: 0; }
+.trip-summary > div + div { border-left: 1px solid var(--line); }
+.trip-summary h3 { font-size: 13px; font-weight: 600; margin: 0 0 6px; color: var(--sub); }
+.trip-summary strong { font-size: 17px; }
+.trip-summary small { margin-top: 5px; }
+.trip-evidence details { border-top: 1px solid var(--line); }
+.trip-evidence summary { color: var(--blue); padding: 11px 18px; font-size: 13px; cursor: pointer; }
+.trip-evidence details > small { padding: 0 18px 12px; }
+.trip-evidence .trip-warning { color: #8a4b00; }
+@media (max-width: 760px) {
+  .trip-evidence summary::after { content: "（可横滑）"; color: var(--sub); }
+  .trip-evidence .trip-summary { grid-template-columns: minmax(0, 1fr); }
+  .trip-summary > div + div { border: 0; border-top: 1px solid var(--line); }
+}
