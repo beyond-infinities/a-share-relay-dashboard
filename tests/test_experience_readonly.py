@@ -15,6 +15,7 @@ from src.experience_readonly import (
     load_theme_observations_readonly,
     payload_json,
 )
+from src.common.stock_codes import get_benchmark_for_code
 
 
 def _sample() -> dict:
@@ -206,6 +207,8 @@ def test_anomaly_space_pending_rows_are_not_untriggered_groups():
 def test_anomaly_space_maps_star_benchmark_before_shanghai_main_board():
     assert _benchmark_index_for_code("688001") == "sh000688"
     assert _benchmark_index_for_code("600001") == "sh000002"
+    assert get_benchmark_for_code("300001")[2] == 20.0
+    assert get_benchmark_for_code("688001")[2] == 20.0
 
 
 def test_anomaly_space_reader_keeps_missing_target_date_pending(tmp_path):

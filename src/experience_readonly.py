@@ -21,6 +21,7 @@ import pandas as pd
 
 from src.analytics import build_broken_high_boards, enrich_zt_pool
 from src.config import get_default_history_db_path, get_default_market_db_path
+from src.common.stock_codes import get_benchmark_for_code
 
 
 SCHEMA_VERSION = 1
@@ -720,16 +721,8 @@ def build_anomaly_space_rows(candidate_rows: Sequence[Mapping[str, Any]], trade_
 
 
 def _benchmark_index_for_code(code: str) -> str:
-    code = str(code).zfill(6)
-    if code.startswith(("68", "69")):
-        return "sh000688"
-    if code.startswith("6"):
-        return "sh000002"
-    if code.startswith("00"):
-        return "sz399107"
-    if code.startswith("30"):
-        return "sz399102"
-    return ""
+    rule = get_benchmark_for_code(str(code).zfill(6))
+    return rule[0] if rule else ""
 
 
 def _pending_anomaly_candidates(
@@ -777,8 +770,10 @@ def load_anomaly_space_readonly(
         for candidate in candidate_rows:
             raw_code = str(candidate.get("code", "")).strip()
             code = raw_code.zfill(6) if raw_code else ""
-            benchmark = _benchmark_index_for_code(code)
-            if not code or not benchmark:
+            benchmark_rule = get_benchmark_for_code(code) if code else None
+            benchmark = benchmark_rule[0] if benchmark_rule else ""
+            standard_limit_pct = benchmark_rule[2] if benchmark_rule else None
+            if not code or not benchmark or standard_limit_pct is None:
                 measured.append({**dict(candidate), "data_status": "pending", "evidence": "benchmark_unavailable"})
                 continue
             bars = conn.execute(
@@ -805,9 +800,12 @@ def load_anomaly_space_readonly(
             precloses = np.asarray([float(row[3]) if row[3] is not None else np.nan for row in aligned], dtype=float)
             pct_chgs = np.asarray([float(row[4]) if row[4] is not None else np.nan for row in aligned], dtype=float)
             index_closes = np.asarray([index_map[day] for day in dates], dtype=float)
+            candidate_limit = _number(candidate.get("limit_pct"), None)
+            effective_limit = candidate_limit if candidate_limit not in (None, 0) else standard_limit_pct
             metrics = compute_stock_anomaly_metrics(
                 dates=dates, closes=closes, precloses=precloses, pct_chgs=pct_chgs,
-                index_closes=index_closes, limit_pct=float(candidate.get("limit_pct") or 10.0),
+                index_closes=index_closes,
+                limit_pct=effective_limit,
             )
             if not metrics:
                 measured.append({
