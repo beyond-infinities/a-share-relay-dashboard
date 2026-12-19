@@ -17,8 +17,10 @@ from src.experience_rotation import load_rotation_readonly
 from src.experience_kline import load_stock_chart_readonly
 from src.config import get_default_history_db_path, get_default_market_db_path, load_local_config
 from src.experience_journal import Journal, JournalError
+from src.experience_workspace import Workspace, WorkspaceError
 from src.review_report import _unique_fields
 from src.storage.sqlite_market import record_daily_attribution_correction
+from src.sync_jobs import _lock_stores
 from src.experience_readonly import (
     build_home_relay_payload,
     snapshot_cycle,
@@ -32,6 +34,7 @@ from src.experience_readonly import (
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 JOURNAL = "/api/v1/journal"
+WORKSPACE = "/api/v1/workspace/"
 JOURNAL_WRITES = {f"{JOURNAL}/{action}": action for action in ("note", "draft", "intraday")}
 
 
@@ -273,12 +276,13 @@ def build_api_payload(
 
 
 class ExperienceRequestHandler(BaseHTTPRequestHandler):
-    """Minimal localhost HTTP surface for D16 browsing and scoped corrections."""
+    """Local dashboard snapshots and separately scoped workspace actions."""
 
     db_path: Path = get_default_market_db_path()
     history_db_path: Path = get_default_history_db_path()
-    server_version = "D16Experience/1.1"
+    server_version = "RelayExperience/1.2"
     journal: Journal
+    workspace: Workspace
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -290,8 +294,12 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            # A tab switch cancels the old response. Never run the handler twice.
+            self.close_connection = True
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         self._send(payload_json(payload).encode("utf-8"), "application/json; charset=utf-8", status)
@@ -309,7 +317,9 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         self._send(candidate.read_bytes(), content_types.get(candidate.suffix.lower(), "application/octet-stream"))
         return True
 
-    def _journal_request(self, action: str, query: str) -> None:
+    def _private_request(self, action: str, query: str, *, workspace: bool = False) -> None:
+        header = "X-Relay-Workspace" if workspace else "X-Relay-Journal"
+        invalid = "invalid" if workspace else "invalid_journal_request"
         host = self.headers.get("Host", "")
         origins = self.headers.get_all("Origin", [])
         write = self.command == "POST"
@@ -319,22 +329,23 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         if write:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                limit = 32 if workspace and action == "trade-import" else 1
                 if (len(self.headers.get_all("Content-Length", [])) != 1
-                        or self.headers.get("Transfer-Encoding") or not 0 < length <= 1024 * 1024):
+                        or self.headers.get("Transfer-Encoding") or not 0 < length <= limit * 1024 * 1024):
                     raise ValueError
                 self.connection.settimeout(10)
                 body = self.rfile.read(length)
                 if len(body) != length:
                     raise ValueError
             except (ValueError, OSError):
-                self._send_json({"error": "invalid_journal_request"}, 400)
+                self._send_json({"error": invalid}, 400)
                 return
         if (host not in {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1:5173"}
                 or len(self.headers.get_all("Host", [])) != 1
                 or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
-                or self.headers.get_all("X-Relay-Journal") != ["1"]
+                or self.headers.get_all(header) != ["1"]
                 or ((write or origins) and origins != [f"http://{host}"])):
-            self._send_json({"error": "journal_forbidden"}, 403)
+            self._send_json({"error": "workspace_forbidden" if workspace else "journal_forbidden"}, 403)
             return
         try:
             if write:
@@ -345,23 +356,29 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                 args = {k: v[0] for k, v in parse_qs(query, max_num_fields=1, keep_blank_values=True,
                                                      strict_parsing=True).items()}
         except (ValueError, RecursionError):
-            self._send_json({"error": "invalid_journal_request"}, 400)
+            self._send_json({"error": invalid}, 400)
             return
         try:
-            payload = self.journal.request(action, args)
+            service = self.workspace if workspace else self.journal
+            payload = service.request(action, args)
             body = payload_json(payload).encode("utf-8")
+        except WorkspaceError as exc:
+            self._send_json({"error": exc.code}, exc.status)
         except JournalError as exc:
             self._send_json({"error": "journal_rejected"}, exc.status)
         except Exception:
             # Keep local file names, exceptions and private text out of HTTP errors.
-            self._send_json({"error": "journal_unavailable"}, 503)
+            self._send_json({"error": "workspace_unavailable" if workspace else "journal_unavailable"}, 503)
         else:
             self._send(body, "application/json; charset=utf-8")
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
         if parsed.path in (JOURNAL, JOURNAL + "/review") and not parsed.params:
-            self._journal_request(parsed.path.rsplit("/", 1)[1], parsed.query)
+            self._private_request(parsed.path.rsplit("/", 1)[1], parsed.query)
+            return
+        if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in Workspace.reads and not parsed.params:
+            self._private_request(parsed.path[len(WORKSPACE):], parsed.query, workspace=True)
             return
         if parsed.path in {"/", "/experience/", "/index.html"}:
             classic = parse_qs(parsed.query).get("classic") == ["1"]
@@ -375,7 +392,8 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "read_only": False,
                     "kind": "home_relay_readonly",
-                    "write_paths": ["/api/attribution-corrections", *JOURNAL_WRITES],
+                    "write_paths": ["/api/attribution-corrections", *JOURNAL_WRITES,
+                                    *(WORKSPACE + key for key in sorted(Workspace.writes))],
                 }
             )
             return
@@ -447,26 +465,44 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
         if parsed.path in JOURNAL_WRITES and not parsed.params:
-            self._journal_request(JOURNAL_WRITES[parsed.path], parsed.query)
+            self._private_request(JOURNAL_WRITES[parsed.path], parsed.query)
+            return
+        if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in Workspace.posts and not parsed.params:
+            self._private_request(parsed.path[len(WORKSPACE):], parsed.query, workspace=True)
             return
         if parsed.path != "/api/attribution-corrections":
             self._send_json({"error": "not_found"}, 404)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(max(0, length))
-            payload = json.loads(body.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("JSON body must be an object")
-            record = record_daily_attribution_correction(
-                str(payload.get("trade_date", "")),
-                str(payload.get("code", "")),
-                str(payload.get("topic", "")),
-                str(payload.get("correction", "")),
-                db_path=self.db_path,
-            )
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            self._send_json({"error": str(exc)}, 400)
+            if not 0 < length <= 1024 * 1024:
+                raise ValueError
+            body = self.rfile.read(length)
+            host = self.headers.get("Host", "")
+            port = self.server.server_port
+            if (host not in {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1:5173"}
+                    or self.headers.get_all("Host") != [host]
+                    or self.headers.get_content_type() != "application/json"
+                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                    or self.headers.get_all("Origin") not in (None, [f"http://{host}"])):
+                self._send_json({"error": "forbidden"}, 403)
+                return
+            payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+            if not isinstance(payload, dict) or set(payload) != {"trade_date", "code", "topic", "correction"}:
+                raise ValueError
+            self.workspace.check_write()
+            scope = dict(date=payload["trade_date"], code=payload["code"])
+            with _lock_stores(self.db_path):
+                self.workspace.correction("correction-read", scope)
+                record = record_daily_attribution_correction(**payload, db_path=self.db_path)
+        except WorkspaceError as exc:
+            self._send_json({"error": exc.code}, exc.status)
+            return
+        except (ValueError, TypeError, RecursionError):
+            self._send_json({"error": "invalid_correction"}, 400)
+            return
+        except Exception:
+            self._send_json({"error": "correction_unavailable"}, 503)
             return
         self._send_json({"ok": True, "record": record}, 200)
 
@@ -483,9 +519,9 @@ def make_handler(
     BoundExperienceRequestHandler.history_db_path = (
         Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
     )
-    BoundExperienceRequestHandler.journal = Journal(
-        BoundExperienceRequestHandler.db_path, BoundExperienceRequestHandler.history_db_path, load_local_config(),
-    )
+    paths = (BoundExperienceRequestHandler.db_path, BoundExperienceRequestHandler.history_db_path, load_local_config())
+    BoundExperienceRequestHandler.journal = Journal(*paths)
+    BoundExperienceRequestHandler.workspace = Workspace(*paths)
     return BoundExperienceRequestHandler
 
 

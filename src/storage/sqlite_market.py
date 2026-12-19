@@ -193,51 +193,52 @@ def record_daily_attribution_correction(
     if not clean_date or not clean_code or clean_code == "000000" or not clean_topic:
         raise ValueError("trade_date, code and topic are required")
     sqlite_core.init_db(db_path)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with sqlite_core.get_connection(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM zt_daily_attributions WHERE trade_date = ? AND code = ? AND topic = ?",
-            (clean_date, clean_code, clean_topic),
-        ).fetchone()
-        previous = str(row["user_correction"] or "") if row else ""
-        history_raw = str(row["correction_history_json"] or "[]") if row else "[]"
-        try:
-            history = json.loads(history_raw)
-            if not isinstance(history, list):
-                history = []
-        except (TypeError, ValueError):
-            history = []
-        history.append(
-            {
-                "at": now,
-                "actor": str(actor or "user"),
-                "previous": previous,
-                "correction": clean_correction,
-            }
+        conn.execute("BEGIN IMMEDIATE")
+        return _append_correction(conn, clean_date, clean_code, clean_topic, clean_correction, actor)
+
+
+def _append_correction(conn, clean_date, clean_code, clean_topic, clean_correction, actor="user"):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row = conn.execute(
+        "SELECT * FROM zt_daily_attributions WHERE trade_date = ? AND code = ? AND topic = ?",
+        (clean_date, clean_code, clean_topic),
+    ).fetchone()
+    previous = str(row["user_correction"] or "") if row else ""
+    history = json.loads(row["correction_history_json"]) if row else []
+    if not isinstance(history, list) or not all(isinstance(item, dict) for item in history):
+        raise ValueError("invalid correction history")
+    history.append(
+        {
+            "at": now,
+            "actor": str(actor or "user"),
+            "previous": previous,
+            "correction": clean_correction,
+        }
+    )
+    if row is None:
+        conn.execute(
+            """
+            INSERT INTO zt_daily_attributions
+                (trade_date, code, topic, source_status, user_correction,
+                 correction_history_json, corrected_at, updated_at)
+            VALUES (?, ?, ?, 'missing', ?, ?, ?, ?)
+            """,
+            (clean_date, clean_code, clean_topic, clean_correction, json.dumps(history, ensure_ascii=False), now, now),
         )
-        if row is None:
-            conn.execute(
-                """
-                INSERT INTO zt_daily_attributions
-                    (trade_date, code, topic, source_status, user_correction,
-                     correction_history_json, corrected_at, updated_at)
-                VALUES (?, ?, ?, 'missing', ?, ?, ?, ?)
-                """,
-                (clean_date, clean_code, clean_topic, clean_correction, json.dumps(history, ensure_ascii=False), now, now),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE zt_daily_attributions
-                SET user_correction = ?, correction_history_json = ?, corrected_at = ?, updated_at = ?
-                WHERE trade_date = ? AND code = ? AND topic = ?
-                """,
-                (clean_correction, json.dumps(history, ensure_ascii=False), now, now, clean_date, clean_code, clean_topic),
-            )
-        result = conn.execute(
-            "SELECT * FROM zt_daily_attributions WHERE trade_date = ? AND code = ? AND topic = ?",
-            (clean_date, clean_code, clean_topic),
-        ).fetchone()
+    else:
+        conn.execute(
+            """
+            UPDATE zt_daily_attributions
+            SET user_correction = ?, correction_history_json = ?, corrected_at = ?, updated_at = ?
+            WHERE trade_date = ? AND code = ? AND topic = ?
+            """,
+            (clean_correction, json.dumps(history, ensure_ascii=False), now, now, clean_date, clean_code, clean_topic),
+        )
+    result = conn.execute(
+        "SELECT * FROM zt_daily_attributions WHERE trade_date = ? AND code = ? AND topic = ?",
+        (clean_date, clean_code, clean_topic),
+    ).fetchone()
     return dict(result) if result else {}
 
 

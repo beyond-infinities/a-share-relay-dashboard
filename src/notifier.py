@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 import pandas as pd
 import requests
@@ -69,9 +70,19 @@ def send_webhook_notification(
         return False, "请先填写 Webhook URL"
     payload = build_webhook_payload(url, title, markdown_body)
     try:
-        resp = requests.post(url, json=payload, timeout=timeout)
+        resp = requests.post(url, json=payload, timeout=timeout, allow_redirects=False)
         if 200 <= resp.status_code < 300:
+            host = urlsplit(url).hostname
+            known = host in {"open.feishu.cn", "open.larksuite.com", "qyapi.weixin.qq.com", "oapi.dingtalk.com"}
+            try:
+                result = resp.json()
+            except ValueError:
+                result = None
+            statuses = [result[k] for k in ("errcode", "code", "StatusCode")
+                        if isinstance(result, dict) and k in result]
+            if (known and not statuses) or any(str(code) != "0" for code in statuses):
+                return False, "未收到机器人成功回执"
             return True, f"推送成功 (HTTP {resp.status_code})"
-        return False, f"推送失败 (HTTP {resp.status_code}): {resp.text[:200]}"
-    except Exception as exc:
-        return False, f"推送异常: {exc}"
+        return False, f"推送失败 (HTTP {resp.status_code})"
+    except Exception:
+        return False, "推送异常，未确认送达"

@@ -129,6 +129,17 @@ def test_server_rejects_non_loopback_binding():
         raise AssertionError("non-loopback binding must be rejected")
 
 
+def test_cancelled_navigation_does_not_retry_response():
+    from unittest.mock import Mock
+    from scripts.experience_frontend import ExperienceRequestHandler
+
+    handler = Mock()
+    handler.wfile.write.side_effect = ConnectionAbortedError()
+    ExperienceRequestHandler._send(handler, b"data", "application/json")
+    assert handler.close_connection is True
+    handler.wfile.write.assert_called_once_with(b"data")
+
+
 def test_concept_labels_are_read_only_and_overlap(tmp_path: Path):
     db = tmp_path / "market.db"
     history = tmp_path / "history.duckdb"
@@ -149,10 +160,53 @@ def test_concept_labels_are_read_only_and_overlap(tmp_path: Path):
     assert history.stat().st_mtime_ns == before
 
 
-def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Path):
+def test_workspace_correction_is_day_bound_and_revisioned(tmp_path):
+    from dataclasses import replace
+    import pytest
+    from src.config import load_local_config
+    from src.experience_workspace import Workspace, WorkspaceError
+    from src.storage.sqlite_market import load_daily_attributions
+
     db = tmp_path / "market.db"
     _seed_db(db)
-    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+    cfg = replace(load_local_config(), data_dir=tmp_path, market_db_path=db,
+                  history_db_path=tmp_path / "history.duckdb", log_dir=tmp_path / "logs")
+    api = Workspace(db, cfg.history_db_path, cfg)
+    scope = dict(date="20261219", code="600001")
+    first = api.request("correction-read", scope)["data"]
+    args = dict(**scope, topic="算力扩散", correction="服务器", revision=first["revision"])
+    for patch in ({"code": "600009"}, {"date": "20261218"}, {"code": "000002"}):
+        with pytest.raises(WorkspaceError):
+            api.request("correction-save", {**args, **patch})
+    assert api.request("correction-save", args)["data"]["correction"] == "服务器"
+    with pytest.raises(WorkspaceError):
+        api.request("correction-save", dict(args, correction="旧窗口覆盖"))
+    new = api.request("correction-read", scope)["data"]
+    api.request("correction-save", dict(args, correction="", revision=new["revision"]))
+    rows = load_daily_attributions(scope["date"], db_path=db)
+    row = rows[rows.topic == "算力扩散"].iloc[0]
+    assert not row.user_correction and len(json.loads(row.correction_history_json)) == 2
+    labels = build_api_payload("date=20261219", db)["relay"]["ladder"][0]["daily_attribution"]
+    assert labels == ["算力扩散", "液冷服务器"]
+
+
+def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+    import pytest
+    from scripts import experience_frontend
+    from src.config import load_local_config
+    from src.experience_workspace import WorkspaceError
+
+    db = tmp_path / "market.db"
+    _seed_db(db)
+    history = tmp_path / "history.duckdb"
+    cfg = replace(load_local_config(), data_dir=tmp_path, market_db_path=db,
+                  history_db_path=history, log_dir=tmp_path / "logs")
+    monkeypatch.setattr(experience_frontend, "load_local_config", lambda: cfg)
+    handler = make_handler(db, history)
+    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -169,6 +223,32 @@ def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Pat
         refreshed = build_api_payload("date=20261219&min_lianban=2", db)
         assert refreshed["relay"]["ladder"][0]["daily_attribution"][0] == "AI服务器"
         assert "notes" not in refreshed["home"]
+        def classic():
+            conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("POST", "/api/attribution-corrections", body=body, headers={"Content-Type": "application/json"})
+            status = conn.getresponse().status
+            conn.close()
+            return status
+
+        api = handler.workspace
+        api.config = replace(cfg, forbidden_legacy_paths=(str(tmp_path),), market_db_path=tmp_path / "other.db")
+        before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+        assert classic() == 403
+        api.config = replace(cfg, forbidden_legacy_paths=(str(tmp_path),))
+        assert classic() == 403
+        assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+        api.config = cfg
+        for broken in ("[", "{}", "[4]"):
+            with closing(sqlite3.connect(db)) as sql, sql:
+                sql.execute("UPDATE zt_daily_attributions SET correction_history_json=? WHERE topic='算力扩散'", (broken,))
+            assert classic() == 400
+            scope = dict(date="20261219", code="600001")
+            rev = api.request("correction-read", scope)["data"]["revision"]
+            with pytest.raises(WorkspaceError):
+                api.request("correction-save", dict(**scope, topic="算力扩散", correction="新值", revision=rev))
+            with closing(sqlite3.connect(db)) as sql:
+                assert sql.execute("""SELECT correction_history_json,user_correction FROM zt_daily_attributions
+                                      WHERE topic='算力扩散'""").fetchone() == (broken, "AI服务器")
     finally:
         server.shutdown()
         server.server_close()

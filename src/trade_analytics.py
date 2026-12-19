@@ -18,7 +18,7 @@ from src.db import (
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
     load_hist_context_for_trades,
-    load_post_exit_bars,
+    get_history_connection,
 )
 
 
@@ -265,6 +265,7 @@ def match_round_trips(
     hist_bar_map: dict[tuple[str, str], dict[str, Any]] | None = None,
     hist_ind_map: dict[tuple[str, str], dict[str, Any]] | None = None,
     post_exit_max_map: dict[tuple[str, str, float], float] | None = None,
+    *, memberships: dict[str, list[int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate execution rows per stock into FIFO closed/open round trips with market context."""
     if executions_df.empty:
@@ -278,6 +279,7 @@ def match_round_trips(
     for code, group in ordered.groupby("code", sort=False):
         code_str = str(code)
         seq = 0
+        member_ids = []
         open_lots: deque[dict[str, Any]] = deque()
         cur_entry_date = ""
         cur_name = ""
@@ -299,6 +301,9 @@ def match_round_trips(
             td = str(row["trade_date"])
             if row.get("name"):
                 cur_name = str(row["name"])
+
+            if memberships is not None and (side == "BUY" or cur_buy_qty > cur_sell_qty):
+                member_ids.append(int(row["id"]))
 
             if side == "BUY":
                 if not cur_entry_date:
@@ -350,6 +355,9 @@ def match_round_trips(
                         post_exit_max_map=post_exit_max_map,
                     )
                 )
+                if memberships is not None:
+                    memberships[trips[-1]["trip_key"]] = member_ids
+                    member_ids = []
                 cur_entry_date = ""
                 cur_buy_qty = 0
                 cur_sell_qty = 0
@@ -380,6 +388,9 @@ def match_round_trips(
                     post_exit_max_map=post_exit_max_map,
                 )
             )
+
+            if memberships is not None:
+                memberships[trips[-1]["trip_key"]] = member_ids
 
     return trips
 
@@ -475,8 +486,15 @@ def refresh_trade_round_trips(
         return 0
 
     dates = sorted(set(exec_df["trade_date"].dropna().astype(str).tolist()))
-    codes = sorted(set(exec_df["code"].dropna().astype(str).tolist()))
     summary_map, zt_map = load_market_context_for_dates(dates, db_path=db_path)
+    trips = _enrich_trips(exec_df, summary_map, zt_map, history_db_path)
+    replace_round_trips(trips, db_path=db_path)
+    return len(trips)
+
+
+def _enrich_trips(exec_df, summary_map, zt_map, history_db_path, memberships=None):
+    dates = sorted(set(exec_df["trade_date"].dropna().astype(str)))
+    codes = sorted(set(exec_df["code"].dropna().astype(str)))
     hist_mkt_map, hist_bar_map, hist_ind_map = load_hist_context_for_trades(
         codes, dates, db_path=history_db_path
     )
@@ -491,16 +509,23 @@ def refresh_trade_round_trips(
         hist_ind_map=hist_ind_map,
     )
     post_exit_max_map: dict[tuple[str, str, float], float] = {}
-    if Path(history_db_path).exists():
-        for t in prelim:
-            if t["status"] == "CLOSED" and t["exit_date"] and t["avg_sell_price"]:
-                key = (t["code"], t["exit_date"], float(t["avg_sell_price"]))
-                if key in post_exit_max_map:
-                    continue
-                after_df = load_post_exit_bars(t["code"], t["exit_date"], days_after=3, db_path=history_db_path)
-                if not after_df.empty and after_df["high"].notna().any():
-                    max_hi = float(after_df["high"].max())
-                    post_exit_max_map[key] = round((max_hi - float(t["avg_sell_price"])) / float(t["avg_sell_price"]) * 100.0, 2)
+    closed = [(t["code"], t["exit_date"], float(t["avg_sell_price"])) for t in prelim
+              if t["status"] == "CLOSED" and t["exit_date"] and t["avg_sell_price"]]
+    if closed and Path(history_db_path).is_file():
+        exits = pd.DataFrame(sorted({(c, d) for c, d, _ in closed}), columns=["code", "exit_date"])
+        with get_history_connection(history_db_path, read_only=True) as conn:
+            conn.register("trade_exits", exits)
+            rows = conn.execute("""
+                SELECT e.code, e.exit_date, MAX(b.high)
+                FROM trade_exits e CROSS JOIN LATERAL (
+                    SELECT high FROM daily_bars
+                    WHERE code=e.code AND trade_date>e.exit_date ORDER BY trade_date LIMIT 3
+                ) b GROUP BY e.code, e.exit_date
+            """).fetchall()
+        highs = {(c, d): float(h) for c, d, h in rows if pd.notna(h)}
+        for code, day, price in closed:
+            if (code, day) in highs:
+                post_exit_max_map[code, day, price] = round((highs[code, day] - price) / price * 100, 2)
 
     trips = match_round_trips(
         exec_df,
@@ -509,7 +534,6 @@ def refresh_trade_round_trips(
         hist_market_map=hist_mkt_map,
         hist_bar_map=hist_bar_map,
         hist_ind_map=hist_ind_map,
-        post_exit_max_map=post_exit_max_map,
+        post_exit_max_map=post_exit_max_map, memberships=memberships,
     )
-    replace_round_trips(trips, db_path=db_path)
-    return len(trips)
+    return trips

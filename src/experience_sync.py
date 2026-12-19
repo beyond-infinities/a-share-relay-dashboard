@@ -1,0 +1,286 @@
+"""Bounded sync submissions, redacted job projections and local usage aggregates."""
+
+from contextlib import closing
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
+import json
+import re
+import sqlite3
+
+from src.data_readiness import evaluate_data_readiness, get_starter_pack, get_starter_packs
+from src.experience_workspace import require
+from src.history_sync import rebuild_historical_emotion
+from src.job_logger import JOB_TYPE_LABELS, _METRIC_LABELS
+from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, VALID_HISTORY_MODES, quick_sync_options
+from src.review_report import _valid_date
+from src.sync import sync_trade_dates
+from src.sync_jobs import _lock_stores
+from src.trade_analytics import refresh_trade_round_trips
+
+NAMES = dict(daily="每日盘后快同步", evening="晚间近 30 天回溯", deep="深度回溯 · 3 年底座", custom="自定义流水线",
+             waves="波段增量 30 日", full="全量波段重算", minutes="波段与剪枝 5 分钟",
+             day="刷新单日盘后与归因", emotion="全量情绪重算", attribution="刷新交割单归因")
+PAGES = dict(overview="行情总览", ladder="连板梯队", rotation="题材轮动", radar="龙头雷达", feedback="接力反馈",
+             anomaly="异动扫描", space="异动空间", emotion="情绪周期", journal="简报与笔记", strategy="策略实验室",
+             trades="交割单归因", library="精选题材库", sync="数据同步与任务", settings="使用频次与设置")
+PRESETS = dict(daily=quick_sync_options(),
+               evening=PipelineOptions(eod_days=3, history_mode="recent_n_days", concept_lookback_days=30,
+                                       rebuild_waves=True, sync_5m=True),
+               deep=PipelineOptions(eod_days=10, history_mode="full_market", concept_lookback_days=90,
+                                    rebuild_waves=True, sync_5m=True, days_5m=90))
+RANGES = dict(eod_days=range(1, 21), history_years=range(1, 6), history_lookback_days=(5, 7, 15, 30, 60, 90),
+              concept_lookback_days=range(5, 181, 5), wave_incremental_days=range(10, 121, 10),
+              days_5m=range(10, 181, 10))
+STAGES = ["盘后行情与指数", "历史日线", "F10 多标签", "波段与龙头", "交割单归因"]
+
+
+def _options(values):
+    defaults = asdict(PipelineOptions())
+    require(isinstance(values, dict) and values.keys() == defaults.keys())
+    for name, default in defaults.items():
+        v = values[name]
+        require(type(v) is type(default))
+        if name in RANGES:
+            require(v in RANGES[name])
+        elif name == "history_mode":
+            require(v in VALID_HISTORY_MODES)
+        elif name == "wave_mode":
+            require(v in ("incremental", "full"))
+        elif type(v) is not bool:
+            require(v == default)
+    o = PipelineOptions(**values)
+    require(o.sync_eod or o.history_mode != "none" or o.sync_concepts or o.rebuild_waves or o.refresh_trades)
+    require(not o.sync_5m or o.rebuild_waves)
+    return o
+
+
+def _ready(api):
+    return evaluate_data_readiness(db_path=api.market, history_db_path=api.history)
+
+
+def _maintain(api, key, date, direct, cb):
+    cb(NAMES[key], 0.3, "")
+    warnings, metrics, ok = [], {}, True
+    if key == "day":
+        result = sync_trade_dates([date], db_path=api.market, force=True, bypass_proxy=direct, refresh_trades=False)
+        ok = date in result.synced_dates
+        warnings = list(result.warnings)
+        metrics["synced_dates"] = list(result.synced_dates)
+        summary = f"已刷新 {date}" if ok else "目标日未更新"
+        report = PipelineReport([PipelineStepResult("1. 盘后行情", ok, summary, warnings, metrics)], warnings,
+                                [] if ok else [summary])
+        if ok:
+            try:
+                count = refresh_trade_round_trips(db_path=api.market, history_db_path=api.history)
+                step = PipelineStepResult(NAMES["attribution"], True, f"刷新 {count} 笔交易回合")
+            except Exception:
+                step = PipelineStepResult(NAMES["attribution"], False, "归因未完成")
+                report.errors.append(step.summary)
+            report.steps.append(step)
+        return report
+    elif key == "emotion":
+        count = rebuild_historical_emotion(db_path=api.history)
+        ok = count > 0
+        summary = f"重算 {count} 个交易日"
+    else:
+        count = refresh_trade_round_trips(db_path=api.market, history_db_path=api.history)
+        summary = f"刷新 {count} 笔交易回合"
+    return PipelineReport([PipelineStepResult(NAMES[key], ok, summary, warnings, metrics)], warnings,
+                          [] if ok else [summary])
+
+
+def _submit(api, args):
+    key, direct = args.get("task"), args.get("direct")
+    packs = {p.pack_id for p in get_starter_packs()}
+    require(type(direct) is bool and isinstance(key, str) and (key in NAMES or key in packs))
+    extra = {"day": {"date"}, "minutes": {"days"}, "custom": {"options"}}.get(key, set())
+    require(set(args) == {"task", "direct"} | extra)
+    api.check_write()
+    require(not api.jobs.is_running(), "busy", 409)
+    source = "workspace_" + key
+    if key in ("day", "emotion", "attribution"):
+        day = args.get("date")
+        if key == "day":
+            require(isinstance(day, str) and _valid_date(day))
+        if key == "emotion":
+            require(_ready(api).metrics.daily_bars_count, "no_sample", 409)
+        ok, job = api.jobs.submit_task(
+            NAMES[key], lambda cb: _maintain(api, key, day, direct, cb), trigger_source=source,
+            params={"trade_date": day} if day else {})
+    else:
+        kind = "pipeline"
+        if key in packs:
+            pack = get_starter_pack(key)
+            title, options = pack.job_title, pack.options
+        elif key in PRESETS:
+            title, options = NAMES[key], replace(PRESETS[key])
+        elif key == "custom":
+            title, options = NAMES[key], _options(args["options"])
+        else:
+            n = args.get("days", 30)
+            require(type(n) is int and n in RANGES["days_5m"])
+            kind, title = "stage4", NAMES[key]
+            options = PipelineOptions(sync_eod=False, sync_concepts=False, refresh_trades=False, rebuild_waves=True,
+                                      wave_mode="full" if key == "full" else "incremental",
+                                      sync_5m=key == "minutes", days_5m=n, wave_incremental_days=max(30, n))
+        if options.rebuild_waves and not options.sync_concepts:
+            require(_ready(api).metrics.active_concepts, "no_sample", 409)
+        ok, job = api.jobs.submit_pipeline(title, options, bypass_proxy=direct, job_type=kind, trigger_source=source)
+    require(ok, "busy", 409)
+    return dict(job=job.job_id)
+
+
+def _text(val, pattern):
+    return val if isinstance(val, str) and re.fullmatch(pattern, val) else ""
+
+
+def _stage(stage):
+    match = re.match(r"([1-5])\.", str(stage))
+    if match:
+        return STAGES[int(match[1]) - 1]
+    return stage if stage in NAMES.values() else "任务步骤"
+
+
+def _job(record):
+    # Historical records can contain third-party errors, URLs and personal details.
+    # Rebuild a projection using only controlled labels, dates, counts and status.
+    source = str(record.get("trigger_source", "")).removeprefix("workspace_")
+    labels = {**NAMES, **{p.pack_id: p.title for p in get_starter_packs()}}
+    title = labels.get(source, JOB_TYPE_LABELS.get(record["job_type"], "本地任务"))
+    changes = record["db_delta"].get("changes", {})
+    steps, delta = [], []
+    for key, label in _METRIC_LABELS.items():
+        if key in changes:
+            vals = [changes[key].get(k) for k in ("before", "after")]
+            delta.append([label, *[v if type(v) is int else _text(v, r"\d{8}") for v in vals]])
+    for step in record["steps"]:
+        metrics = step.get("metrics") or {}
+        dates = [d for d in metrics.get("synced_dates", []) if _text(d, r"\d{8}")]
+        writes = ("bars_written", "f10_new_stocks", "index_rows", "qfq_stocks")
+        skipped = (step.get("ok") is True and not dates and not any(metrics.get(k) for k in writes)
+                   and bool(metrics.get("skipped_dates") or metrics.get("strategy_tier") in
+                            ("skipped_intraday", "up_to_date")))
+        if step.get("ok") is True and not dates and not any(metrics.get(k) for k in writes):
+            skipped |= (metrics.get("history_mode") == "today_tx" and metrics.get("bars_written") == 0
+                        or metrics.get("trips_refreshed") == 0
+                        or not metrics and str(step.get("summary", "")).startswith((
+                            "当前无交割单成交记录，已跳过", "暂无待打标股票", "DuckDB 历史底座尚未初始化，已跳过")))
+        steps.append(dict(stage=_stage(step.get("stage")), ok=step.get("ok") is True, skipped=skipped,
+                          dates=dates, seconds=float(step.get("elapsed_sec", 0)), warnings=len(step.get("warnings", []))))
+    return dict(id=_text(record["job_id"], r"[a-f0-9]{8,32}"), title=title, steps=steps, delta=delta,
+                started=_text(record["started_at"], r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),
+                status=_text(record["status"], "failed|completed|running"), seconds=float(record["elapsed_sec"]),
+                warnings=len(record["warnings"]), errors=len(record["errors"]))
+
+
+def _latest(api):
+    snap = api.jobs.get_latest_snapshot()
+    if not snap:
+        return None
+    report = snap.report or PipelineReport()
+    return dict(**_job({**vars(snap), **asdict(report)}), progress=round(snap.progress * 100),
+                stage=_stage(snap.stage), audit_failed=bool(snap.extra.get("audit_failed")))
+
+
+def _read(api, table, query, args=()):
+    if not api.market.is_file():
+        return []
+    with closing(sqlite3.connect(api.market.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            return []
+        return [dict(r) for r in conn.execute(query, args)]
+
+
+def _history(api, args):
+    require(set(args) == {"kind", "status", "limit"})
+    kind, status, limit = args["kind"], args["status"], args["limit"]
+    require(kind in ("", *JOB_TYPE_LABELS) and status in ("", "completed", "failed") and limit in (20, 50, 100))
+    rows = _read(api, "sync_job_logs", """
+        SELECT job_id,job_type,trigger_source,status,started_at,elapsed_sec,steps_json,
+               warnings_json,errors_json,db_delta_json FROM sync_job_logs
+        WHERE (?='' OR job_type=?) AND (?='' OR status=?)
+        ORDER BY started_at DESC,job_id DESC LIMIT ?
+    """, (kind, kind, status, status, limit))
+    jobs = []
+    for row in rows:
+        partial = False
+        for key in ("steps", "warnings", "errors", "db_delta"):
+            expected = dict if key == "db_delta" else list
+            try:
+                row[key] = json.loads(row[key + "_json"])
+                if not isinstance(row[key], expected):
+                    raise ValueError
+            except (TypeError, ValueError, RecursionError):
+                partial = True
+                row[key] = expected()
+        try:
+            job = _job(row)
+            json.dumps(job, allow_nan=False)
+        except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
+            partial = True
+            job = _job(dict(row, steps=[], db_delta={}, elapsed_sec=0))
+        jobs.append(dict(job, partial=partial))
+    return jobs
+
+
+def _usage(api, days):
+    require(days in (7, 14, 30, 90))
+    today = datetime.now().date()
+    limits = (str(today - timedelta(days=days - 1)), str(today))
+    view = " FROM ui_usage_events WHERE event_date BETWEEN ? AND ?"
+    pages = _read(api, "ui_usage_events", """
+        SELECT page_name AS page,sum(action_name='page_view') AS views,
+               sum(action_name!='page_view') AS actions,count(DISTINCT event_date) AS days,max(event_time) AS recent
+        """ + view + " GROUP BY page_name ORDER BY count(*) DESC,recent DESC", limits)
+    actions = _read(api, "ui_usage_events", """
+        SELECT page_name AS page,action_name AS action,count(*) AS n,max(event_time) AS recent
+        """ + view + """ AND action_name!='page_view' GROUP BY page_name,action_name
+        ORDER BY n DESC,recent DESC LIMIT 25""", limits)
+    totals = _read(api, "ui_usage_events", "SELECT count(*) AS total,count(DISTINCT event_date) AS active" + view, limits)
+    cfg = api.config
+    target = "/".join(_text(v, r"[a-zA-Z0-9_.-]{1,50}") for v in (cfg.git_remote_name, cfg.git_default_branch))
+    return dict(pages=pages, actions=actions, direct=cfg.bypass_proxy, configured=cfg.config_loaded,
+                webhook=bool(cfg.webhook_url), target=target, **(totals[0] if totals else dict(total=0, active=0)))
+
+
+def _record(api, page, action):
+    if not api.market.is_file():
+        return False
+    try:
+        api.check_write()
+        with closing(sqlite3.connect(api.market.as_uri() + "?mode=rw", uri=True, timeout=0.2)) as conn, conn:
+            now = datetime.now()
+            conn.execute("""INSERT INTO ui_usage_events(event_time,event_date,page_name,action_name)
+                            VALUES(?,?,?,?)""", (now.isoformat(" ", "seconds"), str(now.date()), PAGES[page], action))
+        return True
+    except Exception:
+        # Telemetry is best effort and cannot change the business receipt.
+        return False
+
+
+def sync(api, action, args):
+    if action == "sync-launch":
+        return _submit(api, args)
+    if action == "sync-history":
+        return _history(api, args)
+    if action == "usage":
+        require(set(args) == {"days"})
+        return _usage(api, args["days"])
+    if action == "usage-view":
+        require(set(args) == {"page"} and isinstance(args["page"], str) and args["page"] in PAGES)
+        return dict(recorded=_record(api, args["page"], "page_view"))
+    if action == "usage-clear":
+        require(args.get("confirm") is True and len(args) == 1)
+        api.check_write()
+        require(api.market.is_file(), "no_sample", 409)
+        with _lock_stores(api.market), closing(sqlite3.connect(api.market.as_uri() + "?mode=rw", uri=True)) as conn, conn:
+            return dict(count=conn.execute("DELETE FROM ui_usage_events").rowcount)
+    require(not args)
+    if action == "sync-current":
+        return dict(latest=_latest(api))
+    r = _ready(api)
+    return dict(metrics=asdict(r.metrics), gap=asdict(r.gap_status), direct=api.config.bypass_proxy,
+                packs=[dict(key=p.pack_id, title=p.title, eta=p.eta_label, includes=p.includes)
+                       for p in get_starter_packs()], cold=r.is_cold_start, recommended=r.recommended_pack_id,
+                presets={k: asdict(v) for k, v in PRESETS.items()}, labels=NAMES, kinds=JOB_TYPE_LABELS)

@@ -18,7 +18,7 @@ export function RadarCharts({ data, open }: { data: RadarDay; open: OpenStock })
   const stocks = new Map(rows.map(row => [row.code, row]));
   if (!peers.length) return <div className="panel radar-empty">
     <h2>5 分钟分时</h2>
-    <span>{data.minutes_available ? "候选日暂无可核的 5 分钟缓存" : "分时表暂不可读"}，可在原同步页检查分歧日数据。</span>
+    <span>{data.minutes_available ? "候选日暂无可核的 5 分钟缓存" : "分时表暂不可读"}。<a className="accent" href="#sync">检查分歧日数据</a></span>
   </div>;
   const visible = peers.filter(p => codes.includes(p.code));
   const peer = visible.find(p => p.code === detail) ?? visible[0];

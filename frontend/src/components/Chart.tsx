@@ -26,8 +26,10 @@ export default function Chart({ option, label, group }: Props) {
   }, [group]);
   useEffect(() => {
     instance.current?.setOption({
-      animation: false, textStyle: { fontFamily: '"Microsoft YaHei", "PingFang SC", sans-serif', color: "#56667d" },
-      tooltip: { trigger: "axis", renderMode: "richText", confine: true, backgroundColor: "#fff" },
+      animation: false, textStyle: { fontFamily: '"Microsoft YaHei", "PingFang SC", sans-serif', color: "#526580" },
+      color: ["#266cd1", "#069783", "#e79537", "#8d64d2", "#cc4d57"],
+      tooltip: { trigger: "axis", renderMode: "richText", confine: true, backgroundColor: "#fff",
+        borderColor: "#d6e2ef", padding: 12, textStyle: {color:"#243953",fontSize:12} },
       ...option,
     }, true);
   }, [option, group]);

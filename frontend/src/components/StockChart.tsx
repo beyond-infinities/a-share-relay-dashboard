@@ -1,19 +1,20 @@
 import { useMemo, useState } from "react";
 import * as echarts from "echarts/core";
 import { CandlestickChart } from "echarts/charts";
-import { DataZoomComponent, LegendComponent, MarkLineComponent } from "echarts/components";
+import { DataZoomComponent, LegendComponent, MarkLineComponent, MarkPointComponent } from "echarts/components";
 import { averages } from "../types";
 import type { StockHistory } from "../types";
 import Chart from "./Chart";
 
-echarts.use([CandlestickChart, DataZoomComponent, LegendComponent, MarkLineComponent]);
+echarts.use([CandlestickChart, DataZoomComponent, LegendComponent, MarkLineComponent, MarkPointComponent]);
 
 const periods = [60, 120, 250, 0];
 const colors = ["#306bd9", "#ce7009", "#774cc9", "#028993", "#b74289", "#6a778e"];
 const rise = "#d63b40", fall = "#00846a";
 const format = (day: string) => day.slice(0, 4) + "-" + day.slice(4, 6) + "-" + day.slice(6);
 
-function makeOption(bars: StockHistory["bars"], limit: number, line: number | null) {
+export type TradePoint = { trade_date: string; side: "BUY" | "SELL"; plot_price: number; quantity: number };
+function makeOption(bars: StockHistory["bars"], limit: number, line: number | null, points?: TradePoint[]) {
   const dates = bars.map(b => format(b.trade_date));
   const zoom = { xAxisIndex: [0, 1], startValue: limit ? Math.max(0, bars.length - limit) : 0,
     endValue: bars.length - 1, filterMode: "filter" };
@@ -49,6 +50,11 @@ function makeOption(bars: StockHistory["bars"], limit: number, line: number | nu
         itemStyle: { color: rise, color0: fall, borderColor: rise, borderColor0: fall },
         dimensions: ["开盘", "收盘", "最低", "最高"],
         data: bars.map(b => [b.qfq_open, b.qfq_close, b.qfq_low, b.qfq_high]),
+        markPoint: points && { symbol: "pin", symbolSize: 34, data: points.map(p => ({
+          coord: [format(p.trade_date), p.plot_price], value: p.side === "BUY" ? "B" : "S",
+          name: p.quantity + " 股 · " + p.plot_price.toFixed(2),
+          itemStyle: { color: p.side === "BUY" ? rise : "#087da1" },
+        })) },
         markLine: line == null ? undefined : {
           silent: true, symbol: "none", lineStyle: { type: "dashed", color: "#bb6521" },
           label: { position: "insideEndTop", formatter: "T+1 " + line.toFixed(2) }, data: [{ yAxis: line }],
@@ -65,12 +71,14 @@ function makeOption(bars: StockHistory["bars"], limit: number, line: number | nu
   };
 }
 
-export default function StockChart({ history, line }: { history: StockHistory; line: number | null }) {
-  const [limit, setLimit] = useState(120);
+export default function StockChart({ history, line, points }: {
+  history: Pick<StockHistory, "bars">; line: number | null; points?: TradePoint[];
+}) {
+  const [limit, setLimit] = useState(points ? 0 : 120);
   const [showLine, setShowLine] = useState(true);
   const bars = history.bars;
   const last = bars[bars.length - 1];
-  const option = useMemo(() => makeOption(bars, limit, showLine ? line : null), [bars, limit, line, showLine]);
+  const option = useMemo(() => makeOption(bars, limit, showLine ? line : null, points), [bars, limit, line, showLine, points]);
   return <>
     <div className="stock-summary">
       <div className="stock-prices">
@@ -92,6 +100,6 @@ export default function StockChart({ history, line }: { history: StockHistory; l
     </div>
     <Chart label="前复权日 K、移动均线和成交额" option={option} />
     <p className="hint">共 {bars.length} 根本地日线 · 点击均线图例切换显示，拖动下方滑块缩放区间。</p>
-    <p className="hint" title={line?.toString()}>{line == null ? "T+1 测算线待核" : `T+1 测算线约 ${line.toFixed(2)} 元 · 仅为基准收平情景下的测算`}</p>
+    {!points && <p className="hint" title={line?.toString()}>{line == null ? "T+1 测算线待核" : `T+1 测算线约 ${line.toFixed(2)} 元 · 仅为基准收平情景下的测算`}</p>}
   </>;
 }

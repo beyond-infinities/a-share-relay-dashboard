@@ -16,6 +16,7 @@ export function MetricCards({ home: h }: { home: HomeRelayPayload["home"] }) {
     ["情绪分", format(h.emotion_score), format(h.emotion_phase), "accent"],
   ];
   return <section className="metrics" aria-label="行情摘要">{cards.map(([name, value, note, tone]) =>
-    <article key={name}><span>{name}</span><strong className={value === "待核" ? "" : tone}>{value}</strong>
+    <article key={name} className={name==="情绪分"?"sentiment":undefined}><span>{name}</span>
+      <strong className={value === "待核" ? "unknown" : tone}>{value}</strong>
       <small>{note}</small></article>)}</section>;
 }

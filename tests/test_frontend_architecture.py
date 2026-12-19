@@ -124,3 +124,20 @@ def test_journal_private_actions_are_lazy_and_separate_from_market_reads():
     assert "fetchJournal" not in review and "approval.revision === draft.revision" in review
     assert all(k not in page + review + api for k in ("localStorage", "sessionStorage", "dangerouslySetInnerHTML"))
     assert "journal" not in (src / "api/client.ts").read_text(encoding="utf-8")
+
+
+def test_workspace_pages_share_private_transport_and_leave_home_readonly():
+    src = ROOT / "frontend/src"
+    nav = (src / "components/WorkspaceNav.tsx").read_text(encoding="utf-8")
+    transport = (src / "api/workspace.ts").read_text(encoding="utf-8")
+    assert all(token in transport for token in ("same-origin", "no-store", "X-Relay-Workspace", "body.kind !== action"))
+    for name in ("ThemeLibrary", "TradesPage", "StrategyPage", "SyncPage", "SettingsPage"):
+        assert f'import("./{name}")' in nav
+        page = (src / f"components/{name}.tsx").read_text(encoding="utf-8")
+        assert "workspace" in page and "fetch(" not in page
+    correction = (src / "components/Correction.tsx").read_text(encoding="utf-8")
+    assert "revision:match.revision" in correction and "r.date!==date" in correction
+    assert "workspace" not in (src / "api/client.ts").read_text(encoding="utf-8")
+    trades = (src / "components/TradesPage.tsx").read_text(encoding="utf-8")
+    assert 'useState(trip.review_note ?? "")' in trades and 'value={note}' in trades
+    assert 'fields.get("note")' not in trades and '交易心得<textarea' in trades

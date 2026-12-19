@@ -9,13 +9,17 @@ import { RelayFeedback } from "./components/RelayFeedback";
 import { StockChartDialog } from "./components/StockChartDialog";
 import { ThemePanel } from "./components/ThemePanel";
 import type { HomeRelayPayload, Filters, Stock } from "./types";
+import { workspace } from "./api/workspace";
+import { selectedTool, WorkspaceNav } from "./components/WorkspaceNav";
 import "./styles.css";
+import "./components/workspace.css";
 
 const EmotionPage = lazy(() => import("./components/EmotionPage"));
 const RotationPage = lazy(() => import("./components/RotationPage"));
 const RadarPage = lazy(() => import("./components/RadarPage"));
 const AnomalyScanPage = lazy(() => import("./components/AnomalyScanPage"));
 const JournalPage = lazy(() => import("./components/JournalPage"));
+const Correction = lazy(() => import("./components/Correction"));
 const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达",
   "#anomaly": "严重异动扫描", "#journal": "简报与笔记" };
 const currentAnchor = () => window.location.hash || "#overview";
@@ -34,6 +38,9 @@ export default function App() {
   const [anchor, setAnchor] = useState(currentAnchor);
   const [edits, setEdits] = useState<NoteEdits>({});
   const journal = anchor === "#journal";
+  const tool = selectedTool(anchor);
+  const [receipt,report] = useState("");
+  const dashboard = !tool;
   const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
   const radar = anchor === "#radar";
   const scan = anchor === "#anomaly";
@@ -42,18 +49,30 @@ export default function App() {
   useEffect(() => {
     function navigate() {
       openStock(null);
-      setAnchor(currentAnchor());
+      report("");
+      const next = currentAnchor();
+      if (next !== anchor) void workspace("usage-view", {page:next.slice(1)}).catch(()=>{});
+      setAnchor(next);
     }
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
-  }, []);
+  }, [anchor]);
 
   useEffect(() => {
-    if (page !== "home") window.scrollTo(0, 0);
+    if (page !== "home" || tool || anchor === "#overview") window.scrollTo(0, 0);
     else if (payload) document.getElementById(anchor.slice(1))?.scrollIntoView();
-  }, [page, anchor, payload?.trade_date]);
+  }, [page, anchor, payload?.trade_date, tool]);
 
   useEffect(() => {
+    if (!dashboard) {
+      if (payload) {
+        setQuery(previous => ({ ...previous, date: payload.trade_date || previous.date }));
+        setPayload(null);
+      }
+      setError("");
+      return;
+    }
+    if (payload) return;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 30000);
     let current = true;
@@ -64,9 +83,10 @@ export default function App() {
         exc instanceof Error && exc.name === "Error" ? exc.message : "无法连接本地服务。");
     }).finally(() => window.clearTimeout(timeout));
     return () => { current = false; window.clearTimeout(timeout); controller.abort(); };
-  }, [query]);
+  }, [query, dashboard, payload]);
 
   function load(next: typeof initial) {
+    report("");
     setError("");
     openStock(null);
     setPayload(null);
@@ -85,19 +105,25 @@ export default function App() {
           <path d="M8 18v5m8-11v8m8-13v9" stroke="white" strokeWidth="4"/>
         </svg>A股短线复盘台
       </a>
-      <nav aria-label="复盘导航">
+      <WorkspaceNav anchor={anchor}/>
+    </div><div className="market-strip">
+      <nav aria-label="复盘导航" className="market-nav">
         <a href="#overview" aria-current={anchor === "#overview" ? "page" : undefined}>行情总览</a>
         <a href="#ladder" aria-current={anchor === "#ladder" ? "page" : undefined}>连板梯队</a>
+        <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
         <a href="#rotation" aria-current={rotation ? "page" : undefined}>题材轮动</a>
         <a href="#radar" aria-current={radar ? "page" : undefined}>龙头雷达</a>
-        <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
         <a href="#anomaly" aria-current={scan ? "page" : undefined}>异动扫描</a>
         <a href="#space" aria-current={anchor === "#space" ? "page" : undefined}>异动空间</a>
         <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a>
         <a href="#journal" aria-current={journal ? "page" : undefined}>简报与笔记</a></nav>
-      <span className="mode">{journal ? "本地复盘" : "本地只读"}</span>
+
     </div></header>
     <main id="overview">
+      {tool ? <>
+        <div className="toolbar"><h1>{tool.title}</h1><a className="accent" href="#overview">返回盘后总览</a></div>
+        <Suspense fallback={<div className="notice">正在载入…</div>}><tool.Page selected={date} /></Suspense>
+      </> : <>
       <section className="toolbar">
         <div><h1>{page === "home" ? "盘后总览" : pages[page]}</h1>
           {ready && <div className="snapshot muted">
@@ -116,7 +142,7 @@ export default function App() {
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
       {payload?.status === "missing" && <div className="notice">{(radar || scan) && date
         ? "所选日期缺少盘后快照，" + (radar ? "雷达单独查询截至该日的波段存档。" : "异动扫描仅使用本地可核行情。")
-        : "所选日期没有可核实的盘后快照，请切换交易日。"}</div>}
+        : "所选日期没有可核实的盘后快照，请切换交易日。"} <a className="accent" href="#sync">查看数据覆盖</a></div>}
       {ready && <MetricCards home={payload.home} />}
       {journal && ready && date && date === (query.date || date) &&
         <Suspense fallback={<div className="notice">载入简报与笔记…</div>}>
@@ -135,6 +161,7 @@ export default function App() {
         <AnomalyScanPage key={date} date={date} />
       </Suspense>}
       {page === "home" && ready && <>
+        {receipt && <div className="notice" role="status">{receipt}</div>}
         <div className="primary-grid">
           <section className="panel" id="ladder">
             <div className="panel-head">
@@ -166,6 +193,11 @@ export default function App() {
               <span className="muted">点股名看日 K · 概念与归因缺证留空</span>
             </div>
             {payload.filters.show_first_board && <RelayLadderTable open={openStock} firstBoard rows={payload.relay.first_board} />}
+            <Suspense fallback={null}>
+              <Correction date={date} key={date} saved={message=>{
+                load({...query,date});report(message);
+              }}/>
+            </Suspense>
           </section>
           <ThemePanel rows={payload.theme_observation.rows} />
         </div>
@@ -177,8 +209,9 @@ export default function App() {
         anomaly={payload.anomaly_space.rows.find(row => row.code === stock.code)} />}
       <footer>本地行情快照 · {page !== "home" ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
         {ready && <a className="accent" target="_blank" rel="noopener noreferrer"
-          href={`/?classic=1&trade-date=${date}`}>　兼容页与当日归因纠正 ↗</a>}
+          href={`/?classic=1&trade-date=${date}`}>　兼容页 ↗</a>}
       </footer>
+      </>}
     </main>
   </>;
 }

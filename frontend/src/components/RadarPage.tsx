@@ -156,6 +156,6 @@ export default function RadarPage({ date }: { date: string }) {
   const request = useCallback((signal: AbortSignal) => fetchRadar(date, signal), [date]);
   const { result, notice } = useRadarResource(request, "主线波段");
   if (!result) return notice;
-  if (!result.waves.length) return <div className="panel empty">截至 {iso(date)} 暂无可核对的波段存档。可在原同步页检查波段重算进度。</div>;
+  if (!result.waves.length) return <div className="panel empty">截至 {iso(date)} 暂无可核对的波段存档。<a className="accent" href="#sync">检查波段重算进度</a></div>;
   return <Catalog data={result} />;
 }

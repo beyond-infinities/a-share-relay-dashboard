@@ -1,0 +1,212 @@
+import {useEffect, useState} from "react";
+import {failure,workspace} from "../api/workspace";
+import {Connection, network} from "./Connection";
+
+type Options = {
+  sync_eod:boolean; eod_days:number; eod_force:boolean; history_mode:string; history_years:number;
+  history_lookback_days:number; history_repair_gaps:boolean; sync_concepts:boolean; concept_lookback_days:number;
+  concept_force:boolean; rebuild_waves:boolean; wave_mode:string; wave_incremental_days:number; sync_5m:boolean;
+  days_5m:number; refresh_trades:boolean;
+};
+type Info = {
+  direct:boolean; metrics:Record<string,number|string>; labels:Record<string,string>; kinds:Record<string,string>;
+  cold:boolean; recommended:string; presets:Record<string,Options>;
+  gap:{missing_dates:string[];needs_manual_backfill:boolean;suggested_backfill_days:number};
+  packs:{key:string;title:string;eta:string;includes:string[]}[];
+};
+type Job = {
+  id:string; title:string; started:string; status:"running"|"failed"|"completed"; seconds:number;
+  warnings:number; errors:number; partial?:boolean; delta:[string,string|number,string|number][];
+  steps:{stage:string; ok:boolean; skipped:boolean; dates:string[]; warnings:number;seconds:number}[];
+};
+type Snapshot = Job & {progress:number;stage:string;audit_failed:boolean};
+const statusText={running:"执行中",failed:"失败",completed:"已完成"};
+const modes:Record<string,string>={smart_gap:"智能增量",today_tx:"仅当日全市场",recent_n_days:"近 N 天全市场",
+  active_core:"核心活跃股",trades_only:"仅交割单个股",full_market:"全市场完整回溯",none:"跳过日线"};
+const fmt=(v:string|number)=>typeof v==="number"?v.toLocaleString():v||"—";
+const iso=(v:string)=>v.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+
+function Details({job:j}:{job:Job}) {
+  const steps=j.steps.map(s=>s.stage+" · "+(!s.ok?"失败":s.skipped?"跳过":"完成")+" · "+s.seconds+" 秒 · "+s.warnings+" 条告警 "+s.dates.join("、"));
+  if(j.partial)steps.unshift("日志不完整，缺失信息待核。");
+  const changes=j.delta.map(([label,before,after])=>label+" · "+fmt(before)+" → "+fmt(after));
+  function download(md:boolean){
+    const content=md?["# "+j.title,j.id+" · "+j.started+" · "+statusText[j.status]+" · "+j.seconds+" 秒",
+      j.warnings+" 条告警 · "+j.errors+" 项错误",...steps,...changes].join("\n\n"):JSON.stringify(j,null,2);
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(new Blob([content],{type:"text/plain;charset=utf-8"}));
+    a.download="sync-"+j.id+(md?".md":".json"); a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  }
+  return <div className="tool-body">
+    <div className="tool-row"><strong>{j.id} · {j.seconds} 秒 · {j.warnings} 条告警 · {j.errors} 项错误</strong>
+      {j.status!=="running"&&<><button onClick={()=>download(true)}>导出 Markdown</button>
+        <button onClick={()=>download(false)}>导出 JSON</button></>}</div>
+    {steps.map((v,i)=><div key={i}>{v}</div>)}
+    <div className="tool-chips">{changes.map(v=><span key={v}>{v}</span>)}</div>
+    {(j.errors>0||j.warnings>0)&&<div className="muted">原始消息仅保留在本地任务日志中，可按任务号核对。</div>}
+  </div>;
+}
+
+function History({info,revision}:{info:Info;revision:number}){
+  const [filters,set]=useState({kind:"",status:"",limit:20});
+  const [items,show]=useState<Job[]>(),[error,fail]=useState("");
+  useEffect(()=>{
+    const c=new AbortController();fail("");show(undefined);
+    workspace<Job[]>("sync-history", filters,c.signal).then(v=>{if(!c.signal.aborted)show(v)})
+      .catch(e=>{if(!c.signal.aborted)fail(failure(e))});
+    return ()=>c.abort();
+  },[revision,filters]);
+  return <section className="panel"><div className="panel-head"><h2>任务历史</h2><div className="tool-row">
+    <select aria-label="任务类型" value={filters.kind} onChange={e=>set({...filters,kind:e.target.value})}>
+      <option value="">全部类型</option>{Object.entries(info.kinds).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>
+    <select aria-label="执行状态" value={filters.status} onChange={e=>set({...filters,status:e.target.value})}>
+      <option value="">全部状态</option><option value="completed">已完成</option><option value="failed">失败</option></select>
+    <select aria-label="记录条数" value={filters.limit} onChange={e=>set({...filters,limit:+e.target.value})}>
+      {[20,50,100].map(n=><option key={n} value={n}>{n} 条</option>)}</select>
+  </div></div>
+    {items?.length?items.map((j,i)=><details key={j.id||i}><summary>{j.started}　{j.title} · {statusText[j.status]} · {j.partial?"日志不完整":j.warnings+" 条告警"}</summary>
+      <Details job={j}/></details>):<div className="tool-body muted">{error||(items?"暂无匹配记录。":"正在读取…")}</div>}
+  </section>;
+}
+
+function Custom({o,set}:{o:Options; set:(v:Options)=>void}){
+  function toggle(k:keyof Options,title:string){
+    return <label><span><input type="checkbox" checked={!!o[k]} onChange={e=>{
+      const patch=k==="rebuild_waves"&&!e.target.checked?{sync_5m:false}:{};
+      set({...o,...patch,[k]:e.target.checked});
+    }}/> {title}</span></label>;
+  }
+  function number(k:keyof Options,title:string,min:number,max:number,step=1){
+    return <label>{title}<input type="number" required value={String(o[k]||"")} min={min} max={max} step={step}
+      onChange={e=>set({...o,[k]:+e.target.value})}/></label>;
+  }
+  return <>
+    <div className="tool-fields">{toggle("sync_eod","盘后行情")}
+      {o.sync_eod&&<>{number("eod_days","交易日数",1,20)}{toggle("eod_force","强制刷新")}</>}
+    </div>
+    <div className="tool-fields">
+      <label>日线模式<select value={o.history_mode} onChange={e=>set({...o,history_mode:e.target.value})}>
+        {Object.entries(modes).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>
+      {["recent_n_days","active_core"].includes(o.history_mode)&&<label>回溯天数<select value={o.history_lookback_days}
+        onChange={e=>set({...o,history_lookback_days:+e.target.value})}>{[5,7,15,30,60,90].map(n=><option key={n}>{n}</option>)}</select></label>}
+      {["full_market","trades_only"].includes(o.history_mode)&&number("history_years","回溯年数",1,5)}
+      {["recent_n_days","full_market","trades_only","active_core"].includes(o.history_mode)&&toggle("history_repair_gaps","修复断档")}
+    </div>
+    <div className="tool-fields">{toggle("sync_concepts","F10 概念")}
+      {o.sync_concepts&&<>{number("concept_lookback_days","活跃回溯天数",5,180,5)}{toggle("concept_force","强制打标")}</>}</div>
+    <div className="tool-fields">{toggle("rebuild_waves","重算波段")}
+      {o.rebuild_waves&&<>
+        <label>方式<select value={o.wave_mode} onChange={e=>set({...o,wave_mode:e.target.value})}>
+          <option value="incremental">增量</option><option value="full">全量</option></select></label>
+        {o.wave_mode==="incremental"&&number("wave_incremental_days","波段天数",10,120,10)}
+        {toggle("sync_5m","剪枝 5 分钟")}{o.sync_5m&&number("days_5m","分时天数",10,180,10)}</>}</div>
+    {toggle("refresh_trades","刷新交割单归因")}
+  </>;
+}
+
+export default function SyncPage({selected=""}:{selected?:string}){
+  const [info,set]=useState<Info>(),[latest,show]=useState<Snapshot|null>(),[error,fail]=useState("");
+  const [pollError,warn]=useState(""),[message,say]=useState(""),[sending,busy]=useState(false);
+  const [revision,refresh]=useState(0),[tick,poll]=useState(0),[task,choose]=useState("daily");
+  const [o,edit]=useState<Options>(),[n,days]=useState(30),[day,date]=useState(iso(selected));
+  const done=latest&&latest.status!=="running"?latest.id:"";
+  useEffect(()=>{
+    const c=new AbortController();
+    workspace<Info>("sync-info",undefined,c.signal).then(v=>{
+      if(c.signal.aborted)return;
+      set(v);edit(prev=>prev||v.presets.daily);
+      if(!selected) date(d=>d||iso(String(v.metrics.eod_max_date||"")));
+    }).catch(e=>{if(!c.signal.aborted)fail(failure(e))});
+    return ()=>c.abort();
+  },[revision,done,selected]);
+  useEffect(()=>{
+    const c=new AbortController();let timer=0;
+    async function check(){
+      try{
+        const r=await workspace<{latest:Snapshot|null}>("sync-current",undefined,c.signal);
+        if(c.signal.aborted)return;
+        show(r.latest);warn("");
+      }catch(e){if(!c.signal.aborted)warn("进度待核。"+failure(e))}
+      if(!c.signal.aborted)timer=window.setTimeout(check,3000);
+    }
+    void check();return ()=>{c.abort();clearTimeout(timer)};
+  },[tick,revision]);
+  const locked=sending||latest===undefined||latest?.status==="running"||!!pollError;
+  async function submit(key:string) {
+    if(locked||!info)return;
+    const extra=key==="custom"?{options:o}:key==="minutes"?{days:n}:key==="day"?{date:day.replace(/-/g,"")}:{};
+    busy(true);fail("");say("");
+    try{
+      const r=await workspace<{job:string}>("sync-launch",{task:key,direct:network(info.direct),...extra});
+      say("已入队 · "+r.job+"，执行结果请看任务状态。");show(undefined);
+    }catch(e){fail(failure(e))}finally{busy(false);poll(x=>x+1)}
+  }
+  const m=info?.metrics;
+  return <div className="tools">
+    <section className="panel">
+      <div className="panel-head"><h2>任务状态</h2>
+        <button onClick={()=>{fail("");refresh(x=>x+1)}}>刷新状态</button></div>
+      {(error||pollError)&&<div className="notice" role="alert">{error||pollError}</div>}
+      {message&&<div className="notice" role="status">{message}</div>}
+      <div className="tool-body">
+        {latest?<><div className="tool-row"><strong>{latest.title} · {statusText[latest.status]}</strong>
+          {latest.started} · {latest.id}</div>
+          {latest.status==="running"?<div className="tool-row"><progress value={latest.progress} max="100"/>
+            {latest.stage} · {latest.progress}%</div>:<details><summary>本次结果 · {latest.errors} 项错误 · {latest.warnings} 条告警</summary>
+            <Details job={latest}/></details>}
+          {latest.audit_failed&&<div role="alert">任务日志保存失败，请核对实际库状态。</div>}</>:
+          latest===null?"本服务暂无运行记录。":"正在检查任务…"}
+      </div>
+    </section>
+    {info&&m&&o&&<>
+      <section className="panel"><div className="panel-head"><h2>数据覆盖</h2><span>本机双库</span></div>
+        <div className="tool-body"><div className="tool-chips">
+          {Object.entries({eod_days:"盘后天数",eod_max_date:"最新盘后",daily_bars_bulk_days:"批量日线天数",
+            daily_bars_max_date:"最新日线",rebuilt_emotion_days:"情绪天数",f10_stocks:"F10 个股",
+            active_concepts:"有效概念",theme_waves_count:"波段",bars_5m_pairs:"5 分钟缓存",
+            index_max_date:"最新指数",round_trips_count:"交易回合"}).map(([k,label])=><span key={k}>{label} {fmt(m[k])}</span>)}
+        </div>
+        {info.gap.missing_dates.length>0&&<div>日线覆盖待核 · {info.gap.missing_dates.join("、")}
+          {info.gap.needs_manual_backfill&&" · 建议回溯 "+info.gap.suggested_backfill_days+" 天"}</div>}
+        <Connection initial={info.direct}/></div>
+        <details open={info.cold}><summary>首次使用 · 初始化数据包</summary>
+          <div className="tool-body packs">{info.packs.map(p=><div key={p.key}>
+            <h3>{p.title} {p.key===info.recommended&&"· 推荐"}</h3>
+            {p.includes.map(v=><p className="muted" key={v}>{v}</p>)}
+            <button disabled={locked} onClick={()=>submit(p.key)}>启动 · 约 {p.eta}</button>
+          </div>)}</div></details>
+      </section>
+      <div className="tool-pair">
+        <section className="panel"><div className="panel-head"><h2>统一同步</h2></div>
+          <form className="tool-body" onSubmit={e=>{e.preventDefault();void submit(task)}}>
+            <label>同步方案<select value={task} onChange={e=>{choose(e.target.value);edit(info.presets[e.target.value]||o)}}>
+              {["daily","evening","deep","custom"].map(k=><option value={k} key={k}>{info.labels[k]}</option>)}</select></label>
+            {task==="custom"?<Custom o={o} set={edit}/>:<div className="muted">
+              {task==="daily"?"建议 15:35 后。智能补日线，跳过波段与分钟线。":task==="evening"?"建议 17:30 后。近 30 天回溯并重算波段。":"全市场 3 年日线、全量情绪、波段和近 90 天剪枝分钟线，耗时较长。"}
+              同步 {o.eod_days} 日盘后池、近 {o.concept_lookback_days} 天 F10 并刷新归因。</div>}
+            <button className="primary" disabled={locked||!(o.sync_eod||o.history_mode!=="none"||o.sync_concepts||o.rebuild_waves||o.refresh_trades)}>启动同步</button>
+          </form>
+        </section>
+        <section className="panel"><div className="panel-head"><h2>独立维护</h2></div>
+          <div className="tool-body">
+            <div className="tool-row">
+              {["waves","full"].map(k=><button key={k} disabled={locked||!m.active_concepts} onClick={()=>submit(k)}>{info.labels[k]}</button>)}
+            </div>
+            <form className="tool-fields" onSubmit={e=>{e.preventDefault();void submit("minutes")}}>
+              <label>分时回溯天数<input type="number" min={10} max={180} step={10} required value={n||""} onChange={e=>days(+e.target.value)}/></label>
+              <button disabled={locked||!m.active_concepts}>波段与剪枝 5 分钟</button></form>
+            {!m.active_concepts&&<div className="muted">波段与分钟线维护需要有效概念。</div>}
+            <form className="tool-fields" onSubmit={e=>{e.preventDefault();void submit("day")}}>
+              <label>复盘日<input type="date" value={day} required onChange={e=>date(e.target.value)}/></label>
+              <button disabled={locked}>刷新单日盘后与归因</button></form>
+            <div className="tool-row">
+              <button disabled={locked||!m.daily_bars_count} onClick={()=>submit("emotion")}>全量情绪重算</button>
+              <button disabled={locked} onClick={()=>submit("attribution")}>刷新交割单归因</button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <History info={info} revision={revision} key={done}/>
+    </>}
+  </div>;
+}

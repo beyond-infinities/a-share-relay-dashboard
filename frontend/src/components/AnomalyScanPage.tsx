@@ -165,7 +165,7 @@ export default function AnomalyScanPage({ date }: { date: string }) {
     {error ? <div className="notice" role="alert">暂时无法核对扫描结果
       <button onClick={() => load(query.min10, query.min30)}>重试</button></div> :
       !payload ? <div className="notice" role="status">正在核对日线和基准指数…</div> :
-      payload.status === "missing" ? <div className="panel empty">截至所选日的日线或基准指数不足，无法扫描。可在原同步页核对。</div> :
+      payload.status === "missing" ? <div className="panel empty">截至所选日的日线或基准指数不足，无法扫描。<a className="accent" href="#sync">核对数据覆盖</a></div> :
       <Results data={payload} onlyPool={onlyPool} />}
   </>;
 }

@@ -21,27 +21,34 @@ def upsert_concept_members(
 ) -> int:
     """Save one concept's metadata and member stock codes into DuckDB."""
     duckdb_core.init_history_db(db_path)
+    with duckdb_core.get_history_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        count = _replace_members(conn, concept_code, concept_name, member_codes, is_noise)
+        conn.execute("COMMIT")
+        return count
+
+
+def _replace_members(conn, concept_code, concept_name, member_codes, is_noise):
     clean_codes = sorted({str(c).zfill(6) for c in member_codes if c})
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with duckdb_core.get_history_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO concept_meta (concept_code, concept_name, member_count, is_noise, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            [concept_code, concept_name, len(clean_codes), int(is_noise), now_str],
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO concept_meta (concept_code, concept_name, member_count, is_noise, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [concept_code, concept_name, len(clean_codes), int(is_noise), now_str],
+    )
+    conn.execute("DELETE FROM stock_concepts WHERE concept_code = ?", [concept_code])
+    if clean_codes:
+        df = pd.DataFrame(
+            [(concept_code, concept_name, c) for c in clean_codes],
+            columns=["concept_code", "concept_name", "code"],
         )
-        conn.execute("DELETE FROM stock_concepts WHERE concept_code = ?", [concept_code])
-        if clean_codes:
-            df = pd.DataFrame(
-                [(concept_code, concept_name, c) for c in clean_codes],
-                columns=["concept_code", "concept_name", "code"],
-            )
-            conn.register("tmp_sc", df)
-            conn.execute(
-                "INSERT OR REPLACE INTO stock_concepts (concept_code, concept_name, code) SELECT concept_code, concept_name, code FROM tmp_sc"
-            )
-            conn.unregister("tmp_sc")
+        conn.register("tmp_sc", df)
+        conn.execute(
+            "INSERT OR REPLACE INTO stock_concepts (concept_code, concept_name, code) SELECT concept_code, concept_name, code FROM tmp_sc"
+        )
+        conn.unregister("tmp_sc")
     return len(clean_codes)
 
 
@@ -135,6 +142,10 @@ def resolve_stock_tokens(
     with duckdb_core.get_history_connection(db_path, read_only=True) as conn:
         meta_rows = conn.execute("SELECT code, name FROM stock_meta").fetchall()
 
+    return _resolve(tokens, meta_rows)
+
+
+def _resolve(tokens, meta_rows):
     valid_codes = {str(r[0]).zfill(6) for r in meta_rows}
     name_to_code: dict[str, str] = {}
     for code, name in meta_rows:
@@ -171,6 +182,10 @@ def resolve_stock_tokens(
     return matched, unmatched
 
 
+def _custom_code(clean_name):
+    return "CUSTOM_" + hashlib.md5(clean_name.encode("utf-8")).hexdigest()[:8]
+
+
 def save_custom_theme(
     theme_name: str,
     tokens: list[str],
@@ -183,8 +198,7 @@ def save_custom_theme(
     matched_codes, unmatched = resolve_stock_tokens(tokens, db_path=db_path)
     if not matched_codes:
         raise ValueError("未能匹配到任何有效 A 股代码或名称")
-    h = hashlib.md5(clean_name.encode("utf-8")).hexdigest()[:8]
-    c_code = f"CUSTOM_{h}"
+    c_code = _custom_code(clean_name)
     upsert_concept_members(c_code, clean_name, matched_codes, is_noise=0, db_path=db_path)
     return c_code, matched_codes, unmatched
 

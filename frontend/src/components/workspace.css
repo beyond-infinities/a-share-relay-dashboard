@@ -1,0 +1,62 @@
+.workspace-nav, .nav-group { display: flex; align-items: center; gap: 6px; }
+.workspace-nav { margin-left: auto; }
+.nav-group + .nav-group { border-left: 1px solid #45627e; margin-left: 12px; padding-left: 17px; }
+.workspace-nav a { padding: 0 12px; font-size: 13px; line-height: 32px; border: 0; border-radius: 6px; color: #d9e7f9; }
+.workspace-nav a:is(:hover,[aria-current=page],:focus-visible) { background: #28507e; color: white; }
+.tool-menu { display: none; margin-left: auto; background: #213b5a; color: white; border: 1px solid #426384; }
+@media(max-width: 930px) {
+  .workspace-nav { display: none; }
+  .tool-menu { display: block; max-width: 46%; }
+  header .bar { height: auto; padding: 10px 0; gap: 6px; }
+  header .brand { font-size: 16px; gap: 7px; white-space: nowrap; }
+}
+@media(max-width: 350px) {
+  header .brand { font-size: 14px; }
+  header .brand svg { width: 23px; }
+  .tool-menu { padding-inline: 4px; font-size: 12px; }
+}
+.correction { border-top: 1px solid var(--line); color: #435873; }
+.correction > summary { color: var(--blue); font-size: 13px; padding: 10px 18px; list-style: revert; }
+.correction[open] { background: #f7faff; }
+.correction .tool-body { padding-top: 2px; }
+.correction .tool-body form.tool-body { padding: 0; }
+.correction input { width: 100%; min-width: 0; }
+.correction .tool-row input { flex: 1; }
+.correction label { display: grid; gap: 4px; }
+.correction [aria-pressed=true] { background: var(--blue); color: white; }
+.correction button:disabled { opacity: .55; cursor: default; }
+.tools, .tool-pair, .tool-body { display: grid; min-width: 0; gap: 14px; grid-template-columns: minmax(0,1fr); overflow-wrap: anywhere; }
+.tool-pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: start; }
+.tools .panel-head, .tools .panel article + article { border-bottom: 1px solid var(--line); }
+.tools .notice, .notice[role=status] { padding: 12px 16px; text-align: left; }
+.notice[role=status] { background: #eef6ff; border-color: #cddff7; color: #25538d; }
+.tools .packs { grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)); }
+.packs > div { display: flex; flex-direction: column; gap: 6px; border-radius: 8px; padding: 14px; background: #f5f8fc; }
+.packs h3 { font-size: 15px; margin: 0 0 6px; }
+.packs button { margin-top: auto; }
+.packs p:last-of-type { margin-bottom: 10px; }
+.tool-body { padding: 16px 18px; }
+.tool-body + .tool-body { border-top: 1px solid var(--line); }
+.tools label { display: grid; gap: 5px; min-width: 0; color: #435873; }
+.tools input, .tools select, .tools button { min-width: 0; max-width: 100%; }
+.tools textarea { font: inherit; line-height: 1.7; resize: vertical; color: #203a54; background: #fbfcff; border: 1px solid #d6dfeb; border-radius: 7px; padding: 12px; width: 100%; }
+.tools button:disabled { opacity: .5; cursor: default; }
+.tool-chips, .tool-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.tool-row > strong:first-child { margin-right: auto; }
+.tool-chips span { padding: 4px 8px; background: #f0f5fc; color: #375373; border-radius: 5px; font-size: 13px; }
+.tools .notice[role=alert] { color: #994807; }
+.tools summary { list-style: revert; padding: 14px 18px; font-weight: 600; color: var(--blue); }
+.tool-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 144px),1fr)); align-items: end; gap: 10px; }
+.tools .chart { height: 310px; }
+.tools .usage-bars .chart { height: 100%; }
+.tools .panel-head { flex-wrap: wrap; gap: 10px; }
+.tools progress { accent-color: var(--blue); max-width: 100%; flex: 1; }
+.tools .stock-summary + .chart { height: 460px; }
+.tools tr[aria-selected=true] td { background: #eef5ff; }
+.tool-table tr > :first-child { position: sticky; left: 0; z-index: 1; background: white; }
+.tool-table thead tr th:first-child { z-index: 3; background: #f6f8fc; }
+.tools .metrics strong { font-size: clamp(16px,1.6vw,28px); }
+@media(max-width: 880px) {
+  .tool-pair { grid-template-columns: minmax(0,1fr); }
+  .tool-body { padding: 12px; }
+}
