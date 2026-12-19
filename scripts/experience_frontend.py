@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from src.experience_emotion import load_emotion_readonly
+from src.experience_radar import load_radar_day_readonly, load_radar_readonly
 from src.experience_rotation import load_rotation_readonly
 from src.experience_kline import load_stock_chart_readonly
 from src.config import get_default_history_db_path, get_default_market_db_path
@@ -319,6 +320,24 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path.startswith("/assets/") and self._send_frontend_asset(parsed.path):
+            return
+        if parsed.path in {"/api/v1/radar", "/api/v1/radar-day"}:
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=122, strict_parsing=True)
+                if len(params.get("date", [])) != 1:
+                    raise ValueError
+                date = params["date"][0]
+                if parsed.path == "/api/v1/radar" and set(params) == {"date"}:
+                    result = load_radar_readonly(date, self.history_db_path)
+                elif (parsed.path == "/api/v1/radar-day" and set(params) == {"date", "day", "wave"}
+                      and len(params["day"]) == 1):
+                    result = load_radar_day_readonly(date, params["day"][0], params["wave"], self.history_db_path)
+                else:
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "invalid_radar_query"}, 400)
+                return
+            self._send_json(result)
             return
         if parsed.path in {"/api/v1/emotion", "/api/v1/rotation"}:
             view = parsed.path.rsplit("/", 1)[1]

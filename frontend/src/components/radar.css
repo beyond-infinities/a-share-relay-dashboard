@@ -1,0 +1,52 @@
+.radar-waves .controls, .radar-selection, .radar-peer, .peer-list, .radar-empty {
+  display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center;
+}
+.radar-waves .hint { padding: 0 18px 12px; }
+.radar-waves .table-wrap { max-height: 255px; }
+.radar-waves :is(th, td) { padding-block: 8px; }
+.radar-scores .table-wrap { max-height: 360px; }
+.radar-scores :is(th, td) { padding-inline: 11px; }
+.radar-scores .label-cell { min-width: 172px; max-width: 224px; }
+.radar-scores .panel-head .muted, .radar-intraday .panel-head .muted { margin-right: auto; }
+:is(.radar-scores, .radar-waves) :is(th, td):first-child {
+  position: sticky; left: 0; padding-left: 18px; background: #fff; box-shadow: 1px 0 #e9eef6;
+}
+:is(.radar-scores, .radar-waves) th:first-child { z-index: 2; background: #f6f8fc; }
+.radar-waves td:first-child label { font-weight: 600; color: #244169; }
+.radar-waves .chosen td { background: #f0f6ff; }
+.radar-waves .chosen td:first-child label { color: var(--blue); }
+.wave-phase { background: #eef2f6; color: var(--sub); font-size: 12px; padding: 2px 7px; border-radius: 4px; }
+.wave-phase.DIVERGENCE { color: #9d5711; background: #fff2dc; }
+.wave-phase.SUSTAINED { color: #aa3534; background: #ffedeb; }
+.wave-phase.LAUNCH { color: var(--blue); background: #e7f1ff; }
+.radar-selection { padding: 11px 18px; font-size: 13px; border-top: 1px solid var(--line); }
+.radar-selection b { color: var(--blue); }
+.radar-selection label { margin-left: auto; }
+.radar-selection select, .radar-selection button { color: var(--blue); }
+.radar-empty { padding: 18px; color: var(--sub); font-size: 13px; }
+.radar-empty h2 { color: #172741; }
+.radar-intraday summary { color: var(--blue); font-size: 13px; }
+.radar-intraday details[open] { width: 100%; }
+.peer-list { padding: 14px; background: #f5f8fc; max-height: 168px; overflow: auto; margin-top: 8px; }
+.radar-charts { display: grid; grid-template-columns: 1.15fr 1fr; }
+.radar-charts > div { min-width: 0; padding: 0 12px; }
+.radar-charts > div + div { border-left: 1px solid var(--line); }
+.radar-charts h3 { margin: 0; font-size: 14px; line-height: 34px; }
+.radar-peer { gap: 8px; }
+.radar-peer .stock-link { font-weight: 600; }
+.radar-peer .stock-link:hover { text-decoration: underline; }
+.radar-charts .legend { flex-wrap: wrap; gap: 5px 14px; padding-top: 8px; }
+.radar-charts .chart { height: 260px; }
+@media(max-width: 980px) {
+  .radar-charts { grid-template-columns: minmax(0, 1fr); }
+  .radar-charts > div + div { border-top: 1px solid var(--line); padding-top: 12px; }
+}
+@media(max-width: 640px) {
+  .radar-selection { padding: 12px; }
+  .radar-selection label { width: 100%; justify-content: space-between; }
+  .radar-waves .controls { gap: 8px; justify-content: space-between; width: 100%; }
+  .radar-waves .controls label { font-size: 12px; }
+  .radar-waves .hint { padding-inline: 12px; }
+  .radar-waves td:first-child label { white-space: normal; overflow-wrap: anywhere; width: 106px; }
+  :is(.radar-waves, .radar-scores) :is(td, th):first-child { padding-inline: 10px; }
+}

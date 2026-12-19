@@ -133,6 +133,27 @@ export type StockHistory = {
 };
 
 type ReadStatus = "ready" | "missing" | "unavailable";
+type RadarBase = { trade_date: string; read_only: true; schema_version: 1; status: ReadStatus };
+export type Wave = {
+  wave_id: string; concept_name: string; launch_date: string; end_date: string; status: string;
+  duration_days: number; sustained_3d: number; launch_score: number | null; has_launch_resonance: number;
+  peak_zt_count: number; peak_max_height: number; divergence_count: number | null; days: [string, boolean][];
+};
+export type RadarCatalog = RadarBase & { kind: "radar_readonly"; waves: Wave[]; dates_available: boolean };
+export type RadarRow = {
+  wave_id: string; trade_date: string; concept_name: string; code: string; name: string; concept_tags: string[];
+  gain_rank_in_theme: number; cum_ret_since_launch: number | null; lianban_count: number; is_divergence_day: number;
+  daily_initiative_score: number | null; intraday_5m_score: number | null; total_dragon_score: number | null;
+  evidence_tags: string; close_above_vwap: number | null; above_vwap_ratio: number | null; first_mover_rank: number | null;
+};
+export type RadarPeer = {
+  code: string; basis: "preclose" | "open" | "missing";
+  prices: (number | null)[]; changes: (number | null)[]; vwap: (number | null)[];
+};
+export type RadarDay = RadarBase & {
+  kind: "radar_day_readonly"; wave_ids: string[]; day: string; rows: RadarRow[];
+  times: string[]; peers: RadarPeer[]; minutes_available: boolean;
+};
 export type MarketBreadth = {
   trade_date: string; status: ReadStatus | "empty"; row_count: number;
   sample_count: number; invalid_pct_count: number; excluded_status_count: number;

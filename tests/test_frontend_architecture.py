@@ -76,3 +76,18 @@ def test_rotation_uses_dated_readonly_endpoint_and_shared_stock_dialog():
     assert "fetchRotation(date" in page and "controller.abort()" in page
     assert "StockButton" in page and "group.codes.includes" in page
     assert "view.heat" in page and "view.dates" in page and "fetch(" not in page
+
+
+def test_radar_loads_on_demand_and_binds_charts_to_candidate_day():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    page = (src / "components/RadarPage.tsx").read_text(encoding="utf-8")
+    charts = (src / "components/RadarCharts.tsx").read_text(encoding="utf-8")
+    client = (src / "api/client.ts").read_text(encoding="utf-8")
+    assert 'import("./components/RadarPage")' in app and 'href="#radar"' in app
+    assert "radar && date && (payload || error)" in app
+    assert "/api/v1/radar-day" in client and "data.day !== day" in client and "data.wave_ids" in client
+    assert "fetchRadarDay(date, day, ids" in page and "controller.abort()" in page
+    assert "StockChartDialog stock={stock} date={day}" in page
+    assert "connectNulls: false" in charts and "slice(0, 6)" in charts and "fetch(" not in charts
+    assert "symbolSize" in charts and "values[i - 1]" in charts and "values[i + 1]" in charts

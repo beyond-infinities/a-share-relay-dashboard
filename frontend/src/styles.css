@@ -203,7 +203,7 @@ html:has(.stock-modal[open]) { overflow: hidden; scrollbar-gutter: stable; }
 @media(max-width: 1190px) {
   .feedback { grid-template-columns: minmax(0, 1fr); gap: 12px; }
 }
-@media(max-width: 950px) {
+@media(max-width: 1040px) {
   nav { gap: 12px; font-size: 13px; }
   .bar { gap: 16px; }
 }
@@ -241,8 +241,10 @@ html:has(.stock-modal[open]) { overflow: hidden; scrollbar-gutter: stable; }
   .ladder .stock-link small { display: block; margin-left: 0; }
   .ladder tbody tr { gap: 6px; padding: 9px; }
 }
+@media(max-width: 490px) {
+  nav { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; text-align: center; }
+}
 @media(max-width: 420px) {
-  nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; text-align: center; }
   .toolbar button, #ladder .controls > * { font-size: 12px; padding-inline: 7px; }
   .metrics article { padding-inline: 7px; }
   .metrics small { font-size: 11px; }

@@ -12,6 +12,7 @@ import "./styles.css";
 
 const EmotionPage = lazy(() => import("./components/EmotionPage"));
 const RotationPage = lazy(() => import("./components/RotationPage"));
+const RadarPage = lazy(() => import("./components/RadarPage"));
 const currentAnchor = () => window.location.hash || "#overview";
 const initial: Filters & { date: string } = {
   date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false,
@@ -27,7 +28,8 @@ export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [anchor, setAnchor] = useState(currentAnchor);
   const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
-  const page = emotion ? "emotion" : rotation ? "rotation" : "home";
+  const radar = anchor === "#radar";
+  const page = emotion ? "emotion" : rotation ? "rotation" : radar ? "radar" : "home";
 
   useEffect(() => {
     function navigate() {
@@ -79,6 +81,7 @@ export default function App() {
         <a href="#overview" aria-current={anchor === "#overview" ? "page" : undefined}>行情总览</a>
         <a href="#ladder" aria-current={anchor === "#ladder" ? "page" : undefined}>连板梯队</a>
         <a href="#rotation" aria-current={rotation ? "page" : undefined}>题材轮动</a>
+        <a href="#radar" aria-current={radar ? "page" : undefined}>龙头雷达</a>
         <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
         <a href="#space" aria-current={anchor === "#space" ? "page" : undefined}>异动空间</a>
         <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a></nav>
@@ -86,7 +89,7 @@ export default function App() {
     </div></header>
     <main id="overview">
       <section className="toolbar">
-        <div><h1>{emotion ? "情绪周期" : rotation ? "题材轮动" : "盘后总览"}</h1>
+        <div><h1>{emotion ? "情绪周期" : rotation ? "题材轮动" : radar ? "主线龙头雷达" : "盘后总览"}</h1>
           {ready && <div className="snapshot muted">
             <span>交易日 {iso(date)}</span>
             <span>{payload.home.synced_at ? "同步于 " + payload.home.synced_at : "同步时间待核"}</span>
@@ -101,13 +104,18 @@ export default function App() {
       </section>
       {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query })}>重试</button></div>}
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
-      {payload?.status === "missing" && <div className="notice">所选日期没有可核实的盘后快照，请切换交易日。</div>}
+      {payload?.status === "missing" && <div className="notice">{radar && date
+        ? "所选日期缺少盘后快照，雷达单独查询截至该日的波段存档。"
+        : "所选日期没有可核实的盘后快照，请切换交易日。"}</div>}
       {ready && <MetricCards home={payload.home} />}
       {emotion && date && (payload || error) && <Suspense fallback={<div className="notice">载入情绪周期…</div>}>
         <EmotionPage key={date} date={date} cycle={ready ? payload.cycle_observation : undefined} />
       </Suspense>}
       {rotation && ready && <Suspense fallback={<div className="notice">载入题材轮动…</div>}>
         <RotationPage key={date} date={date} open={openStock} />
+      </Suspense>}
+      {radar && date && (payload || error) && <Suspense fallback={<div className="notice">载入龙头雷达…</div>}>
+        <RadarPage key={date} date={date} />
       </Suspense>}
       {page === "home" && ready && <>
         <div className="primary-grid">

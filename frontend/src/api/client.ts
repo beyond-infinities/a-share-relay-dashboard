@@ -1,4 +1,4 @@
-import type { EmotionPayload, HomeRelayPayload, Filters, RotationPayload, StockHistory } from "../types";
+import type { EmotionPayload, HomeRelayPayload, Filters, RadarCatalog, RadarDay, RotationPayload, StockHistory } from "../types";
 
 export async function fetchHomeRelay(filters: Filters & { date: string }, signal: AbortSignal): Promise<HomeRelayPayload> {
   const params = new URLSearchParams();
@@ -33,6 +33,42 @@ export async function fetchRotation(date: string, signal: AbortSignal): Promise<
           (i > 0 && group.dates[i - 1] >= d)) ||
         group.heat.some(row => row.values.length !== group.dates.length))) {
     throw new Error("轮动数据与所选日期不匹配");
+  }
+  return data;
+}
+
+async function readRadar<T extends RadarCatalog | RadarDay>(path: string, params: URLSearchParams, signal: AbortSignal) {
+  const response = await fetch(path + "?" + params, { cache: "no-store", signal });
+  if (!response.ok) throw new Error("读取雷达失败");
+  const data: T = await response.json();
+  if (data.schema_version !== 1 || data.read_only !== true || data.trade_date !== params.get("date") ||
+      !["ready", "missing"].includes(data.status)) throw new Error("雷达日期或状态不可核");
+  return data;
+}
+
+export async function fetchRadar(date: string, signal: AbortSignal) {
+  const data = await readRadar<RadarCatalog>("/api/v1/radar", new URLSearchParams({ date }), signal);
+  if (data.kind !== "radar_readonly" || !Array.isArray(data.waves) || data.waves.length > 240 ||
+      (data.status === "ready") !== (data.waves.length > 0) ||
+      data.waves.some(w => w.end_date > date || w.launch_date > w.end_date ||
+        !Array.isArray(w.days) || w.days.some(([d]) => d < w.launch_date || d > w.end_date))) {
+    throw new Error("波段日期或格式不匹配");
+  }
+  return data;
+}
+
+export async function fetchRadarDay(date: string, day: string, ids: string[], signal: AbortSignal) {
+  const params = new URLSearchParams({ date, day });
+  ids.forEach(id => params.append("wave", id));
+  const data = await readRadar<RadarDay>("/api/v1/radar-day", params, signal);
+  if (data.kind !== "radar_day_readonly" || data.day !== day || day > date ||
+      JSON.stringify(data.wave_ids) !== JSON.stringify(ids) || !Array.isArray(data.rows) ||
+      (data.status === "ready") !== (data.rows.length > 0) ||
+      data.rows.some(r => r.trade_date !== day || !ids.includes(r.wave_id) || !Array.isArray(r.concept_tags)) ||
+      !Array.isArray(data.times) || data.times.length !== 48 || !Array.isArray(data.peers) ||
+      data.peers.some(p => !data.rows.some(r => r.code === p.code) ||
+        [p.prices, p.changes, p.vwap].some(series => !Array.isArray(series) || series.length !== data.times.length))) {
+    throw new Error("候选日、波段或分时序列不匹配");
   }
   return data;
 }
