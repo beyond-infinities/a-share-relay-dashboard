@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from src.analytics import prepare_prev_lianban_display
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.storage.sqlite_market import record_daily_attribution_correction
 from src.experience_readonly import (
@@ -86,6 +87,7 @@ const $ = (id) => document.getElementById(id);
 const fmt = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : value;
 const pctClass = (value) => Number(value) >= 0 ? "positive" : "negative";
 function escapeHtml(value) { return String(fmt(value, "")).replace(/[&<>\"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;", "'":"&#39;"}[c])); }
+const percent = value => Number.isFinite(value) ? escapeHtml(value) + "%" : "待核";
 function renderCards(home) {
   const entries = [["涨停家数", home.zt_count], ["连板股", home.lianban_count], ["最高板", home.max_height], ["跌停家数", home.dt_count], ["炸板率", home.zb_rate == null ? null : `${home.zb_rate}%`], ["情绪", home.emotion_phase || home.emotion_score]];
   $("cards").innerHTML = entries.map(([name, value]) => `<div class="card"><span class="muted">${name}</span><strong>${escapeHtml(value)}</strong></div>`).join("");
@@ -100,11 +102,11 @@ function renderRelay(relay) {
   const highBoard = ladder.filter((row) => Number(row.lianban_count) === maxBoard);
   $("high-board").innerHTML = table(["板数", "代码", "名称", "行业", "概念标签", "当日归因", "监管"], highBoard, (r) => `<tr><td>${escapeHtml(r.lianban_count)}</td><td>${escapeHtml(r.code)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.industry)}</td><td>${escapeHtml((r.concept_tags || []).join("、"))}</td><td>${escapeHtml((r.daily_attribution || []).join("、"))}</td><td>${escapeHtml(r.anomaly_badge)}</td></tr>`);
   $("ladder").innerHTML = table(["板数", "代码", "名称", "行业", "概念标签", "当日归因", "板型", "监管"], ladder, (r) => `<tr><td>${escapeHtml(r.lianban_count)}</td><td>${escapeHtml(r.code)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.industry)}</td><td>${escapeHtml((r.concept_tags || []).join("、"))}</td><td>${escapeHtml((r.daily_attribution || []).join("、"))}</td><td>${escapeHtml(r.board_shape)}</td><td>${escapeHtml(r.anomaly_badge)}</td></tr>`);
-  $("funnel").innerHTML = table(["层级", "样本", "晋级", "晋级率", "平均涨幅"], relay.funnel, (r) => `<tr><td>${escapeHtml(r.tier_label)}</td><td>${escapeHtml(r.from_count)}</td><td>${escapeHtml(r.promoted_count)}</td><td>${escapeHtml(r.promotion_rate)}%</td><td class="${pctClass(r.avg_pct)}">${escapeHtml(r.avg_pct)}%</td></tr>`);
+  $("funnel").innerHTML = table(["层级", "样本", "晋级", "晋级率", "平均涨幅"], relay.funnel, (r) => `<tr><td>${escapeHtml(r.tier_label)}</td><td>${escapeHtml(r.from_count)}</td><td>${escapeHtml(r.promoted_count)}</td><td>${percent(r.promotion_rate)}</td><td class="${pctClass(r.avg_pct)}">${percent(r.avg_pct)}</td></tr>`);
   $("first-board").innerHTML = table(["代码", "名称", "行业", "概念标签", "当日归因", "板型"], relay.first_board, (r) => `<tr><td>${escapeHtml(r.code)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.industry)}</td><td>${escapeHtml((r.concept_tags || []).join("、"))}</td><td>${escapeHtml((r.daily_attribution || []).join("、"))}</td><td>${escapeHtml(r.board_shape)}</td></tr>`);
   const risk = relay.risk || {};
   const groups = [["断板高标", risk.broken_high], ["炸板", risk.limit_up_failed], ["跌停", risk.limit_down]];
-  $("risk").innerHTML = groups.map(([label, items]) => `<div><div class="muted" style="margin:8px 0 5px">${label} · ${(items || []).length}</div>${(items || []).length ? (items || []).map((r) => `<div class="risk-row"><span>${escapeHtml(r.code)} ${escapeHtml(r.name)}</span><span class="${pctClass(r.pct_chg)}">${escapeHtml(r.pct_chg)}%</span></div>`).join("") : `<div class="empty">暂无</div>`}</div>`).join("");
+  $("risk").innerHTML = groups.map(([label, items]) => `<div><div class="muted" style="margin:8px 0 5px">${label} · ${(items || []).length}</div>${(items || []).length ? (items || []).map((r) => `<div class="risk-row"><span>${escapeHtml(r.code)} ${escapeHtml(r.name)}</span><span class="${pctClass(r.pct_chg)}">${percent(r.pct_chg)}</span></div>`).join("") : `<div class="empty">暂无</div>`}</div>`).join("");
 }
 function renderThemeObservation(observation) {
   const rows = observation && observation.rows ? observation.rows : [];
@@ -126,22 +128,40 @@ function renderCycleObservation(observation) {
 }
 function renderAnomalySpace(observation) {
   const rows = observation && observation.rows ? observation.rows : [];
-  $("anomaly-space").innerHTML = table(["代码", "板数", "10日原始偏离", "30日原始偏离", "T+1测算线距收盘", "收盘回落", "盘中回落", "未触线分组"], rows, (r) => `<tr><td>${escapeHtml(r.code)} ${escapeHtml(r.name)}</td><td>${escapeHtml(r.lianban_count)}</td><td>${escapeHtml(r.raw_deviation_10d_pct)}%</td><td>${escapeHtml(r.raw_deviation_30d_pct)}%</td><td>${escapeHtml(r.trigger_line_headroom_pct ?? r.distance?.close_pct)}%</td><td>${escapeHtml(r.pullback?.close_pct)}%</td><td>${escapeHtml(r.pullback?.intraday_pct)}%</td><td>${r.first_board_untriggered ? "首板" : r.two_board_untriggered ? "两板" : "—"}</td></tr>`);
+  const group = r => r.status !== "ready" ? "待核" : [
+    r.first_start && "首板 T+" + r.first_start, r.pair_start && "两板始于 T+" + r.pair_start
+  ].filter(Boolean).join(" / ") || "完整路径未见";
+  $("anomaly-space").innerHTML = table(
+    ["代码", "板数", "10日原始偏离", "30日原始偏离", "T+1空间", "收盘距离", "收盘回落", "盘中距离", "盘中回落", "未触线分组"],
+    rows, r => `<tr><td>${escapeHtml(r.code)} ${escapeHtml(r.name)}</td><td>${escapeHtml(r.lianban_count)}</td>
+      <td>${percent(r.raw_deviation_10d_pct)}</td><td>${percent(r.raw_deviation_30d_pct)}</td>
+      <td>${percent(r.trigger_line_headroom_pct)}</td><td>${percent(r.distance?.close_pct)}</td>
+      <td>${percent(r.pullback?.close_pct)}</td><td>${percent(r.distance?.intraday_pct)}</td>
+      <td>${percent(r.pullback?.intraday_pct)}</td><td>${escapeHtml(group(r))}</td></tr>`
+  );
 }
+let revision = 0;
 async function load() {
+  const current = ++revision;
   const params = new URLSearchParams();
   const date = $("trade-date").value.trim(); if (date) params.set("date", date);
   params.set("min_lianban", $("min-lianban").value); params.set("concept", $("concept").value.trim()); params.set("industry", $("industry").value.trim()); params.set("board_shape", $("board-shape").value.trim()); params.set("show_first_board", $("show-first-board").checked ? "1" : "0");
-  history.replaceState(null, "", `?${params.toString()}`);
+  history.replaceState(null, "", `?classic=1&${params.toString()}`);
   $("status").textContent = "正在读取本地只读快照…"; $("status").className = "status";
   try {
     const response = await fetch(`/api/home-relay?${params.toString()}`, {cache: "no-store"});
-    const payload = await response.json(); if (!response.ok) throw new Error(payload.error || "接口读取失败");
+    const payload = await response.json(); if (current !== revision) return; if (!response.ok) throw new Error(payload.error || "接口读取失败");
     if (payload.trade_date && !$("trade-date").value) $("trade-date").value = payload.trade_date;
     $("data-meta").textContent = payload.trade_date ? `数据日 ${payload.trade_date} · ${payload.read_only ? "只读" : "未知"}` : "未找到本地快照";
     if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderThemeObservation(payload.theme_observation); renderCycleObservation(payload.cycle_observation); renderAnomalySpace(payload.anomaly_space); renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
     $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderThemeObservation(payload.theme_observation); renderCycleObservation(payload.cycle_observation); renderAnomalySpace(payload.anomaly_space); renderRelay(payload.relay || {});
-  } catch (error) { $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
+  } catch (error) {
+    if (current !== revision) return;
+    for (const id of ["cards", "ladder", "first-board", "high-board", "risk", "funnel", "theme-observation", "cycle-observation", "anomaly-space"]) {
+      if ($(id)) $(id).replaceChildren();
+    }
+    $("data-meta").textContent = "快照待核";
+    $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
 }
 async function saveCorrection() {
   const tradeDate = $("trade-date").value.trim();
@@ -155,9 +175,9 @@ async function saveCorrection() {
     if (!response.ok) throw new Error(payload.error || "保存失败");
     $("correction-status").textContent = "已保存当前范围的纠正，并保留历史记录。";
     await load();
-  } catch (error) { $("correction-status").textContent = \`保存失败：\${error.message}\`; }
+  } catch (error) { $("correction-status").textContent = `保存失败：${error.message}`; }
 }
-const query = new URLSearchParams(location.search); ["trade-date", "concept", "industry", "board-shape"].forEach((key) => { const value = query.get(key); if (value) $(key).value = value; }); if (query.get("min_lianban")) $("min-lianban").value = query.get("min_lianban"); $("show-first-board").checked = query.get("show_first_board") === "1";
+const query = new URLSearchParams(location.search); ["trade-date", "concept", "industry", "board-shape"].forEach((key) => { const value = query.get(key) || query.get({"trade-date":"date","board-shape":"board_shape"}[key] || key); if (value) $(key).value = value; }); if (query.get("min_lianban")) $("min-lianban").value = query.get("min_lianban"); $("show-first-board").checked = query.get("show_first_board") === "1";
 $("reload").addEventListener("click", load); $("save-correction").addEventListener("click", saveCorrection); ["min-lianban", "concept", "industry", "board-shape", "show-first-board"].forEach((id) => $(id).addEventListener("change", load)); $("trade-date").addEventListener("keydown", (event) => { if (event.key === "Enter") load(); }); load();
 </script>
 </body>
@@ -167,7 +187,7 @@ $("reload").addEventListener("click", load); $("save-correction").addEventListen
 def _latest_trade_date(db_path: Path) -> str:
     if not db_path.is_file():
         return ""
-    conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
     try:
         conn.execute("PRAGMA query_only = ON")
         try:
@@ -227,6 +247,7 @@ def build_api_payload(
     theme_observation = load_theme_observations_readonly(trade_date, concept_path)
     cycle_observation = load_cycle_observation_readonly(
         trade_date, concept_path, theme_rows=theme_observation.get("rows", []),
+        feedback=prepare_prev_lianban_display(data["summary"], data.get("prev_zt_pool")) if data else None,
     )
     candidate_rows = []
     if data is not None and hasattr(data.get("zt_pool"), "to_dict"):
@@ -282,9 +303,10 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
-        if parsed.path in {"/", "/experience/", "/index.html"} and self._send_frontend_asset("index.html"):
-            return
         if parsed.path in {"/", "/experience/", "/index.html"}:
+            classic = parse_qs(parsed.query).get("classic") == ["1"]
+            if not classic and self._send_frontend_asset("index.html"):
+                return
             self._send(HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if parsed.path == "/healthz":
@@ -353,7 +375,7 @@ def run_server(
     if host not in {"127.0.0.1", "localhost"}:
         raise ValueError("D16 frontend only binds to localhost")
     server = ThreadingHTTPServer((host, port), make_handler(db_path, history_db_path))
-    print(f"D16 read-only frontend: http://{host}:{server.server_address[1]}/")
+    print(f"Local experience frontend: http://{host}:{server.server_address[1]}/")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

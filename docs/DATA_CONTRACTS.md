@@ -118,7 +118,9 @@
 
 草稿由用户在页面上按指定交易日手动触发生成，和已确认报告、逐题讨论文件及 `daily_summary.notes` 分开保存。重复运行使用输入指纹去重，不覆盖同日 `.json` 报告或个人笔记。根对象固定含 `schema_version`、`trade_date`、`source_revision`、`generated_at`、`sections`、`warnings` 和 `intraday`。`sections` 固定为市场整体、短线接力、题材龙头、个人交易复盘和次日思考五段纯文本。
 
-草稿只使用当日已入库资料。成交缺失写成待核，不能推断没有交易或补造决策动机。分时只登记按接力候选排序的前 10 只代码及本地缓存命中、缺失和超出清单，不自动扩大请求范围，不自动联网或外发。缺证和超出部分保留在 `warnings`，补跑沿用用户选定的交易日。
+草稿 v1 仅在北京时间收盘后按选定日期生成。对照当日涨停池、昨日连板样本、按日归因和可核的分时，按成交日只读查询配置的成交库。迟到成交或归因纠正会刷新输入指纹。缺成交时待核，不推断零交易。生成和刷新不联网。只替换可读的同日独立草稿。写入采用同目录唯一临时文件、替换前校验与替换后回读，格式损坏、版本冲突或写入失败时提示。
+
+`intraday` 包含 `limit=10`、按高度、封单和代码排序的前十 `requested_codes`、全部已核缓存 `cached_codes`、前十缺项 `missing_codes` 和其余缺项 `overflow_codes`。可选 `evidence` 按代码记录首次最高价所在分钟、最高价、收盘和全天均价，须通过[分时校验](#review-intraday)。候选排序与实际请求额度分开。
 
 实现类型 `ReviewDraft` 和 `DraftWriteResult` 仅承载本地读取与写入回执，不改变交易数据表。
 
@@ -152,7 +154,8 @@
 <a id="review-intraday"></a>
 ### 3.4 盘后个股分时 `<data_dir>/review_intraday/YYYYMMDD/六位代码.json`
 
-- 在仓库根目录用项目 Python 运行 `-m src.review_intraday --date YYYYMMDD --codes 代码 [代码 ...] [--sync] [--at HH:MM[:SS]] [--last N]`。仅沪深 A 股收盘后复盘，按北京时间。默认离线，显式 `--sync` 只顺序补缺。先单连接只读核对同日 `daily_bars`，要求交易状态正常，量与开高低收均为有限正数。无法核对时不写。联网时释放库锁。下载尝试按次记录维护日志，仅记日期、汇总计数和错误类别。
+- 在仓库根目录用项目 Python 运行 `-m src.review_intraday --date YYYYMMDD --codes 代码 [代码 ...] [--sync] [--approve-extra 代码 ...] [--at HH:MM[:SS]] [--last N]`。仅沪深 A 股收盘后复盘，按北京时间。默认离线，显式 `--sync` 只顺序补缺。先单连接只读核对同日 `daily_bars`，要求交易状态正常，量与开高低收均为有限正数。无法核对时不写。联网时释放库锁。下载尝试按次记录维护日志，仅记日期、汇总计数和错误类别。
+- 草稿页显式点击后调用 `sync_review_code(date, code, approved=False)`，和 CLI 共用缓存、日志与额度。按目标日累计前 10 个不同的联网请求代码，首次请求前独占创建 `<data_dir>/review_intraday/YYYYMMDD.slot-00` 到 `.slot-09` 的六位 ASCII 代码文件，跨进程有效。请求失败保留占位，同股重试不重复占用，完整缓存和无有效日线不占用。损坏的占位返回 `quota_unavailable`。超额返回 `approval_required`，仅在页面逐只批准或 CLI 显式传入本批获准的 `--approve-extra` 代码后发起对应请求。不给后续请求自动授权。
 - UTF-8 JSON v1 含 `schema_version=1`、`source="sina_1m"`、`trade_date`、`code`、`bars`。每条为 `[HH:MM, open, high, low, close, volume, amount]`，未复权价格与该分钟成交额用元，成交量用股。只保存指定股日，按时间升序。新浪常规样本含 09:31–11:30、13:01–14:57 和 15:00 共 238 点，开盘成交合入首条，收盘竞价合入末条。缺项、重复、日线开高低收不符或请求失败均保留原文件。独立于龙头雷达的 `bars_5m`。
 - **整批检查**　参数错误退出 2。`--sync` 目标命中禁止回写目录，或已有日线库查询失败时退出 1。以上情况标准输出为空，原因写入标准错误，不请求行情、不写缓存。日线库文件不存在时仍进入逐股处理。
 - **逐股输出**　按输入首次出现顺序去重，标准输出每个代码一行 JSON，含 `code, trade_date, status`。缺库或缺有效日线返回 `no_daily`。成功为 `cached` 或 `synced`，`bars` 返回截至指定时刻已结束的末 N 条（默认 1 条，默认截止 15:00），各条含 `time, open, high, low, close, volume, amount, vwap`。均价为当日截至该条的累计成交额除以累计成交股数，零量时为 null。首条之前返回空数组。无未来分钟、无秒内先后推断。
@@ -161,7 +164,7 @@
 <a id="review-screenshot"></a>
 ### 3.4.1 会话内截图证据整理
 
-`src.screenshot_review.analyze_screenshot_evidence` 接收当前会话已识别的逐行字段，只返回 `ScreenshotReview` 和 `ScreenshotEvent`。它按显式交易日分组，分别保留委托、成交、撤单、委托量、成交量、事件时间和显式决策时间。跨日不按筛选截止日归并，缺少或模糊字段标记待核。相同事实的重复截图合并来源引用并标记重复，一委托多笔成交保留多行，撤单不计为成交，部分成交不补齐剩余数量。空输入只说明没有证据，不能推断零成交。
+`src.screenshot_review.analyze_screenshot_evidence` 接收当前会话已识别的逐行字段，只返回 `ScreenshotReview` 和 `ScreenshotEvent`。它按显式交易日分组，分别保留委托、成交、撤单、委托量、成交量、事件时间和显式决策时间。跨日不按筛选截止日归并，缺少或模糊字段标记待核。相同事实的重复截图合并来源引用并标记重复，一委托多笔成交保留多行，撤单不计为成交，部分成交不补齐剩余数量。空输入只说明没有证据，不能推断零成交。 行或截图类型带有历史标记时必须按行核实日期。按记录类型优先使用对应时间与价格，分笔成交编号参与重复判定。
 
 该能力不保存图片或 OCR 原文，不创建上传页，不写入 `trade_executions`、`trade_round_trips` 或其他正式流水。`format_screenshot_timeline` 仅生成当前会话可复制的讨论材料，后续账本核对仍须走既有授权流程。实现类型 `ScreenshotReview` 和 `ScreenshotEvent` 为只读内存结构。
 
@@ -218,8 +221,10 @@
 
 - 顶层固定为 `schema_version=1`、`kind="home_relay_readonly"`、`trade_date`、`status`、`reason`、`read_only=true`、`write_capabilities`、`source_tables`、`filters`、`home` 和 `relay`。这里的 `read_only=true` 只描述 GET 数据载荷，`write_capabilities.attribution_correction=true` 表示本地前端另有一个受限纠正写入口。`status` 为 `ready` 或 `missing`。缺少汇总或日期不匹配时保留前端外壳，返回固定 `reason="snapshot_missing_or_date_mismatch"` 和空的 relay 数组。
 - D16b 在同一载荷增加 `theme_observation`。它包含 `schema_version=1`、`trade_date`、`status`、`reason` 和 `rows`。每行把 `activity`、`funds` 和 `stage` 分开。`activity` 只使用 `concept_daily` 的涨停家数、连板家数、最高板、成员数、平均涨幅、上涨比例、成交额和排序。`stage` 沿用 `theme_waves` 的 `LAUNCH / SUSTAINED / DIVERGENCE / ENDED`，没有波段证据时标为观察或待核。`funds` 只有明确的净流向字段才会给出方向，缺失时为 `status=pending, direction=待核`。净流出不会剔除活跃题材，且通过 `divergence=true` 和 `alerts` 保留分歧提示。该层不把成交额当净流入，不补写历史，也不触发交易。
-- D16c 在同一载荷增加 `anomaly_space`。它按交易日返回 `rows` 和 `groups`，每行保留 10 日、30 日原始偏离，盘中与收盘的 `distance`，盘中与收盘的 `pullback`，触发原值、缺项和证据。`close_distance_pct` 明确表示异动引擎的 T+1 测算线相对收盘的 headroom，`trigger_line_headroom_pct` 保留同一原值。日线最高价只作为盘中距离的日线代理，真实盘中分时回落在没有 `bars_5m` 或分时快照时保持待核。`groups` 只提供 `space_release`、`first_board_untriggered` 和 `two_board_untriggered` 三个观察分组，后两组只收录证据完整且 `status=ready` 的行，不设“接近/明显回落”阈值，不自动评级，不推断监管事实。现有异动引擎负责滚动 10 日和 30 日测算线，接口沿日重算前收、适用涨停价和样本日期。目标日缺数据时保留行级 `pending` 和 `missing`，不回填旧日。
-- D16d 在同一载荷增加 `cycle_observation`。它按 `hist_market_daily` 的目标日前历史快照构建市场大周期和小周期双层观察，并把题材行分为 `old_cycle`、`new_cycle_candidates` 和 `unknown`。市场行同时保留 `support`、`counter_evidence`、`unmet`、`missing`、`evidence_as_of` 和 `big_phase_confirmed`。主升候选只有在连续性证据满足后才确认，单日修复不确认主升。新周期候选不会切换大周期，缺证标为待核，不改历史评分、不回填未来数据、不触发交易。
+- D16c 在 D17 升级为 `anomaly_space.schema_version=2`。外层 v1 保持不变。按目标日批量只读个股、基准和交易日，交易日取全市场日线、指数与可用市场日表的并集。连续 11 / 31 个对齐样本分别支持 10 / 30 日原始最大偏离，沿用异动引擎前收复权。窗口缺日、停牌、基准缺失、近 45 日有效交易样本含 ST 或涨停幅度无法核实则不生成未来路径。触线字段可为 null。所有候选保留，缺项写入 `missing`。
+- `distance.close_pct` 为当日两条测算线中较低者相对收盘的空间。`pullback.close_pct` 为当日最高至收盘回落。盘中要求 48 根同日 5 分钟线的时间、最高和收盘与日线相符。取 15:00 前各完成时点，从截至当时最高到该时点收盘的最大回落为 `pullback.intraday_pct`。有同时点基准才计算两线相对各时点收盘的最小距离 `distance.intraday_pct`，缺证为 null。日线最高不作为盘中距离代理。
+- `src.anomaly_projection.project_space` 假设基准及等待期收平、适用涨停幅度不变。分别以 T+1 至 T+5 为首板日，`paths[]` 给出 `start, first, second, both_below, release_pp`。每步按模拟前收重算涨停价（四舍五入到分）、滚动 10/30 日线、相对前收空间及严格未触线标记。第二步使用第一步涨停价。触线含等号，末日起步的第二步及双板结论为 null。`release_pp` 相对当日收盘距离，单位为百分点。`trigger_line_headroom_pct` 专指 T+1 空间。最早通过的起始偏移为 `first_start, pair_start`。`groups` 的 `space_release, first_board_untriggered, two_board_untriggered` 仅存对应 `{code}` 引用，明细统一读取 `rows`。不设置接近或回落阈值，不评级或推断监管事实。
+- D16d 在同一载荷增加 `cycle_observation`。它按 `hist_market_daily` 的目标日前历史快照构建市场大周期和小周期双层观察，并把题材行分为 `old_cycle`、`new_cycle_candidates` 和 `unknown`。市场行同时保留 `support`、`counter_evidence`、`unmet`、`missing`、`evidence_as_of` 和 `big_phase_confirmed`。主升候选只有在连续性证据满足后才确认，单日修复不确认主升。新周期候选不会切换大周期，缺证标为待核，不改历史评分、不回填未来数据、不触发交易。 历史表缺少红盘率列时保持缺项，接口通过 `load_cycle_observation_readonly(..., feedback=...)` 传入同日按 D04 核验的昨日连板反馈。
 - D04 对昨日连板反馈增加展示状态 `prev_lb_sample_status` 和 `prev_lb_sample_count`。`ready` 只表示存在可核的 `yesterday_lianban >= 2` 样本，`missing` 表示样本为空，`pending` 表示字段或样本不可核。状态不是重新评分，缺样本时 `prev_lb_avg_pct`、`prev_lb_win_rate`、晋级率和简报中的昨日连板反馈均显示待核，不用全体涨停或首板样本替代。有效样本保留原值，停复牌匹配、评分和存储路径不变。
 - `home` 只允许展示盘面汇总、指数、情绪和同步时间等公开字段，明确排除 `daily_summary.notes`。`relay` 含 `funnel`、按过滤条件生成的 `ladder`、可选 `first_board` 以及 `risk.broken_high / limit_up_failed / limit_down`。梯队行的 `concept_tags` 是 DuckDB F10 长期概念，`daily_attribution` 是按日题材的最终显示标签，两者并列且互不替代。`daily_attribution_evidence` 保留原题材、原始原因、来源、时间、AI 初判、纠正和历史。没有接口字段时返回空数组并保留 pending 证据，不从后续行情反推。
 - `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
@@ -232,7 +237,7 @@
 
 `frontend/` 是独立的 React + TypeScript + Vite 应用，图表使用 Apache-2.0 的 Apache ECharts。它通过 `frontend/src/api/client.ts` 调用版本化的 `GET /api/v1/home-relay`，不导入 Streamlit、不访问 SQLite 或 DuckDB。`frontend/src/components/` 只接收契约数据并负责展示，`ActivityStageChart` 将题材活跃度绘制成 ECharts 图表，`RelayLadderTable` 保持 F10 概念与当日归因并列。Vite 开发服务器仅绑定 `127.0.0.1`，将 `/api` 代理到本地 Python 服务。
 
-Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.html`，`scripts/experience_frontend.py` 会提供构建后的静态前端，否则回退到已有自包含试点页面。`/api/home-relay` 继续兼容旧调用，`/api/v1/home-relay` 是新前端使用的稳定版本入口。该阶段只迁移首页、题材观察和连板梯队，Streamlit 主应用、同步、写库和账户页面保持不变。
+Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.html`，`scripts/experience_frontend.py` 会提供构建后的静态前端，否则回退到已有自包含试点页面。`/api/home-relay` 继续兼容旧调用，`/api/v1/home-relay` 是新前端使用的稳定版本入口。新首页仅调用 GET，原有纠正表单与风险池仍可从 `/?classic=1` 打开。图表使用按需加载的 ECharts 公共组件。同步、账户与复盘写入仍在原有入口。
 
 ### 3.6 项目级 Codex 岗位（公开配置）
 
@@ -349,6 +354,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
+| `v1.16.0-dev` | 2026-12-19 | D17 独立首页与复盘 | 异动子载荷 v2，补逐日路径、同日盘中证据和缺项。五段草稿补分时缓存核验、逐日请求额度、按日成交与纠正。保留兼容页面及旧 API。 |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 新增[一次只读试发](INBOX_NOTIFICATION.md)的本机绑定、尝试记录、产品端发送与原主写只读核对命令。日常需求命令不自动投递。 |
 | `v1.16.0-dev` | 2026-12-18 | 工程协作 | 增加[单会话工程控制器](#harness-controller)，在当前已授权主写会话内完成 ready → active → verify 和 runtime 状态回传，取消开发阶段的跨会话等待。 |
 | `v1.16.0-dev` | 2026-12-19 | 复盘讨论 | 逐题讨论增加持久化当前题、下一步、临时题去处和阶段收尾遗漏检查，接续输出可直接恢复进度并提示换会话。 |

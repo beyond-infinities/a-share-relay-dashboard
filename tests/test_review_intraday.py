@@ -255,3 +255,29 @@ def test_reject_before_close(cfg, http, monkeypatch):
     with pytest.raises(SystemExit):
         review.main(BASE + ["--sync"])
     http.assert_not_called()
+
+
+def test_daily_budget_spans_cli_and_draft_ignores_cache_and_requires_specific_approval(cfg, http, capsys):
+    codes = [f"600{i:03d}" for i in range(1, 13)]
+    with get_history_connection(cfg.history_db_path) as conn:
+        conn.executemany(
+            "INSERT INTO daily_bars (trade_date,code,open,high,low,close,volume) VALUES (?,?,10,12,9,11,23800)",
+            [(DATE, code) for code in codes],
+        )
+    http.side_effect = requests.Timeout()
+    assert review.sync_review_code(DATE, codes[0]) == "network_error"
+    http.side_effect = None
+    assert review.main(["--date", DATE, "--codes", *codes[1:9], "--sync"]) == 0
+    _result(capsys)
+    assert review.main(["--date", DATE, "--codes", codes[1], codes[9], codes[9], codes[10], "--sync"]) == 1
+    assert [r["status"] for r in _result(capsys)] == ["cached", "synced", "approval_required"]
+    assert http.call_count == 10
+    assert review.sync_review_code(DATE, codes[0]) == "synced"
+    assert review.main(["--date", DATE, "--codes", *codes[10:], "--sync", "--approve-extra", codes[10]]) == 1
+    assert [r["status"] for r in _result(capsys)] == ["synced", "approval_required"]
+    assert review.sync_review_code(DATE, codes[-1]) == "approval_required"
+    assert http.call_count == 12
+    assert review.cached_evidence(cfg, DATE, codes)[codes[10]]["high_time"] == "09:31"
+    assert review.sync_review_code(DATE, codes[-1], approved=True) == "synced"
+    assert review.sync_review_code(DATE, codes[-1]) == "cached"
+    assert http.call_count == 13

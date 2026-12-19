@@ -9,6 +9,7 @@ from src.db import update_daily_note
 from src.review_discussion import (DECISIONS, DISPOSITIONS, TRADE_SOURCES, ReviewDiscussion,
                                    load_review_discussion)
 from src.review_draft import generate_review_draft, load_review_draft
+from src.review_intraday import sync_review_code
 from src.review_report import SECTION_TITLES, load_review_report
 from ui.common import fmt_date, render_section_anchor, track_action
 
@@ -140,26 +141,58 @@ def _remember_draft(editor_key: str, draft_key: str) -> None:
     st.session_state[draft_key] = st.session_state[editor_key]
 
 
+def _request_intraday(trade_date: str, intraday: dict, revision: str) -> bool:
+    codes = [code for key in ("missing_codes", "overflow_codes") for code in intraday.get(key, [])
+             if isinstance(code, str) and code.isascii() and code.isdigit() and len(code) == 6]
+    if not codes:
+        return False
+    code = st.selectbox("按需核对分时（单次一只）", codes, key=f"minute_code_{trade_date}")
+    key = f"minute_extra_{trade_date}_{code}_{revision}"
+    extra = st.session_state.get(key, False)
+    if extra:
+        st.warning(f"{trade_date} 已累计请求 10 只。再补 {code} 将超出范围，仅本次单独批准后联网。")
+    label = f"批准本次超额补取 {code}" if extra else f"联网补取 {code} 分时"
+    if not st.button(label, key=f"minute_sync_{trade_date}_{code}_{int(extra)}"):
+        return False
+    st.session_state.pop(key, None)
+    status = sync_review_code(trade_date, code, approved=extra)
+    if status == "approval_required":
+        st.session_state[key] = True
+        st.rerun()
+    if status in ("cached", "synced"):
+        return True
+    st.warning(f"分时未能完成核对（{status}），请检查同日日线、缓存与任务日志。")
+    return False
+
+
 def _render_review_draft(trade_date: str, day_data: dict) -> None:
     """Show a separate local draft and expose only an explicit manual generator."""
     render_section_anchor("journal-auto-draft")
     st.subheader("🧾 本地盘后复盘草稿（独立于已确认报告）")
     st.caption("按当前选定交易日手动生成。重复运行去重，缺少成交资料只标待核，不覆盖报告或笔记。")
-    if st.button("生成 / 刷新本地五段草稿", key=f"generate_review_draft_{trade_date}"):
+    draft = load_review_draft(trade_date)
+    receipt = f"review_draft_saved_{trade_date}"
+    saved_revision = st.session_state.pop(receipt, None)
+    if draft.status == "ready" and saved_revision == draft.source_revision:
+        st.success("本地草稿已生成或保持不变。")
+    generate = st.button("生成 / 刷新本地五段草稿", key=f"generate_review_draft_{trade_date}")
+    if generate or (draft.status == "ready" and _request_intraday(trade_date, draft.intraday or {}, draft.source_revision)):
         result = generate_review_draft(trade_date, day_data)
         if result.status in {"created", "updated", "deduped"}:
-            st.success("本地草稿已生成或保持不变。")
+            # Rebuild the selector from the saved revision, including on the very first click.
+            st.session_state[receipt] = result.source_revision
+            st.rerun()
         else:
             st.warning("本地草稿生成失败，请核对选定日期和本机数据目录。")
-    draft = load_review_draft(trade_date)
     if draft.status == "ready":
+        st.text(f"本地草稿生成时间 {draft.generated_at} · 补取只在点击联网按钮后执行")
         if draft.warnings:
-            st.warning("；".join(draft.warnings))
+            st.text("；".join(draft.warnings))
         for section, body in draft.sections:
             st.markdown(f"**{SECTION_TITLES[section]} · 草稿**")
             st.text(body)
     elif draft.status == "invalid":
-        st.warning("已有草稿格式无效，请手动重新生成。")
+        st.warning("已有草稿格式无效，已保留原文件，请先检查或备份后移出。")
     elif draft.status == "unreadable":
         st.warning("已有草稿无法读取，请检查本机目录和权限。")
 

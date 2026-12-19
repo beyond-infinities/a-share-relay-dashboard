@@ -14,15 +14,14 @@ from typing import Any, Iterable, Mapping
 
 
 _DATE_KEYS = ("trade_date", "date", "交易日", "日期")
-_TIME_KEYS = ("event_time", "time", "时间", "成交时间", "委托时间")
+_TIME_KEYS = ("event_time", "time", "时间")
 _DECISION_KEYS = ("decision_time", "决策时间", "decision")
 _KIND_KEYS = ("event_kind", "kind", "type", "image_type", "类型", "记录类型", "截图类型")
-_CODE_KEYS = ("code", "证券代码", "股票代码")
+_CODE_KEYS = ("code", "代码", "证券代码", "股票代码")
 _NAME_KEYS = ("name", "证券名称", "股票名称")
 _SIDE_KEYS = ("side", "方向", "买卖")
 _ORDER_QTY_KEYS = ("order_qty", "委托量", "委托数量", "quantity", "数量")
 _FILLED_QTY_KEYS = ("filled_qty", "成交量", "成交数量", "filled_quantity")
-_PRICE_KEYS = ("price", "成交价", "委托价", "价格")
 _ORDER_ID_KEYS = ("order_id", "委托编号", "订单号")
 
 
@@ -104,6 +103,8 @@ def _kind(value: Any) -> str:
     text = str(value or "").strip().lower()
     if any(word in text for word in ("撤", "cancel")):
         return "撤单"
+    if any(word in text for word in ("未成交", "未成", "unfilled")):
+        return "委托"
     if any(word in text for word in ("成交", "fill", "deal")):
         return "成交"
     if any(word in text for word in ("委托", "下单", "order", "entrust")):
@@ -121,7 +122,13 @@ def _expand_sources(sources: Iterable[Mapping[str, Any]]) -> list[tuple[str, Map
         if isinstance(rows, list):
             for line_no, row in enumerate(rows, 1):
                 if isinstance(row, Mapping):
-                    expanded.append((f"{source_id}#L{line_no}", {**source, **row}))
+                    entry = dict(row)
+                    if not any(key in row for key in _KIND_KEYS):
+                        entry["image_type"] = _first(source, _KIND_KEYS)
+                    historical = any("历史" in str(item.get(key, "")) for item in (source, row) for key in _KIND_KEYS)
+                    if not historical and not any(key in row for key in _DATE_KEYS):
+                        entry["trade_date"] = _first(source, _DATE_KEYS)
+                    expanded.append((f"{source_id}#L{line_no}", entry))
         else:
             expanded.append((source_id, source))
     return expanded
@@ -145,21 +152,26 @@ def analyze_screenshot_evidence(sources: Iterable[Mapping[str, Any]]) -> Screens
             continue
         seen_line_refs.add(ref)
         trade_date = _date(_first(row, _DATE_KEYS))
-        event_time = _time(_first(row, _TIME_KEYS))
         decision_time = _time(_first(row, _DECISION_KEYS)) or ""
         kind = _kind(_first(row, _KIND_KEYS))
+        specific = {"成交": "成交时间", "委托": "委托时间", "撤单": "撤单时间"}.get(kind, "")
+        event_time = _time(_first(row, (specific, *_TIME_KEYS)))
         code = str(_first(row, _CODE_KEYS, "") or "").strip()
         name = str(_first(row, _NAME_KEYS, "") or "").strip()
         side = str(_first(row, _SIDE_KEYS, "") or "").strip()
         order_qty = _number(_first(row, _ORDER_QTY_KEYS), integer=True)
         filled_qty = _number(_first(row, _FILLED_QTY_KEYS), integer=True)
-        price = _number(_first(row, _PRICE_KEYS))
+        price = _number(_first(row, (("成交价" if kind == "成交" else "委托价"), "price", "价格")))
+        fill_id = str(_first(row, ("fill_id", "成交编号", "成交序号"), ""))
         order_id = str(_first(row, _ORDER_ID_KEYS, "") or "").strip()
         notes: list[str] = []
         status = "confirmed"
         if not trade_date or not event_time:
             status = "pending"
             notes.append("交易日或事件时间模糊")
+        if not re.fullmatch("[0-9]{6}", code) or not side:
+            status = "pending"
+            notes.append("代码或方向待核")
         if kind == "未知":
             status = "pending"
             notes.append("记录类型待核")
@@ -169,7 +181,8 @@ def analyze_screenshot_evidence(sources: Iterable[Mapping[str, Any]]) -> Screens
         if kind != "撤单" and order_qty is None and filled_qty is None:
             status = "pending"
             notes.append("数量待核")
-        if kind == "成交" and filled_qty is None:
+        if kind == "成交" and (not filled_qty or not price):
+            notes.append("成交数量或价格待核")
             status = "pending"
         if order_qty is not None and filled_qty is not None and filled_qty > order_qty:
             status = "pending"
@@ -179,7 +192,7 @@ def analyze_screenshot_evidence(sources: Iterable[Mapping[str, Any]]) -> Screens
             notes.append("部分成交")
         if kind == "撤单":
             notes.append("撤单不计为成交")
-        fact_key = (trade_date, event_time, kind, code, side, order_qty, filled_qty, price, order_id)
+        fact_key = (trade_date, event_time, kind, code, side, order_qty, filled_qty, price, order_id, fill_id)
         refs = (ref,)
         if fact_key in seen_facts:
             prior = events[seen_facts[fact_key]]

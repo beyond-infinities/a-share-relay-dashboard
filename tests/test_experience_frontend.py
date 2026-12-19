@@ -172,3 +172,24 @@ def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Pat
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_classic_corrections_remain_reachable_with_built_assets(tmp_path, monkeypatch):
+    from http.server import ThreadingHTTPServer
+    from scripts import experience_frontend
+
+    assert "\\`" not in HTML and 'Number.isFinite(value)' in HTML
+    (tmp_path / "index.html").write_text("built", encoding="utf-8")
+    monkeypatch.setattr(experience_frontend, "FRONTEND_DIST", tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tmp_path / "empty.db"))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for url, expected in [("/", "built"), ("/?classic=1&trade-date=20261219", HTML)]:
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            conn.request("GET", url)
+            assert conn.getresponse().read().decode("utf-8") == expected
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()

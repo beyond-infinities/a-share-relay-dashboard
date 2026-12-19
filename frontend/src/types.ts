@@ -28,9 +28,9 @@ export type HomeRelayPayload = {
   read_only: boolean;
   filters: Filters;
   home: Record<string, string | number | null>;
-  relay: { ladder: Record<string, unknown>[]; first_board: Record<string, unknown>[]; funnel: Record<string, unknown>[] };
+  relay: { ladder: LadderRow[]; first_board: LadderRow[]; funnel: Tier[] };
   theme_observation: { status: string; reason: string; rows: ThemeObservation[] };
-  anomaly_space: { status: string; reason: string; rows: AnomalySpaceRow[]; groups: Record<string, AnomalySpaceRow[]> };
+  anomaly_space: { schema_version: number; status: string; reason: string; rows: AnomalySpaceRow[]; groups: Record<string, { code: string }[]> };
   cycle_observation: CycleObservation;
 };
 
@@ -65,8 +65,13 @@ export type AnomalySpaceRow = {
   raw_deviation_10d_pct: number | null;
   raw_deviation_30d_pct: number | null;
   trigger_line_headroom_pct: number | null;
-  triggered_10d: boolean;
-  triggered_30d: boolean;
+  triggered_10d: boolean | null;
+  triggered_30d: boolean | null;
+  first_start: number | null;
+  pair_start: number | null;
+  limit_pct: number | null;
+  paths: { start: number; first: Board; second: Board | null; both_below: boolean | null; release_pp: number }[];
+  evidence: string[];
   distance: { intraday_pct: number | null; close_pct: number | null };
   pullback: { intraday_pct: number | null; close_pct: number | null };
   status: string;
@@ -74,3 +79,13 @@ export type AnomalySpaceRow = {
   first_board_untriggered: boolean;
   two_board_untriggered: boolean;
 };
+
+
+export type Board = {
+  preclose: number; limit_price: number; line_10: number; line_30: number; below: boolean; headroom_pct: number;
+};
+export type LadderRow = {
+  code: string; name: string; industry: string; lianban_count?: number; first_seal_time: string;
+  concept_tags: string[]; daily_attribution: string[]; board_shape: string; anomaly_badge?: string; seal_yi?: number;
+};
+export type Tier = { tier_label: string; from_count: number; promoted_count: number; promotion_rate: number | null };

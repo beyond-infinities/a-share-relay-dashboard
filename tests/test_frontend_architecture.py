@@ -25,8 +25,12 @@ def test_frontend_uses_versioned_readonly_api_and_professional_chart():
     cycle = (ROOT / "frontend/src/components/CycleObservationPanel.tsx").read_text(encoding="utf-8")
     backend = (ROOT / "scripts/experience_frontend.py").read_text(encoding="utf-8")
     assert "/api/v1/home-relay" in client
-    assert "echarts.init" in chart
-    assert "echarts.init" in deviation
+    shared = (ROOT / "frontend/src/components/Chart.tsx").read_text(encoding="utf-8")
+    assert "echarts.init" in shared and "chart.dispose()" in shared and "ResizeObserver" in shared
+    assert "echarts/core" in shared and "echarts/charts" in shared
+    assert all('import("./Chart")' in component for component in (chart, deviation))
+    assert "row.paths" in deviation and "line_30" in deviation
+    assert "signal" in client and "anomaly_space?.schema_version" in client
     assert "双层周期观察" in cycle
     assert "/api/v1/home-relay" in backend
     app = (ROOT / "frontend/src/App.tsx").read_text(encoding="utf-8")

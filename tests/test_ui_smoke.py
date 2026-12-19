@@ -337,6 +337,8 @@ def _wire_ui_to_temp_dbs(monkeypatch: pytest.MonkeyPatch, dummy_st: _DummyStream
         webhook_url="",
     )
     monkeypatch.setattr(ui_tab_sync, "load_local_config", lambda: tmp_cfg)
+    monkeypatch.setattr("src.review_draft.load_local_config", lambda: tmp_cfg)
+    monkeypatch.setattr("src.review_intraday.load_local_config", lambda: tmp_cfg)
     monkeypatch.setattr(
         ui_tab_journal, "load_review_report",
         functools.partial(ui_tab_journal.load_review_report, data_dir=tmp_cfg.data_dir),
@@ -3968,3 +3970,54 @@ def test_eod_missing_selected_summary_is_not_a_cold_start(readiness_page, monkey
     messages, _ = p.render(view, "💾 保存复盘笔记")
     assert f"{ui_common.fmt_date(missing)} 缺少对应的盘后汇总" in messages
     assert not p.ui.metrics and not any(k.startswith("note_editor_") for k in p.ui.session_state)
+
+
+def test_invalid_draft_cannot_block_notes_or_render_markdown(readiness_page):
+    p = readiness_page
+    latest = p.days[-1]
+    _seed_extra_eod_summaries(p.sql, [latest])
+    result = ui_tab_journal.generate_review_draft(latest, load_day_data(latest, db_path=p.sql))
+    assert result.status == "created"
+    record = json.loads(result.path.read_text(encoding="utf-8"))
+    payload = "![图](https://example.invalid/image)"
+    record["warnings"] = [payload]
+    result.path.write_text(json.dumps(record))
+    p.render("journal")
+    assert ("text", payload) in p.ui.messages
+    record["intraday"]["missing_codes"] = None
+    result.path.write_text(json.dumps(record))
+    old = result.path.read_bytes()
+    messages, _ = p.render("journal")
+    assert "草稿格式无效" in messages
+    assert f"save_note_{latest}" in {btn["key"] for btn in p.ui.buttons}
+    assert result.path.read_bytes() == old
+
+
+def test_draft_first_click_exposes_manual_sync_and_requires_extra_approval(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from unittest.mock import Mock
+    from src.config import load_local_config
+
+    monkeypatch.delenv("ASHARE_DATA_DIR", raising=False)
+    cfg = load_local_config(tmp_path / "absent.toml", base_dir=tmp_path)
+    monkeypatch.setattr("src.review_draft.load_local_config", lambda: cfg)
+    sync = Mock(side_effect=["approval_required", "synced"])
+    monkeypatch.setattr(ui_tab_journal, "sync_review_code", sync)
+    app = AppTest.from_string("""
+import pandas as pd
+from ui.tab_journal import _render_review_draft
+_render_review_draft("20240108", {
+    "summary": {"trade_date": "20240108"},
+    "zt_pool": pd.DataFrame([{"code": "600001", "lianban_count": 3}]),
+})
+""", default_timeout=10)
+    app.run()
+    app.button[0].click().run()
+    assert not app.exception and len(app.success) == 1
+    assert app.selectbox[0].value == "600001" and not sync.called
+    app.button[1].click().run()
+    assert "批准" in app.button[1].label and app.warning
+    sync.assert_called_once_with("20240108", "600001", approved=False)
+    app.button[1].click().run()
+    assert not app.exception and sync.call_count == 2
+    sync.assert_called_with("20240108", "600001", approved=True)

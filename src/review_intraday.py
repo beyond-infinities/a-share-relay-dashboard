@@ -112,7 +112,34 @@ def _cache_path(cfg: LocalConfig, date: str, code: str) -> Path:
     return path
 
 
-def _get_bars(session, cfg, code, date, daily, sync, attempts):
+DAILY_LIMIT = 10
+
+
+def _reserve_code(cfg: LocalConfig, date: str, code: str, approved: bool) -> None:
+    """Claim one durable slot before a network attempt. Never refund failed calls."""
+    folder = cfg.data_dir / "review_intraday"
+    folder.mkdir(parents=True, exist_ok=True)
+    for slot in range(DAILY_LIMIT):
+        marker = folder / f"{date}.slot-{slot:02d}"
+        try:
+            with marker.open("x", encoding="ascii") as stream:
+                stream.write(code)
+            return
+        except FileExistsError:
+            info = marker.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size != 6
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise _Unavailable("quota_unavailable")
+            existing = marker.read_bytes()
+            if not re.fullmatch(rb"[0-9]{6}", existing):
+                raise _Unavailable("quota_unavailable")
+            if existing == code.encode("ascii"):
+                return
+    if not approved:
+        raise _Unavailable("approval_required")
+
+
+def _get_bars(session, cfg, code, date, daily, sync, attempts, approved=False):
     path = _cache_path(cfg, date, code)
     header = dict(schema_version=1, source=_SOURCE, trade_date=date, code=code)
     if path.exists():
@@ -136,6 +163,7 @@ def _get_bars(session, cfg, code, date, daily, sync, attempts):
     elif not sync:
         raise _Unavailable("missing")
 
+    _reserve_code(cfg, date, code, approved)
     attempts["attempted"] += 1
     bars = _fetch(session, code, date, daily)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--date", required=True, metavar="YYYYMMDD")
     parser.add_argument("--codes", required=True, nargs="+", help="空格分隔的六位代码")
     parser.add_argument("--sync", action="store_true", help="联网补齐指定股日，完整缓存不重复下载")
+    parser.add_argument("--approve-extra", nargs="+", default=[], help="仅本次已报备并获准的超额六位代码")
     parser.add_argument("--at", default="15:00", help="只显示截至 HH:MM 或 HH:MM:SS 已结束的分钟")
     parser.add_argument("--last", type=int, default=1, help="显示末 N 条，均价从当日首条起算")
     args = parser.parse_args(argv)
@@ -191,18 +220,66 @@ def main(argv: list[str] | None = None) -> int:
     if not all(re.fullmatch("[0-9]{6}", c) and get_benchmark_for_code(c) for c in codes):
         parser.error("需要沪深 A 股六位代码")
 
+    if args.approve_extra and (not args.sync or not set(args.approve_extra).issubset(codes)):
+        parser.error("超额批准须绑定本次补取代码")
+    return _run(args.date, codes, args.sync, set(args.approve_extra), args.at, args.last, now,
+                lambda row: print(json.dumps(row, allow_nan=False)))
+
+
+def sync_review_code(date: str, code: str, *, approved: bool = False) -> str:
+    """Manual single-code entry for the draft. Same validation, budget and logging as CLI."""
+    now = datetime.now(timezone(timedelta(hours=8)))
+    if not re.fullmatch(r"[0-9]{6}", code) or not get_benchmark_for_code(code) or not re.fullmatch(r"[0-9]{8}", date):
+        return "invalid"
+    try:
+        day = datetime.strptime(date, "%Y%m%d").date()
+    except ValueError:
+        return "invalid"
+    if day > now.date() or (day == now.date() and now.hour < 15):
+        return "not_closed"
+    rows = []
+    failed = _run(date, [code], True, {code} if approved else set(), "15:00", 1, now, rows.append)
+    if not rows or (failed and "bars" in rows[0]):
+        return "batch_or_log_error"
+    return rows[0]["status"]
+
+
+def cached_evidence(cfg: LocalConfig, date: str, codes: list[str]) -> dict[str, dict]:
+    """Check time grid, OHLC and turnover against this date's actual daily bars."""
+    if not codes or not re.fullmatch(r"[0-9]{8}", date):
+        return {}
+    try:
+        daily = _daily(cfg.history_db_path, date, codes)
+    except (OSError, duckdb.Error):
+        return {}
+    evidence = {}
+    for code in codes:
+        if code not in daily or not re.fullmatch(r"[0-9]{6}", code):
+            continue
+        try:
+            _, bars = _get_bars(None, cfg, code, date, daily[code], False, Counter())
+        except (_Unavailable, OSError, ValueError, OverflowError, RecursionError):
+            continue
+        high = max(bars, key=lambda row: row[2])
+        evidence[code] = {"high_time": high[0], "high": high[2], "close": bars[-1][4],
+                          "vwap": _window(bars, "15:00", 1)[0]["vwap"]}
+    return evidence
+
+
+def _run(date, codes, sync, approved, at, last, now, emit) -> int:
     cfg = load_local_config()
-    if args.sync:
+    if sync:
         for blocked in cfg.forbidden_legacy_paths:
             forbidden = (cfg.repo_root / blocked).resolve()
             if any(p.resolve().is_relative_to(forbidden) for p in (
-                cfg.data_dir / "review_intraday" / args.date, cfg.market_db_path, cfg.log_dir,
+                cfg.data_dir / "review_intraday" / date, cfg.market_db_path, cfg.log_dir,
+                *(cfg.data_dir / "review_intraday" / f"{date}.slot-{i:02d}" for i in range(DAILY_LIMIT)),
             )):
                 print("写入位置与本机禁止回写目录冲突。", file=sys.stderr)
                 return 1
     started = time.monotonic()
     try:
-        daily = _daily(cfg.history_db_path, args.date, codes)
+        daily = _daily(cfg.history_db_path, date, codes)
     except (OSError, duckdb.Error):
         print("日线库不可读，请在同步结束后重试。", file=sys.stderr)
         return 1
@@ -211,12 +288,12 @@ def main(argv: list[str] | None = None) -> int:
     with requests.Session() as session:
         session.trust_env = not cfg.bypass_proxy
         for code in codes:
-            result = dict(code=code, trade_date=args.date)
+            result = dict(code=code, trade_date=date)
             try:
                 if code not in daily:
                     raise _Unavailable("no_daily")
-                status, bars = _get_bars(session, cfg, code, args.date, daily[code], args.sync, attempts)
-                result.update(status=status, bars=_window(bars, args.at, args.last))
+                status, bars = _get_bars(session, cfg, code, date, daily[code], sync, attempts, code in approved)
+                result.update(status=status, bars=_window(bars, at, last))
             except _Unavailable as exc:
                 result["status"] = str(exc)
             except requests.RequestException:
@@ -227,14 +304,14 @@ def main(argv: list[str] | None = None) -> int:
                 result["status"] = "file_error"
             if "bars" not in result:
                 errors[result["status"]] += 1
-            print(json.dumps(result, allow_nan=False))
+            emit(result)
 
     if attempts:
         try:
             record_standalone_job_log(
                 title="盘后复盘 1 分钟线", job_type="maintenance", trigger_source="review_intraday",
                 status="failed" if errors else "completed", started_at=now.strftime("%Y-%m-%d %H:%M:%S"),
-                elapsed_sec=time.monotonic() - started, params={"trade_date": args.date},
+                elapsed_sec=time.monotonic() - started, params={"trade_date": date},
                 step_metrics={"requested": len(codes), "attempted": attempts["attempted"],
                               "written": attempts["written"], "bars_written": attempts["written"] * len(_ENDS)},
                 extra={"source": _SOURCE, "failures": dict(errors)}, errors=list(errors),

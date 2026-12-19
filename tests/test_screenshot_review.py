@@ -98,3 +98,29 @@ def test成交类部分数量_is_pending_without_inference():
     )
     event = review.by_date[0][1][0]
     assert event.status == "partial" and event.filled_qty == 400
+
+
+def test_history_does_not_inherit_date_or_confuse_times_and_distinct_fills():
+    row = {"委托时间": "09:35", "成交时间": "10:01", "委托价": 10, "成交价": 9,
+           "数量": 100, "成交数量": 100, "代码": "000001"}
+    review = analyze_screenshot_evidence([{
+        "image_type": "历史成交", "trade_date": "20261210",
+        "rows": [{**row, "成交编号": i} for i in ("A", "B")] + [{**row, "类型": "未成交"}],
+    }])
+    assert review.dates == ("待核",)
+    order, first, second = review.by_date[0][1]
+    assert (order.event_kind, order.event_time, order.price) == ("委托", "09:35", 10)
+    assert first.event_time == second.event_time == "10:01"
+    assert first.price == 9
+
+
+def test_different_codes_are_not_duplicates_and_cutoff_is_not_row_date():
+    fill = {"类型": "历史成交", "成交时间": "10:01", "成交价": 9, "成交数量": 100}
+    review = analyze_screenshot_evidence([{
+        "trade_date": "20261210", "rows": [
+            {**fill, "代码": "000001", "日期": "20261209"}, {**fill, "代码": "000002"},
+            {**fill, "代码": "000003"},
+        ],
+    }])
+    assert review.dates == ("20261209", "待核")
+    assert {event.code for event in review.by_date[-1][1]} == {"000002", "000003"}

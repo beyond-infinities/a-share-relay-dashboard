@@ -264,7 +264,8 @@ def test_anomaly_space_keeps_raw_distance_and_groups_untriggered_boards():
         "20261219",
     )
     assert payload["status"] == "ready"
-    assert payload["groups"]["first_board_untriggered"][0]["code"] == "600001"
+    assert payload["groups"]["first_board_untriggered"] == []  # no future path
+    assert payload["rows"][0]["status"] == "pending"
     assert payload["groups"]["two_board_untriggered"] == []
     assert payload["rows"][0]["distance"]["intraday_pct"] == 15.5
     assert payload["rows"][1]["triggered_10d"] is True
@@ -303,3 +304,14 @@ def test_anomaly_space_reader_keeps_missing_target_date_pending(tmp_path):
     assert payload["rows"][0]["status"] == "pending"
     assert payload["rows"][0]["missing"]
     assert payload["groups"]["first_board_untriggered"] == []
+
+
+def test_missing_sql_phase_cannot_confirm_market_even_with_other_evidence():
+    day = "20261219"
+    for phase in (None, "   "):
+        market = build_cycle_observation([dict(
+            trade_date=day, emotion_phase=phase, emotion_score=65, max_height=5, lianban_count=10,
+            prev_lb_avg_pct=2, prev_lb_win_rate=50,
+        )], day)["cycles"]["market"]
+        assert market["status"] == "pending" and market["confirmed"] is False
+        assert market["phase"] == "待核" and "emotion_phase" in market["missing"]

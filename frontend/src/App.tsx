@@ -1,30 +1,115 @@
 import { useEffect, useState } from "react";
 import { fetchHomeRelay } from "./api/client";
-import { ActivityStageChart } from "./components/ActivityStageChart";
+import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
-import { DeviationSpaceChart } from "./components/DeviationSpaceChart";
 import { MetricCards } from "./components/MetricCards";
 import { RelayLadderTable } from "./components/RelayLadderTable";
+import { ThemePanel } from "./components/ThemePanel";
 import type { HomeRelayPayload, Filters } from "./types";
 import "./styles.css";
 
-const initial: Filters & { date: string } = { date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false };
+const initial: Filters & { date: string } = {
+  date: "", min_lianban: 2, concept: "", industry: "", board_shape: "", show_first_board: false,
+};
+const shapes = ["一字板", "T字板", "早盘秒板", "烂板回封", "分歧回封", "尾盘偷袭", "换手封板"];
+const iso = (date: string) => date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
 
 export default function App() {
-  const [filters, setFilters] = useState(initial);
+  const [query, setQuery] = useState(initial);
   const [payload, setPayload] = useState<HomeRelayPayload | null>(null);
   const [error, setError] = useState("");
-  const load = async () => { try { setError(""); const next = await fetchHomeRelay(filters); setPayload(next); if (!filters.date && next.trade_date) setFilters((current) => current.date ? current : { ...current, date: next.trade_date }); } catch (exc) { setError(exc instanceof Error ? exc.message : "读取失败"); } };
-  useEffect(() => { void load(); }, []);
-  const update = (key: keyof typeof filters, value: string | boolean | number) => setFilters((current) => ({ ...current, [key]: value }));
-  const themes = payload?.theme_observation?.rows ?? [];
-  const anomalyRows = payload?.anomaly_space?.rows ?? [];
-  return <main className="shell">
-    <header className="hero"><div><p className="eyebrow">D16 · 独立前端</p><h1>A股短线复盘台</h1><p className="subtle">前后端分离的只读观察层，保留证据边界和缺项状态。</p></div><span className="readonly">LOCAL API · READ ONLY</span></header>
-    <section className="filters"><label>日期<input value={filters.date} onChange={(event) => update("date", event.target.value)} placeholder="YYYYMMDD" /></label><label>最低连板<select value={filters.min_lianban} onChange={(event) => update("min_lianban", Number(event.target.value))}><option value={1}>1 板</option><option value={2}>2 板</option><option value={3}>3 板</option><option value={4}>4 板</option></select></label><label>概念<input value={filters.concept} onChange={(event) => update("concept", event.target.value)} /></label><label>行业<input value={filters.industry} onChange={(event) => update("industry", event.target.value)} /></label><label>板型<input value={filters.board_shape} onChange={(event) => update("board_shape", event.target.value)} placeholder="主板 / 创业板" /></label><label className="check-control"><input type="checkbox" checked={filters.show_first_board} onChange={(event) => update("show_first_board", event.target.checked)} />展开首板</label><button onClick={() => void load()}>刷新只读快照</button></section>
-    {error && <div className="notice warn">{error}</div>}
-    {payload?.status === "missing" && <div className="notice warn">当前日期没有可核实快照，保留页面外壳。{payload.reason}</div>}
-    {payload?.status === "ready" && <><MetricCards home={payload.home} /><section className="panel"><div className="panel-head"><div><p className="eyebrow">Theme observation</p><h2>题材活跃度与波段阶段</h2></div><span className="subtle">资金字段缺失时显示待核</span></div><div className="theme-layout"><ActivityStageChart rows={themes} /><div className="theme-list">{themes.map((row) => <article className="theme-row" key={row.concept_code}><div><strong>{row.concept_name}</strong><span>{row.stage}</span></div><div className="theme-stats">{row.activity.zt_count} 涨停 · {row.activity.lianban_count} 连板</div><div className={row.divergence ? "divergence" : "pending"}>{row.funds.direction === "待核" ? "资金待核" : row.funds.direction === "outflow" ? "净流出，保留活跃并提示分歧" : "资金证据已提供"}</div></article>)}</div></div></section><CycleObservationPanel observation={payload.cycle_observation} /><section className="panel"><div className="panel-head"><div><p className="eyebrow">D16c</p><h2>高标异动空间观察</h2></div><span className="subtle">日线最高价代理，分时缺证待核</span></div><DeviationSpaceChart rows={anomalyRows} /><div className="theme-list">{anomalyRows.map((row) => <article className="theme-row" key={row.code}><div><strong>{row.code} {row.name}</strong><span>{row.lianban_count} 板</span></div><div className="theme-stats">10日 {row.raw_deviation_10d_pct ?? "待核"}% · 30日 {row.raw_deviation_30d_pct ?? "待核"}%</div><div className={row.status === "ready" && (row.triggered_10d || row.triggered_30d) ? "divergence" : "pending"}>T+1测算线距收盘 {row.trigger_line_headroom_pct ?? "待核"}% · 收盘回落 {row.pullback.close_pct ?? "待核"}% · 盘中回落 {row.pullback.intraday_pct ?? "待核"}%</div></article>)}</div></section><section className="panel"><div className="panel-head"><h2>连板梯队</h2><span className="subtle">F10 概念与当日归因并列展示</span></div><RelayLadderTable rows={payload.relay.ladder} />{payload.filters.show_first_board && <><div className="panel-head first-board-head"><h2>首板</h2></div><RelayLadderTable rows={payload.relay.first_board} /></>}</section></>}
-    <footer className="subtle">接口版本 v1 · 不自动筛除关联股 · 不据此触发交易</footer>
-  </main>;
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 30000);
+    let current = true;
+    fetchHomeRelay(query, controller.signal).then(data => {
+      if (current) setPayload(data);
+    }).catch(exc => {
+      if (current) setError(controller.signal.aborted ? "读取超时，请稍后重试。" :
+        exc instanceof Error && exc.name === "Error" ? exc.message : "无法连接本地服务。");
+    }).finally(() => window.clearTimeout(timeout));
+    return () => { current = false; window.clearTimeout(timeout); controller.abort(); };
+  }, [query]);
+
+  function load(next: typeof initial) {
+    setError("");
+    setPayload(null);
+    setQuery(next);
+  }
+  const date = payload?.trade_date || query.date;
+  const ready = payload?.status === "ready";
+  const filtering = query.concept || query.industry || query.board_shape || query.min_lianban !== 2;
+  const change = (values: Partial<Filters>) => load({ ...query, date, ...values });
+  return <>
+    <header><div className="bar">
+      <a className="brand" href="#overview">
+        <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#3275ec"/>
+          <path d="M8 16v9m8-17v16m8-20v15" stroke="white" strokeWidth="1.5"/>
+          <path d="M8 18v5m8-11v8m8-13v9" stroke="white" strokeWidth="4"/>
+        </svg>A股短线复盘台
+      </a>
+      <nav><a href="#overview">行情总览</a><a href="#ladder">连板梯队</a><a href="#themes">题材观察</a>
+        <a href="#space">异动空间</a><a href="#cycle">情绪周期</a></nav>
+      <span className="mode">本地只读</span>
+    </div></header>
+    <main id="overview">
+      <section className="toolbar">
+        <div><h1>盘后总览</h1>{ready && <span className="muted">{payload.home.synced_at ? "快照 " + payload.home.synced_at : "同步时间待核"}</span>}</div>
+        <div className="controls">
+          <input type="date" aria-label="交易日期" value={iso(date)}
+            onChange={e => load({ ...query, date: e.target.value.replace(/-/g, "") })} />
+          <button onClick={() => load({ ...query, date: "" })}>最新交易日</button>
+          <button className="primary" onClick={() => load({ ...query, date })}>刷新</button>
+        </div>
+      </section>
+      {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query })}>重试</button></div>}
+      {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
+      {payload?.status === "missing" && <div className="notice">所选日期没有可核实的盘后快照，请切换交易日。</div>}
+      {ready && <>
+        <MetricCards home={payload.home} />
+        <div className="primary-grid">
+          <section className="panel" id="ladder">
+            <div className="panel-head">
+              <h2>连板梯队 <span className="tag">{payload.relay.ladder.length} 只</span></h2>
+              <div className="controls">
+                <select aria-label="最低连板" value={query.min_lianban} onChange={e => change({ min_lianban: +e.target.value, show_first_board: +e.target.value > 1 && query.show_first_board })}>
+                  {[1,2,3,4,5].map(n => <option key={n} value={n}>{n} 板及以上</option>)}
+                </select>
+                <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "收起" : filtering ? "已筛选" : "筛选"}</button>
+              </div>
+            </div>
+            {expanded && <form className="filters" onSubmit={event => {
+              event.preventDefault();
+              const values = new FormData(event.currentTarget);
+              change({ concept: String(values.get("concept")).trim(), industry: String(values.get("industry")).trim(),
+                board_shape: String(values.get("board_shape")) });
+            }}>
+              <input aria-label="F10 概念" name="concept" defaultValue={query.concept} placeholder="F10 概念" />
+              <input aria-label="行业" name="industry" defaultValue={query.industry} placeholder="行业" />
+              <select aria-label="板型" name="board_shape" defaultValue={query.board_shape}><option value="">全部板型</option>
+                {shapes.map(shape => <option key={shape}>{shape}</option>)}</select>
+              <button className="primary">应用</button>
+              <button type="button" onClick={() => load({ ...initial, date })}>重置</button>
+            </form>}
+            <RelayLadderTable rows={payload.relay.ladder} />
+            <div className="ladder-foot">
+              {query.min_lianban === 1 ? <span>已含首板</span> : <label><input type="checkbox" checked={query.show_first_board}
+                onChange={e => change({ show_first_board: e.target.checked })} />展开首板</label>}
+              <span className="muted">概念与当日归因独立展示，缺证留空</span>
+            </div>
+            {payload.filters.show_first_board && <RelayLadderTable firstBoard rows={payload.relay.first_board} />}
+          </section>
+          <ThemePanel rows={payload.theme_observation.rows} />
+        </div>
+        <AnomalyPanel rows={payload.anomaly_space.rows} />
+        <CycleObservationPanel observation={payload.cycle_observation} />
+      </>}
+      <footer>本地行情快照 · 梯队筛选仅作用于连板和首板列表
+        {ready && <a className="accent" href={`/?classic=1&trade-date=${date}`}>　兼容页与当日归因纠正 ↗</a>}
+      </footer>
+    </main>
+  </>;
 }

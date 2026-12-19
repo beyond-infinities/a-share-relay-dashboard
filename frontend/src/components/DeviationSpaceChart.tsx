@@ -1,27 +1,25 @@
-import { useEffect, useRef } from "react";
-import * as echarts from "echarts";
+import { lazy, Suspense } from "react";
 import type { AnomalySpaceRow } from "../types";
 
-export function DeviationSpaceChart({ rows }: { rows: AnomalySpaceRow[] }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!ref.current) return;
-    const chart = echarts.init(ref.current);
-    chart.setOption({
-      animationDuration: 350,
-      grid: { left: 42, right: 18, top: 24, bottom: 45 },
-      tooltip: { trigger: "axis", valueFormatter: (value: unknown) => `${value ?? "待核"}%` },
-      legend: { textStyle: { color: "#9fb0c7" } },
-      xAxis: { type: "category", data: rows.map((row) => row.code), axisLabel: { color: "#9fb0c7" } },
-      yAxis: { type: "value", name: "原始距离 %", nameTextStyle: { color: "#9fb0c7" }, axisLabel: { color: "#9fb0c7" } },
-      series: [
-        { name: "T+1测算线距收盘", type: "bar", data: rows.map((row) => row.distance.close_pct) },
-        { name: "测算线距日线最高", type: "bar", data: rows.map((row) => row.distance.intraday_pct) },
-      ],
-    });
-    const resize = () => chart.resize();
-    window.addEventListener("resize", resize);
-    return () => { window.removeEventListener("resize", resize); chart.dispose(); };
-  }, [rows]);
-  return <div ref={ref} className="chart" aria-label="异动空间原始距离图表" />;
+const Chart = lazy(() => import("./Chart"));
+
+export function DeviationSpaceChart({ row }: { row: AnomalySpaceRow }) {
+  const series = [
+    { name: "10 日线", field: "line_10", color: "#2369de" },
+    { name: "30 日线", field: "line_30", color: "#11998c" },
+    { name: "首板涨停价", field: "limit_price", color: "#df574c" },
+  ] as const;
+  return <div>
+    <div className="legend">{series.map(s => <span key={s.name} style={{color: s.color}}>{s.name}</span>)}</div>
+    <Suspense fallback={<div className="chart">载入图表…</div>}>
+      <Chart label={row.name + " 等待期收平时首板测算价，单位元"} option={{
+        grid: { left: 53, right: 22, top: 20, bottom: 27 },
+        xAxis: { type: "category", boundaryGap: false, data: row.paths.map(p => "T+" + p.start),
+          axisTick: { show: false }, axisLine: { show: false } },
+        yAxis: { type: "value", scale: true, splitNumber: 4, splitLine: { lineStyle: { color: "#e7edf4" } } },
+        series: series.map(s => ({ name: s.name, type: "line", symbolSize: 7,
+          itemStyle: {color: s.color}, data: row.paths.map(p => p.first[s.field]) })),
+      }} />
+    </Suspense>
+  </div>;
 }

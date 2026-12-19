@@ -77,7 +77,7 @@ _FIRST_BOARD_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attrib
 _BROKEN_FIELDS = ("code", "name", "industry", "concept_tags", "daily_attribution", "daily_attribution_evidence", "yesterday_lianban", "today_lianban", "pct_chg", "amount_yi")
 _RISK_FIELDS = ("code", "name", "industry", "pct_chg", "bomb_count", "first_seal_time", "limit_stat")
 THEME_OBSERVATION_SCHEMA = 1
-ANOMALY_SPACE_SCHEMA = 1
+ANOMALY_SPACE_SCHEMA = 2
 CYCLE_OBSERVATION_SCHEMA = 1
 
 
@@ -431,7 +431,7 @@ def load_day_data_readonly(
     if not path.is_file():
         return None
 
-    conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -709,7 +709,8 @@ def build_cycle_observation(
         row = dict(raw)
         row["trade_date"] = str(row.get("trade_date", ""))
         row["emotion_score"] = _number(row.get("emotion_score"), None)
-        row["emotion_phase"] = str(row.get("emotion_phase", ""))
+        phase = row.get("emotion_phase")
+        row["emotion_phase"] = phase.strip() if isinstance(phase, str) else ""
         missing = [
             field for field, value in (
                 ("emotion_score", row["emotion_score"]),
@@ -744,7 +745,9 @@ def build_cycle_observation(
         else:
             break
     current_phase = target["emotion_phase"]
-    if current_phase == "主升发酵期":
+    if not current_phase:
+        big_phase = "待核"
+    elif current_phase == "主升发酵期":
         big_phase = "主升"
     elif current_phase == "高潮过热期":
         big_phase = "高位震荡" if score_delta is not None and score_delta < 0 else "主升"
@@ -829,6 +832,7 @@ def load_cycle_observation_readonly(
     history_db_path: Path | str | None = None,
     *,
     theme_rows: Sequence[Mapping[str, Any]] | None = None,
+    feedback: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load historical market evidence without rewriting or backfilling it."""
     path = Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
@@ -848,14 +852,19 @@ def load_cycle_observation_readonly(
         if "hist_market_daily" not in tables:
             result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
             return result | {"status": "missing", "reason": "cycle_source_missing"}
+        fields = {row[0] for row in conn.execute("DESCRIBE hist_market_daily").fetchall()}
+        win_rate = "prev_lb_win_rate" if "prev_lb_win_rate" in fields else "NULL"
         rows = conn.execute(
             "SELECT trade_date, emotion_score, emotion_phase, max_height, zt_count, "
-            "lianban_count, dt_count, zb_rate, prev_lb_avg_pct, prev_lb_win_rate, promo_lb_rate "
+            f"lianban_count, dt_count, zb_rate, prev_lb_avg_pct, {win_rate}, promo_lb_rate "
             "FROM hist_market_daily WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 30",
             [trade_date],
         ).fetchall()
         columns = ["trade_date", "emotion_score", "emotion_phase", "max_height", "zt_count", "lianban_count", "dt_count", "zb_rate", "prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate"]
         market_rows = [dict(zip(columns, row)) for row in reversed(rows)]
+        if feedback is not None and market_rows and market_rows[-1]["trade_date"] == trade_date:
+            for key in ("prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate"):
+                market_rows[-1][key] = feedback.get(key)
     except Exception:
         result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
         return result | {"status": "missing", "reason": "cycle_snapshot_unavailable"}
@@ -874,29 +883,30 @@ def build_anomaly_space_rows(candidate_rows: Sequence[Mapping[str, Any]], trade_
     """
     rows: list[dict[str, Any]] = []
     for raw in candidate_rows:
-        code = str(raw.get("code", "")).zfill(6)
+        code = str(raw.get("code") or "").strip()
         if not code:
             continue
+        code = code.zfill(6)
         lianban = int(_number(raw.get("lianban_count"), 0))
-        triggered_10d = bool(raw.get("triggered_10d", False))
-        triggered_30d = bool(raw.get("triggered_30d", False))
-        close_distance = _number(raw.get("close_distance_pct", raw.get("t1_pct")), None)
+        close_distance = _number(raw.get("close_distance_pct"), None)
         intraday_distance = _number(raw.get("intraday_distance_pct"), None)
         close_pullback = _number(raw.get("close_pullback_pct"), None)
         intraday_pullback = _number(raw.get("intraday_pullback_pct"), None)
-        if intraday_pullback is None and _number(raw.get("intraday_high"), None) not in (None, 0):
-            high = _number(raw.get("intraday_high"), None)
-            close = _number(raw.get("close"), None)
-            if high and close is not None:
-                intraday_pullback = round((high - close) / high * 100.0, 2)
+        paths = raw.get("paths") if raw.get("data_status") == "ready" else None
+        first = next((p["start"] for p in paths or [] if p["first"]["below"]), None)
+        pair = next((p["start"] for p in paths or [] if p["both_below"]), None)
         missing: list[str] = []
+        if not paths:
+            missing.append("paths")
+        if close_pullback is None:
+            missing.append("close_pullback_pct")
         if intraday_distance is None:
             missing.append("intraday_distance_pct")
         if intraday_pullback is None:
             missing.append("intraday_pullback_pct")
         if close_distance is None:
             missing.append("close_distance_pct")
-        status = str(raw.get("data_status", "ready" if not missing or close_distance is not None else "pending"))
+        status = "ready" if paths else "pending"
         rows.append({
             "trade_date": trade_date,
             "code": code,
@@ -905,14 +915,17 @@ def build_anomaly_space_rows(candidate_rows: Sequence[Mapping[str, Any]], trade_
             "raw_deviation_10d_pct": _number(raw.get("dev_10d"), None),
             "raw_deviation_30d_pct": _number(raw.get("dev_30d"), None),
             "trigger_line_headroom_pct": _number(raw.get("t1_trigger_headroom_pct", raw.get("t1_pct")), None),
-            "triggered_10d": triggered_10d,
-            "triggered_30d": triggered_30d,
+            "triggered_10d": raw.get("triggered_10d"),
+            "triggered_30d": raw.get("triggered_30d"),
+            "paths": paths or [],
+            "limit_pct": raw.get("limit_pct") if paths else None,
+            "first_start": first, "pair_start": pair,
             "distance": {"intraday_pct": intraday_distance, "close_pct": close_distance},
             "pullback": {"intraday_pct": intraday_pullback, "close_pct": close_pullback},
             "status": status,
             "missing": sorted(set(missing)),
-            "first_board_untriggered": status == "ready" and lianban == 1 and not (triggered_10d or triggered_30d),
-            "two_board_untriggered": status == "ready" and lianban == 2 and not (triggered_10d or triggered_30d),
+            "first_board_untriggered": first is not None,
+            "two_board_untriggered": pair is not None,
             "evidence": [item for item in (str(raw.get("evidence", "")),) if item],
         })
     return {
@@ -922,9 +935,9 @@ def build_anomaly_space_rows(candidate_rows: Sequence[Mapping[str, Any]], trade_
         "reason": "" if rows else "anomaly_sample_missing",
         "rows": rows,
         "groups": {
-            "space_release": rows,
-            "first_board_untriggered": [row for row in rows if row["first_board_untriggered"]],
-            "two_board_untriggered": [row for row in rows if row["two_board_untriggered"]],
+            "space_release": [{"code": row["code"]} for row in rows if row["paths"]],
+            "first_board_untriggered": [{"code": row["code"]} for row in rows if row["first_board_untriggered"]],
+            "two_board_untriggered": [{"code": row["code"]} for row in rows if row["two_board_untriggered"]],
         },
     }
 
@@ -950,103 +963,83 @@ def load_anomaly_space_readonly(
 ) -> dict[str, Any]:
     """Read daily bars and benchmark closes without initializing DuckDB."""
     path = Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+    if not candidate_rows:
+        return build_anomaly_space_rows([], trade_date)
     if not trade_date or not path.is_file():
         rows = _pending_anomaly_candidates(candidate_rows, "history_snapshot_missing")
         return build_anomaly_space_rows(rows, trade_date) | {"reason": "history_snapshot_missing"}
     try:
-        import numpy as np
         import duckdb
-        from src.anomaly_monitor import compute_stock_anomaly_metrics
+        from src.anomaly_projection import project_space
+    except ImportError:
+        return build_anomaly_space_rows(_pending_anomaly_candidates(candidate_rows, "依赖缺失"), trade_date)
+    try:
         conn = duckdb.connect(str(path), read_only=True)
-    except Exception:
+    except duckdb.Error:
         rows = _pending_anomaly_candidates(candidate_rows, "history_snapshot_unavailable")
         return build_anomaly_space_rows(rows, trade_date) | {"reason": "history_snapshot_unavailable"}
     measured: list[dict[str, Any]] = []
     try:
-        tables = {str(row[0]) for row in conn.execute(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+        columns = {row[0] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = 'daily_bars'"
         ).fetchall()}
-        if not {"daily_bars", "index_daily_bars"}.issubset(tables):
-            rows = _pending_anomaly_candidates(candidate_rows, "anomaly_source_missing")
-            return build_anomaly_space_rows(rows, trade_date) | {"reason": "anomaly_source_missing"}
-        bar_columns = {
-            str(row[0]) for row in conn.execute(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = 'main' AND table_name = 'daily_bars'"
-            ).fetchall()
-        }
-        high_expr = "high" if "high" in bar_columns else "NULL::DOUBLE"
-        for candidate in candidate_rows:
-            raw_code = str(candidate.get("code", "")).strip()
-            code = raw_code.zfill(6) if raw_code else ""
-            benchmark_rule = get_benchmark_for_code(code) if code else None
-            benchmark = benchmark_rule[0] if benchmark_rule else ""
-            standard_limit_pct = benchmark_rule[2] if benchmark_rule else None
-            if not code or not benchmark or standard_limit_pct is None:
-                measured.append({**dict(candidate), "data_status": "pending", "evidence": "benchmark_unavailable"})
-                continue
-            bars = conn.execute(
-                f"SELECT trade_date, close, {high_expr} AS high, preclose, pct_chg "
-                "FROM daily_bars WHERE code = ? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 32",
-                [code, trade_date],
-            ).fetchall()
-            index_rows = conn.execute(
-                "SELECT trade_date, close FROM index_daily_bars WHERE index_code = ? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 32",
-                [benchmark, trade_date],
-            ).fetchall()
-            index_map = {str(row[0]): float(row[1]) for row in index_rows if row[1] is not None}
-            aligned = [row for row in reversed(bars) if str(row[0]) in index_map and row[1] is not None]
-            if len(aligned) < 2 or str(aligned[-1][0]) != str(trade_date):
-                measured.append({
-                    **dict(candidate),
-                    "data_status": "pending",
-                    "evidence": f"目标日 {trade_date} 日线或基准缺失",
-                })
-                continue
-            dates = [str(row[0]) for row in aligned]
-            closes = np.asarray([float(row[1]) for row in aligned], dtype=float)
-            highs = np.asarray([float(row[2]) if row[2] is not None else np.nan for row in aligned], dtype=float)
-            precloses = np.asarray([float(row[3]) if row[3] is not None else np.nan for row in aligned], dtype=float)
-            pct_chgs = np.asarray([float(row[4]) if row[4] is not None else np.nan for row in aligned], dtype=float)
-            index_closes = np.asarray([index_map[day] for day in dates], dtype=float)
-            candidate_limit = _number(candidate.get("limit_pct"), None)
-            effective_limit = candidate_limit if candidate_limit not in (None, 0) else standard_limit_pct
-            metrics = compute_stock_anomaly_metrics(
-                dates=dates, closes=closes, precloses=precloses, pct_chgs=pct_chgs,
-                index_closes=index_closes,
-                limit_pct=effective_limit,
-            )
-            if not metrics:
-                measured.append({
-                    **dict(candidate),
-                    "data_status": "pending",
-                    "evidence": f"目标日 {trade_date} 样本不足或指标不可核",
-                })
-                continue
-            high = float(highs[-1]) if np.isfinite(highs[-1]) and highs[-1] > 0 else None
-            close = float(closes[-1]) if np.isfinite(closes[-1]) else None
-            trigger_price = _number(metrics.get("t1_price"), None)
-            intraday_distance = (
-                round((trigger_price - high) / high * 100.0, 2)
-                if trigger_price is not None and high is not None else None
-            )
-            close_pullback = (
-                round((high - close) / high * 100.0, 2)
-                if high is not None and close is not None else None
-            )
-            measured.append({
-                **dict(candidate),
-                **metrics,
-                "close_distance_pct": metrics.get("t1_pct"),
-                "intraday_distance_pct": intraday_distance,
-                "close_pullback_pct": close_pullback,
-                "t1_trigger_headroom_pct": metrics.get("t1_pct"),
-                "data_status": "ready",
-                "evidence": f"{benchmark} 对照，日线最高/收盘，样本截至 {trade_date}；盘中分时回落待核",
-            })
-    except Exception:
+        optional = ", ".join(col if col in columns else "NULL" for col in ("high", "tradestatus", "is_st"))
+        codes = [str(row.get("code") or "").zfill(6) for row in candidate_rows]
+        benchmarks = sorted({_benchmark_index_for_code(code) for code in codes} - {""})
+        by_code: dict[str, list] = {}
+        by_index: dict[str, list] = {}
+        for code, day, close, ref, pct, high, traded, st in conn.execute(
+            f"SELECT code, trade_date, close, preclose, pct_chg, {optional} FROM daily_bars "
+            "WHERE code IN (SELECT unnest(?)) AND trade_date IN ("
+            "SELECT DISTINCT trade_date FROM daily_bars WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 45) "
+            "ORDER BY trade_date", [codes, trade_date],
+        ).fetchall():
+            by_code.setdefault(code, []).append((day, close, high, ref, pct, traded, st))
+        tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+        # Compare independent calendars so a shared omission cannot compress the window.
+        dates_sql = "SELECT trade_date FROM daily_bars"
+        if "index_daily_bars" in tables:
+            dates_sql += " UNION ALL SELECT trade_date FROM index_daily_bars"
+            for benchmark, day, close in conn.execute(
+                "SELECT index_code, trade_date, close FROM index_daily_bars "
+                "WHERE index_code IN (SELECT unnest(?)) AND trade_date <= ? "
+                "QUALIFY row_number() OVER (PARTITION BY index_code ORDER BY trade_date DESC) <= 31 "
+                "ORDER BY trade_date", [benchmarks, trade_date],
+            ).fetchall():
+                by_index.setdefault(benchmark, []).append((day, close))
+        if "hist_market_daily" in tables:
+            dates_sql += " UNION ALL SELECT trade_date FROM hist_market_daily"
+        calendar = [r[0] for r in conn.execute(
+            f"SELECT DISTINCT trade_date FROM ({dates_sql}) WHERE trade_date <= ? "
+            "ORDER BY trade_date DESC LIMIT 31", [trade_date],
+        ).fetchall()][::-1]
+        for benchmark in benchmarks:
+            levels = dict(by_index.get(benchmark, []))
+            by_index[benchmark] = [(day, levels.get(day)) for day in calendar]
+        minutes: dict[str, list] = {}
+        if "bars_5m" in tables:
+            for code, end, high, close in conn.execute(
+                "SELECT code, bar_time, high, close FROM bars_5m WHERE trade_date = ? "
+                "AND code IN (SELECT unnest(?)) ORDER BY bar_time", [trade_date, codes + benchmarks],
+            ).fetchall():
+                minutes.setdefault(code, []).append((end, high, close))
+    except duckdb.Error:
         rows = _pending_anomaly_candidates(candidate_rows, "anomaly_snapshot_unavailable")
         return build_anomaly_space_rows(rows, trade_date) | {"reason": "anomaly_snapshot_unavailable"}
     finally:
         conn.close()
+    for candidate, code in zip(candidate_rows, codes):
+        rule = get_benchmark_for_code(code) or ("", "缺适用基准", None)
+        bars = by_code.get(code, [])
+        limit = None
+        if (bars and all(b[-1] == 0 for b in bars if b[-2] == 1) and "ST" not in str(candidate.get("name", "")).upper()
+                and candidate.get("is_st", 0) == 0
+                and (candidate.get("limit_pct") is None or _number(candidate["limit_pct"], None) == rule[2])):
+            limit = rule[2]
+        projection = project_space(
+            [row[:-1] for row in bars[-31:]], by_index.get(rule[0], []), trade_date, limit,
+            minutes=minutes.get(code), index_minutes=minutes.get(rule[0]),
+        )
+        measured.append({**candidate, **projection, "evidence": f"{rule[1]} · {projection['evidence']}"})
     return build_anomaly_space_rows(measured, trade_date)
