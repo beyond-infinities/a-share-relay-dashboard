@@ -1,4 +1,4 @@
-"""Opening snapshot and advisory review/test scope. Never supply acceptance evidence."""
+"""Opening snapshot, advisory previews and independently computed delivery scope."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import uuid
 from argparse import Namespace
 
 from scripts import agent_coordination as desk
+from scripts import harness_test_evidence as evidence
+from scripts import harness_test_plan as plans
 from scripts import harness_review as review
 from scripts import harness_validation as validation
 from scripts import harness_worktrees as trees
@@ -50,6 +52,11 @@ def prepare(args, binding, save_reserved):
     desk.run(Namespace(command="check", expect=args.expect, role="engineer", paths=paths))
     binding.pop("pendingPlan", None)
     opening = dict(manifest, task=binding["taskId"], registration=args.expect)
+    if manifest["files"] and not manifest["index"]:
+        public = desk.digest(desk.encode(trees.public_files()))
+        env = evidence.approved_opening(manifest, public, validation.progress())
+        if env:
+            opening["approvedEnvironment"] = env
     binding.update(opening=opening, openingCandidate=desk.digest(desk.encode(opening)))
 
 
@@ -96,6 +103,19 @@ def impact(snapshot, binding, journal):
         return result
 
 
+def delivery_plan(snapshot, delta, binding, *, force=False, team=False):
+    files = trees.public_files()
+    public = desk.digest(desk.encode(files))
+    desk.require(snapshot.get("public", public) == public, "reviewed sources changed")
+    env = evidence.environment()
+    trusted = bool(env and binding.get("opening", {}).get("approvedEnvironment") == env)
+    plan = plans.required(snapshot, delta, files, force=force, team=team, trusted_opening=trusted)
+    if not env:
+        plan = plans.full("unknown_environment", plan["frontend"])
+    snapshot.update(public=public, environment=env, plan=plan)
+    return plan
+
+
 def select_tests(paths):
     """Return trusted project test paths. An empty tuple requests the complete suite."""
     chosen = set()
@@ -135,15 +155,26 @@ def _run_preview(args, snapshot, delta):
         return dict(result="unchanged", requestId=args.id, ticket=args.ticket, candidate=snapshot["candidate"],
                     suite="none", tests=(), passed=0, submitted=False, next="continue_in_session")
     history_changed = delta.get("requiresHistoryReview", False)
-    tests = () if history_changed else select_tests(focus or paths)
-    public = desk.digest(desk.encode(trees.public_files()))
+    files = trees.public_files()
+    public = desk.digest(desk.encode(files))
+    plan = plans.full("uncertain_baseline") if history_changed else plans.select(paths, files)
+    tests = tuple(plan["tests"])
+    if not history_changed and (focus or plan["reason"] in ("critical", "uncovered_module", "missing_test")):
+        # Fast developer feedback only. The delivery plan never consults --focus.
+        tests = select_tests(focus or paths)
+    env = evidence.environment()
     run_id = uuid.uuid4().hex
     folder = desk.file("preview-" + run_id)
     desk.check_location(folder, desk.write_config())
     folder.mkdir()
     start = time.monotonic()
+    evidence.clear()
     try:
-        passed = validation.run_tests(folder, tests)
+        if not tests and args.jobs > 1:
+            from scripts import harness_parallel
+            passed = harness_parallel.run(folder, args.jobs, dict(snapshot, public=public))
+        else:
+            passed = validation.run_tests(folder, tests)
     except (OSError, ValueError, desk.Denied, subprocess.SubprocessError):
         raise desk.Denied(f"preview failed, inspect local run {run_id}") from None
     current = review.candidate(args.expect, snapshot["manifest"]["task"])
@@ -154,9 +185,12 @@ def _run_preview(args, snapshot, delta):
     stamp = dict(taskId=snapshot["manifest"]["task"], requestId=args.id, revision=args.expect,
                  ticket=args.ticket, runId=run_id, candidate=current["candidate"], passed=passed, public=public)
     desk.save(f"preview-{run_id}/receipt.json", desk.encode(stamp))
+    if tests and list(tests) == plan["tests"] and env and env == evidence.environment():
+        evidence.remember(stamp, plan, env)
     return dict(result="previewed", requestId=args.id, ticket=args.ticket, candidate=current["candidate"],
                 runId=run_id, passed=passed, elapsedMs=int((time.monotonic() - start) * 1000),
                 suite="targeted" if tests else "full", tests=tests, submitted=False,
+                risk=plan["risk"], reason="focus" if focus else plan["reason"],
                 requiresHistoryReview=history_changed, next="continue_in_session")
 
 
@@ -177,5 +211,6 @@ def check_review(args, snapshot):
                      revision=args.expect, ticket=args.ticket, runId=run, candidate=args.candidate,
                      passed=stamp["passed"], public=public)), "preview receipt changed")
     snapshot["public"] = public
+    snapshot["previewReceipt"] = stamp
     return dict(preview=run, reviewer=args.reviewer.strip(), evidence=args.evidence.strip(),
                 candidate=args.candidate)

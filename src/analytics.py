@@ -150,8 +150,8 @@ def compute_tier_promotions(prev_zt_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def compute_emotion_score_and_phase(metrics: dict[str, Any]) -> tuple[float, str]:
-    """Compute a 0-100 composite short-term relay emotion score and cycle phase label."""
+def emotion_score_components(metrics: Mapping[str, Any]) -> dict[str, float]:
+    """Weighted points before rounding, in the original order of addition."""
     max_height = float(metrics.get("max_height") or 0)
     zt_count = float(metrics.get("zt_count") or 0)
     dt_count = float(metrics.get("dt_count") or 0)
@@ -172,14 +172,16 @@ def compute_emotion_score_and_phase(metrics: dict[str, Any]) -> tuple[float, str
     promo_score = _clamp(effective_promo / 60.0 * 100.0)
     seal_score = _clamp(100.0 - zb_rate * 1.5)
 
-    score = round(
-        0.25 * height_score
-        + 0.20 * breadth_score
-        + 0.25 * premium_score
-        + 0.15 * promo_score
-        + 0.15 * seal_score,
-        1,
-    )
+    return dict(height=0.25 * height_score, breadth=0.20 * breadth_score,
+                premium=0.25 * premium_score, promotion=0.15 * promo_score,
+                seal=0.15 * seal_score)
+
+
+def compute_emotion_score_and_phase(metrics: dict[str, Any]) -> tuple[float, str]:
+    """Compute a 0-100 composite short-term relay emotion score and cycle phase label."""
+    parts = emotion_score_components(metrics)
+    score = round(parts["height"] + parts["breadth"] + parts["premium"]
+                  + parts["promotion"] + parts["seal"], 1)
 
     if score < 22:
         phase = "冰点期"

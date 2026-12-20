@@ -50,7 +50,7 @@ export default function App() {
       openStock(null);
       report("");
       const next = currentAnchor();
-      if (next !== anchor) void workspace("usage-view", {page:next.slice(1)}).catch(()=>{});
+      if (next !== anchor && next !== "#handbook") void workspace("usage-view", {page:next.slice(1)}).catch(()=>{});
       setAnchor(next);
     }
     window.addEventListener("hashchange", navigate);

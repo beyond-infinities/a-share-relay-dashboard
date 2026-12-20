@@ -23,6 +23,7 @@ from src.analytics import build_broken_high_boards, enrich_zt_pool, prepare_prev
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.common.stock_codes import get_benchmark_for_code
 from src.cycle_evidence import cycle_axes
+from src.cycle_comparison import compare_sources, SUMMARY_FIELDS, POOLS
 from src.relay_market_sample import _previous_candidate
 from src.storage.sqlite_market import _split_attribution_topics, effective_source_status
 
@@ -446,9 +447,12 @@ def _read_only_frame(
     trade_date: str,
 ) -> pd.DataFrame:
     """Read one date-bound table without creating or migrating the local database."""
+    # pandas.read_sql_query rolls back the caller's entire SQLite transaction
+    # when an optional table is absent. Keep the original snapshot until close.
     try:
-        return pd.read_sql_query(query, conn, params=(trade_date,))
-    except (pd.errors.DatabaseError, sqlite3.Error):
+        cursor = conn.execute(query, (trade_date,))
+        return pd.DataFrame.from_records(cursor.fetchall(), columns=[c[0] for c in cursor.description])
+    except sqlite3.Error:
         return pd.DataFrame()
 
 
@@ -526,6 +530,18 @@ def load_day_data_readonly(
                 trade_date,
             ),
         }
+        # Keep both days in this snapshot. Only request public metrics and member codes.
+        previous = _previous_candidate(trade_date)
+        if previous and summary:
+            fields = ", ".join(k for k in SUMMARY_FIELDS if k in summary)
+            prior = conn.execute(f"SELECT {fields} FROM daily_summary WHERE trade_date = ?",
+                                 (previous,)).fetchone()
+            if prior:
+                data["comparison_prior"] = dict(summary=dict(prior), **{
+                    key + "_pool": _read_only_frame(
+                        conn, f"SELECT code FROM {key}_pool WHERE trade_date = ?", previous
+                    ) for key in POOLS
+                })
     finally:
         conn.close()
 
@@ -891,15 +907,18 @@ def snapshot_cycle(data: Mapping[str, Any] | None, trade_date: str, themes: list
     """Use one SQLite snapshot for both the selected session and its comparison series."""
     summary = (data or {}).get("summary") or {}
     rows = []
-    if summary.get("trade_date") == trade_date:
+    if trade_date and summary.get("trade_date") == trade_date:
         rows = _json_value(_frame(data.get("cycle_history")).to_dict(orient="records"))
         display = prepare_prev_lianban_display(summary, data.get("prev_zt_pool"))
         rows.append({"trade_date": trade_date, **_summary(display)})
     def records(key):
         return _json_value(_frame((data or {}).get(key)).to_dict(orient="records"))
 
-    return _observed(rows, trade_date, themes, history_db_path, "daily_summary",
-                     records("prior_topics"), records("prev_zt_pool"))
+    result = _observed(rows, trade_date, themes, history_db_path, "daily_summary",
+                       records("prior_topics"), records("prev_zt_pool"))
+    if rows:
+        result["comparison"] = compare_sources(trade_date, display, data, history_db_path)
+    return result
 
 
 def load_cycle_observation_readonly(

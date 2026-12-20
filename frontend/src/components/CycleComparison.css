@@ -1,0 +1,28 @@
+.cycle-comparison {
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.cycle-comparison summary { color: var(--blue); }
+.cycle-comparison[data-conflict=true] > summary { color: #92480b; }
+.cycle-comparison summary::before { content: "＋"; margin-right: 5px; }
+.cycle-comparison[open] > summary::before, .pool-comparison[open] > summary::before { content: "−"; }
+.cycle-comparison p { margin: 4px 0; }
+.cycle-comparison h4 { font-size: 14px; margin: 16px 0 6px; }
+.cycle-sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.cycle-sources > div { padding: 10px 12px; background: #f3f7fe; border-radius: 8px; }
+.cycle-sources > div + div { background: #f3f6f8; }
+.cycle-sources p { font-weight: 600; }
+.cycle-factors { display: grid; grid-template-columns: 1.35fr 1fr 1fr; margin-bottom: 6px; }
+.cycle-factors div { display: contents; }
+.cycle-factors :is(span,strong) { text-align: right; padding: 4px; border-bottom: 1px solid var(--line); }
+.cycle-factors :is(span,strong):first-child { text-align: left; }
+.cycle-pools { margin: 12px 0; }
+.pool-comparison { padding: 6px 0; }
+.pool-comparison p { padding-left: 14px; }

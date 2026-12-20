@@ -129,15 +129,30 @@ def test_journal_private_actions_are_lazy_and_separate_from_market_reads():
     assert "journal" not in (src / "api/client.ts").read_text(encoding="utf-8")
 
 
+def test_cycle_comparison_is_bound_to_selected_day_and_both_pages_use_the_panel():
+    src = ROOT / "frontend/src"
+    for module in ("App.tsx", "components/EmotionPage.tsx"):
+        assert "<CycleObservationPanel" in (src / module).read_text(encoding="utf-8")
+    panel = (src / "components/CycleObservationPanel.tsx").read_text(encoding="utf-8")
+    assert "comparison?.as_of === observation.trade_date" in panel
+    view = (src / "components/CycleComparison.tsx").read_text(encoding="utf-8")
+    assert "fetch(" not in view and "workspace(" not in view and "dangerouslySetInnerHTML" not in view
+    assert all(key in view for key in ("contributions", "history_only", "snapshot_only", "excluded_st", "unknown"))
+
+
 def test_workspace_pages_share_private_transport_and_leave_home_readonly():
     src = ROOT / "frontend/src"
     nav = (src / "components/WorkspaceNav.tsx").read_text(encoding="utf-8")
     transport = (src / "api/workspace.ts").read_text(encoding="utf-8")
     assert all(token in transport for token in ("same-origin", "no-store", "X-Relay-Workspace", "body.kind !== action"))
-    for name in ("ThemeLibrary", "TradesPage", "StrategyPage", "SyncPage", "SettingsPage"):
+    for name in ("ThemeLibrary", "TradesPage", "StrategyPage", "SyncPage", "SettingsPage", "HandbookPage"):
         assert f'import("./{name}")' in nav
         page = (src / f"components/{name}.tsx").read_text(encoding="utf-8")
         assert "workspace" in page and "fetch(" not in page
+    handbook = (src / "components/HandbookPage.tsx").read_text(encoding="utf-8")
+    assert '<details' in handbook and 'aria-pressed' in handbook and '"handbook", undefined' in handbook
+    assert 'next !== "#handbook"' in (src / "App.tsx").read_text(encoding="utf-8")
+    assert all(name not in handbook for name in ("dangerouslySetInnerHTML", "localStorage", "console.", ".local.md"))
     correction = (src / "components/Correction.tsx").read_text(encoding="utf-8")
     assert "revision:match.revision" in correction and "r.date!==date" in correction
     assert "workspace" not in (src / "api/client.ts").read_text(encoding="utf-8")

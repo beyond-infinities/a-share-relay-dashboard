@@ -115,8 +115,8 @@ print(results)
 1. The writer records the review source, remaining evidence gaps and up to three highest-impact findings (`blocker` → `major` → `minor`). Keep incomplete reviews pending.
 2. Verify each reported finding against actual code (discard false positives explicitly).
 3. Fix all verified `blocker` and `major` items (confirming first if any fix alters contracts or user-facing scope).
-4. Re-run syntax checks (`py_compile`) and the full offline test suite:
+4. Re-run syntax checks (`py_compile`) and satisfy the [required verification plan](../../../docs/REQUESTS.md#test-scope). For a full run outside the controller, use the following command.
    ```powershell
    & '.\.venv\Scripts\python.exe' -m pytest -v
    ```
-   Confirm **0 errors, 0 warnings** before committing.
+   Confirm **0 errors, 0 warnings** in the required scope. Record partial coverage accurately.

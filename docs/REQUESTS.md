@@ -48,7 +48,7 @@
 
 1. 用 `python -B -m scripts.harness_orchestrator overview --brief` 查询登记和下一步。`audited=false` 表示尚未核对候选。遇到 `inspect_candidate` 或需要定位差异时使用完整 `overview`。按编号读取原文和标准。没有开放单时返回 `idle`。有多条 ready 时按用户已排好的顺序处理，没有顺序时不擅自决定。
 2. 沿用下方提报和评审命令。用户明确授权本轮排期和独立复核通过后关单时，使用 `confirm engineer` 并同时传入 `--by-user --delegate-review`、登记版本和票据，记录依据。旧单、改方案与用户退回不继承这项委托。产品口径仍按原规则确认。
-3. 控制器写操作都带 `--id ID --expect REVISION --ticket TICKET`，每步用最新回执。已登记主写优先用 `begin --paths FILE...` 一次完成本轮工程登记、首批写前检查和领取。显式列出首批全部目标，从返回值更新 revision 和 ticket。后续各批沿用写前检查。已独立登记的任务仍可用 `start`。开发中用 `preview` 快速自测，需要复核时用 `preview --for-review` 一并查看增量。仅查询范围时用 `impact`。差异稳定后执行一次 `validate [--note TEXT]`，让本地进程完成编译、配置、差异检查、全量离线测试和送验。需要亲验时加 `--manual`。等待进程退出，期间可并行安排同一候选的只读复核。中途需要定位时用 `progress [--id ID]`。已有其他验证证据的流程仍可用 `verify --note TEXT` 记录范围、验证路径和缺项。
+3. 控制器写操作都带 `--id ID --expect REVISION --ticket TICKET`，每步用最新回执。已登记主写优先用 `begin --paths FILE...` 一次完成本轮工程登记、首批写前检查和领取。显式列出首批全部目标，从返回值更新 revision 和 ticket。后续各批沿用写前检查。已独立登记的任务仍可用 `start`。开发中用 `preview` 快速自测，需要复核时用 `preview --for-review` 一并查看增量。仅查询范围时用 `impact`。差异稳定后执行一次 `validate [--note TEXT]`，让本地进程完成编译、配置、差异检查、[按风险选测](#test-scope)和送验。需要亲验时加 `--manual`。等待进程退出，期间可并行安排同一候选的只读复核。中途需要定位时用 `progress [--id ID]`。已有其他验证证据的流程仍可用 `verify --note TEXT` 记录范围、验证路径和缺项。
 4. `independent_review` 表示需要实际复核。主写核对只读复核者检查的差异和候选标识。若仍在 active，发现问题直接修正并重做预检、补审，同版通过后可执行下文的 `validate --finish`。若已在 verify，发现阻塞用 `rework --note TEXT` 记录原因，修复后重新送验。复核通过后用 `finish --candidate HASH --reviewer NAME --evidence TEXT --review-result passed` 留证关单。`validate` 的测试结果自动取自送验回执，传统 `verify` 还需据实提供 `--tests TEXT --test-result passed`。
 5. `user_verdict` 表示需要用户验收。已有用户 accepted 回执时主写用 `finish` 关闭。用户直接向主写明确通过时沿用下方 `reply done --by-user`，再用 `finish` 核对运行账本。用户退回则用 `rework`。
 6. 任何中断先查完整概览，核对原单与最新票据。`recover_start / recover_verify / recover_close` 分别对应原 `start / verify / finish` 的缺步。若进度停在送验但回执已写入，核对后只补缺步，不重做已保存的验收。若显示 `check_workspace`、`inspect_damage` 或 `manual_recovery`，先核对实际差异及记录。关单后重新查询概览。下一项的开发仍由当前会话执行。
@@ -65,12 +65,28 @@
 4. 主写确认本轮可以集成时执行 `collect --round ROUND`。没有 watch 时只在交回齐备后检查一次。已经通过的轮次复用检查结果并重验文件。集成后有后继任务就返回新的 round 和 assignments，按新轮次分配。迟到的旧轮次不能推进新任务。没有交回文件的旧流程继续使用 `check` 和 `integrate`。
 5. `complete` 只表示集成完成。按下节预检、独立复核和全量验证。中断时先看 `overview --brief` 和最新登记、票据，遇到 recover_start 用 `start` 恢复并读取新 revision 和 ticket。再看工作树 `status`。已领取但未排队用 `plan`，已排队或创建后未确认用 `open` 核对同一轮。文件缺损时保留现场，尚未集成可用 `stop` 后重新规划。
 
+<a id="test-scope"></a>
+### 自动分级测试
+
+目标是让局部需求快速取得可信的结果，让改动公共底座、影响难以确定或准备发布时仍有完整回归。由本地控制器计算测试范围，开发任务的协作分级独立保留。用 `impact` 阅读当前送验计划，输出 `plan.risk`、选择原因、测试文件与前端构建要求。开发预检可指定 `--focus`，送验始终另算范围。
+
+| 测试范围 | 典型改动 | 本地检查 |
+| --- | --- | --- |
+| L0 | 使用指南、前端样式 | 文档契约或前端结构，涉及前端时执行离线构建 |
+| L1 | 局部 Python 模块 | 同名及引用该模块的测试 |
+| L2 | 跨模块、页面及其接口 | 递归查找调用方和测试，补契约与相应前端或导航检查 |
+| L3 | 核心计算、存储、公共底座、Harness、工作树集成、发布、影响不明 | 全量离线回归 |
+
+连续开发时，开工前仍有改动，只有上一轮已验证并关单且版本、公开内容、环境和改动清单一致，才按本轮差异计算覆盖。其余情况下纳入未提交改动。缺可靠基线、存在删除或无法匹配测试时扩大到全量。已有暂存内容或索引变动也按全量处理。
+
+预检、复核、送验沿用同一候选。只复用本轮最近一次有完整证明的匹配选测，仍需独立复核。预检后修改代码或依赖文件要重新取证。测试进程环境变化、缺日志、覆盖范围不一致均重新跑所需测试。报告实际选测数量及复用来源。正式发布前用 `validate --release` 强制重新全量，连续开发也可在最后一单加 `--full`。已关单的发布候选按发布流程在仓库根目录运行全量。
+
 ### 减少模型等待
 
 - 收尾文件为 `.harness-return`，内容为 round、任务 id、按 assignment.paths 顺序的文件 SHA-256 小写十六进制值。用单个空格连接，ASCII 编码，无 BOM 和末尾换行。仅写入自己的工作树。已获交回授权时，在指定工作树根目录把 `assignment.returnArgs` 原样作为参数数组传给项目 Python。独立脚本只读取清单文件，独占创建交回文件，成功即停笔。已有交回、脚本未分配或需修正时由主写核实，按原格式处理。等候超时先看 status，原轮尚未消费时可接续等待。检查失败或中断后保留现场，核实原因及修正后的文件和交回摘要后由主写显式 check。集成前仍须查看实际差异。
-- 已委托独立复核的任务可在开工时启用 `--review-first`。执行 `preview --for-review [--focus 已改测试文件...]`，用同一候选返回的范围、运行号和选测结果安排一次独立复核。注明选测缺项和历史核查要求。若没有变化且缺本轮预检凭据，显式加 `--refresh`。复核发现问题后先修正、重新预检并补审。
+- 已委托独立复核的任务可在开工时启用 `--review-first`。执行 `preview --for-review [--focus 已改测试文件...] [--jobs 4]`，用同一候选返回的范围、运行号和选测结果安排一次独立复核。注明选测缺项和历史核查要求。若没有变化且缺本轮预检凭据，显式加 `--refresh`。复核发现问题后先修正、重新预检并补审。
 - 同版独立复核通过后运行 `validate --finish --preview-run RUN --candidate HASH --reviewer NAME --review-result passed --evidence NOTE --jobs 4`。一次传入真实复核记录即可。验证失败不送验，用户要求亲验时加 `--manual`，退回后重新送验仍需用户裁决。中断时以最新回执为准，已写 verify 时只补缺失的状态和 `finish`，不用再跑全量。
-- jobs 默认 1。2 到 4 用于能按目录和进程隔离的离线全量回归。每份分片在本地独立副本中运行，日志在本次 validation 目录的 part-N 下，shards.json 汇总各片耗时和通过数。异常按日志排查，不跳过分片。
+- 预检和送验的 jobs 默认 1。选测直接运行对应测试文件。2 到 4 用于能按目录和进程隔离的离线全量回归。每份分片在本地独立副本中运行，日志在本次 validation 目录的 part-N 下，shards.json 汇总各片耗时和通过数。异常按日志排查，不跳过分片。
 
 - 默认让本地命令运行到退出，直接取本次结果与 eventId。无需模型在检查期间反复查询。中途接续时，可在当前会话用 `event --id ID --expect REVISION --after EVENT_ID --wait 300` 等待下一条结果。首次没有游标时省略 `--after`。每单只保留最近一条，旧状态不能充当验收记录。
 - `completed` 按 next 继续。预检完成仍在 active。正式送验后，`independent_review` 只安排一次实际独立复核，`decision` 按要求等待用户亲验。`failed`、`stale`、`unavailable`、超时或进程意外退出，先核对概览和回执，避免重跑已完成的任务。关闭会话后不会自行唤醒或发消息。

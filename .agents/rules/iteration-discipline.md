@@ -23,7 +23,7 @@ Before running local commands, inspecting local databases, or running Git operat
 
 To prevent context compression degradation or context-window overflow during large iterations:
 
-1. **Plan-Time Workload Assessment & Session Splitting**: Whenever planning a major feature, refactor, or multi-phase upgrade, estimate the number of core files, approximate diff scope, and verification layers upfront, and **explicitly recommend how to split the work across independent sessions** (comfort zone: 1 clear stage/sub-goal per session, roughly ≤ 10–15 core files, ending at a clean `pytest -v` green checkpoint).
+1. **Plan-Time Workload Assessment & Session Splitting**: Whenever planning a major feature, refactor, or multi-phase upgrade, estimate the number of core files, approximate diff scope, and verification layers upfront, and **explicitly recommend how to split the work across independent sessions** (comfort zone: 1 clear stage/sub-goal per session, roughly ≤ 10–15 core files, ending at a green check for the required test plan).
 2. **Natural Split Boundaries**: When a single phase spans both deep backend engine work and broad multi-page UI wiring / real-DB calibration, split into **Session A (core engine + schema/contracts + unit tests)** and **Session B (UI wiring + smoke/E2E tests + real-DB calibration + living docs)** rather than cramming everything into one conversation.
 3. **Never Chain a New Phase into a Heavy Session**: After completing a substantial phase or large refactor, wrap up verification, handoff/commit, and **start the next phase in a fresh independent session** instead of continuing in the same context.
 4. **Structured Cross-Session Handoff**: The engineer records the exact `HEAD`, remaining scope and verification checklist in gitignored `ENGINEERING.local.md`. The sync session owns `STATUS.local.md`.
@@ -45,11 +45,11 @@ To keep long-term project memory accurate without waiting for user reminders, pr
 
 ## 4. Verification Baseline Before Claiming Done
 
-- Run syntax check (`py_compile`) across modified files, check config resolution (`python -m src.config`), and run the full offline unit test suite from the repository root (`<REPO_ROOT>`):
+- Run syntax check (`py_compile`) across modified files, check config resolution (`python -m src.config`), and use the [risk-based verification plan](../../docs/REQUESTS.md#test-scope) from the main checkout. The engineering review tier is independent of test scope. The controller recomputes coverage at delivery. Use a fresh full suite for releases, integrated worktrees, critical changes and uncertain impact. Outside the controller, run the following full check when a required scope is unavailable or full coverage is due.
   ```powershell
   & '.\.venv\Scripts\python.exe' -m pytest -v
   ```
-- Every test must pass with **0 errors and 0 warnings** (including `tests/test_config.py` guardrails for `config.local.example.toml`, `.agents/rules/*.md` frontmatter, `.agents/skills/*/SKILL.md`, and `LICENSE`).
+- Every required test must pass with **0 errors and 0 warnings**. Full verification includes `tests/test_config.py` guardrails for `config.local.example.toml`, `.agents/rules/*.md` frontmatter, `.agents/skills/*/SKILL.md`, and `LICENSE`.
 - For financial/quantitative formulas (emotion score, FIFO PnL, dragon scores, severe-anomaly deviation), always perform a read-only spot-check against at least one real stock and trading day from the local DB before shipping. Record only the verification outcome in the engineering handoff.
 - Keep `pandas` pinned `<3.0.0` in `requirements.txt` to avoid dependency backtracking with Streamlit/AKShare, and ensure any new dependency is compatible with `GPL-3.0-or-later`.
 

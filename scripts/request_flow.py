@@ -104,7 +104,34 @@ def delegated(journal):
 
 
 def test_summary(stamp):
+    if "plan" in stamp:
+        plan = stamp["plan"]
+        source = f", reused preview {stamp['reusedFrom']}" if stamp["reusedFrom"] else ""
+        return (f"pytest {plan['risk']} {plan['suite']} {stamp['passed']} passed, 0 warnings "
+                f"(run {stamp['runId']}{source})")
     return f"pytest {stamp['passed']} passed, 0 warnings (run {stamp['runId']})"
+
+
+def _validation_fields(stamp):
+    legacy = {"runId", "candidate", "passed", "elapsedMs"}
+    if set(stamp) == legacy:
+        return True
+    if set(stamp) != legacy | {"plan", "reusedFrom", "verifiedState"}:
+        return False
+    plan, reused, state = stamp["plan"], stamp["reusedFrom"], stamp["verifiedState"]
+    if not isinstance(plan, dict) or set(plan) != {"risk", "reason", "suite", "tests", "frontend"}:
+        return False
+    tests = plan["tests"]
+    if not (type(plan["frontend"]) is bool and isinstance(tests, list)
+            and all(isinstance(p, str) and re.fullmatch(r"tests/test_[A-Za-z0-9_]+\.py", p) for p in tests)
+            and tests == sorted(set(tests)) and isinstance(plan["reason"], str)
+            and re.fullmatch("[a-z_]+", plan["reason"])
+            and (state is None or isinstance(state, str) and re.fullmatch("[0-9a-f]{64}", state))):
+        return False
+    if plan["suite"] == "full":
+        return plan["risk"] == "L3" and not tests and reused is None
+    return (plan["suite"] == "targeted" and plan["risk"] in ("L0", "L1", "L2") and bool(tests)
+            and (reused is None or valid_id(reused) and reused != stamp["runId"]))
 
 
 def replay(item, journal):
@@ -149,7 +176,7 @@ def replay(item, journal):
         if "validation" in entry:
             stamp = entry["validation"]
             check(stage == "verify" and isinstance(stamp, dict)
-                  and set(stamp) == {"runId", "candidate", "passed", "elapsedMs"}
+                  and _validation_fields(stamp)
                   and valid_id(stamp["runId"]) and "candidate" in entry
                   and stamp["candidate"] == entry["candidate"]
                   and type(stamp["passed"]) is int and stamp["passed"] > 0

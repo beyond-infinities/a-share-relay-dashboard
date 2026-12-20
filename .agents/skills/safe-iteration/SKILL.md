@@ -19,7 +19,7 @@ Keep the main conversation clean, sharp, and within a single verifiable checkpoi
 
 Before reading broad areas of the codebase:
 1. Estimate touched core files, approximate diff scope, and layers (`src/` engine, `src/storage/` schema, `ui/` pages, live-DB calibration, docs).
-2. **Single-session comfort budget**: **≤ 10–15 core files** ending at one clean `pytest -v` green checkpoint.
+2. **Single-session comfort budget**: **≤ 10–15 core files** ending at one green checkpoint for the required test scope.
 3. If the task crosses both deep backend engine changes and broad multi-page UI wiring / real-DB calibration, **split upfront** into:
    - **Session A**: core engine + schema/contracts + unit tests;
    - **Session B**: UI wiring + smoke/E2E tests + real-DB spot-check + living docs.
@@ -54,20 +54,20 @@ For call chains across > 3 files or multi-page UI states, delegate targeted expl
   ```powershell
   & '.\.venv\Scripts\python.exe' -m pytest tests/test_<target>.py -q --tb=short
   ```
-- Reserve full `& '.\.venv\Scripts\python.exe' -m pytest -v` for final sign-off after edits settle.
+- Use the [test scope policy](../../../docs/REQUESTS.md#test-scope) for sign-off. Request a fresh full suite for release.
 
 ## Stage 4 — Independent Reviewer Gate & Cross-Session Handoff
 
 1. **Prepare the candidate**: Include required updates to `docs/DATA_CONTRACTS.md` and living docs per `.agents/rules/iteration-discipline.md`. Identify all changed and new files in scope.
 2. **Independent Diff Review**: Apply [diff-review-workflow](../diff-review-workflow/SKILL.md) to the L2/L3 candidate using the current client's review path. The writer verifies findings and fixes confirmed blockers and major issues.
-3. **Full Verification**: Run `py_compile` on changed Python modules, `python -m src.config`, and full `pytest -v` (0 errors, 0 warnings). If files change after review, verify the affected behavior and obtain focused review of the delta, including any late documentation changes.
+3. **Verification** Run `py_compile` on changed Python modules, `python -m src.config`, and the required verification plan (0 errors, 0 warnings). Record the scope and any evidence reuse. If files change after review, verify the affected behavior and obtain focused review of the delta, including any late documentation changes.
 4. **Structured Handoff** (whenever pausing or handing off between split sessions, e.g. 3A → 3B):
    - The registered engineer checks `inbox` and `audit` under [the handoff rules](../../../docs/AI_COLLABORATION.md#roles), then records the checkpoint in gitignored `ENGINEERING.local.md`. Keep private data out of the engineering handoff.
      ```markdown
      ### Session Handoff (<Stage>, YYYY-MM-DD)
      - **HEAD**: `<commit-sha>` on `<branch>` (or working-tree status)
      - **Done**: <concise bullet list of completed modules & contracts>
-     - **Verified**: `pytest -v` (<N>/<N> passed, 0 warnings) + <real-DB spot-check if applicable>
+     - **Verified**: required suite and scope (<N> passed, 0 warnings) + <real-DB spot-check if applicable>
      - **Next Slice**: <exact next session scope & untouched files>
      - **Next Session Starter**: `核对用户指定的主写、ENGINEERING.local.md 和本地需求，接续 <Next Slice>`
      ```

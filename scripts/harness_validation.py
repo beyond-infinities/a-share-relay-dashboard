@@ -6,6 +6,7 @@ import json
 import os
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ import time
 import uuid
 
 from scripts import agent_coordination as desk
+from scripts import harness_test_evidence as evidence
+from scripts import harness_worktrees as trees
 
 
 RECORD = "harness-validation.json"
@@ -26,8 +29,11 @@ def _read():
     except FileNotFoundError:
         return None
     obj = desk.parse(raw, ("requestId", "runId", "candidate", "stage", "status"))
-    desk.require(set(obj) == {"version", "requestId", "runId", "candidate", "stage", "status",
-                              "elapsedMs", "passed", "stageMs"} and raw == desk.encode(obj)
+    fields = {"version", "requestId", "runId", "candidate", "stage", "status", "elapsedMs", "passed", "stageMs"}
+    scoped = set(obj) == fields | {"plan", "reusedFrom"} and desk.flow._validation_fields(
+        dict(runId=obj["runId"], candidate=obj["candidate"], elapsedMs=obj["elapsedMs"], passed=obj["passed"],
+             plan=obj["plan"], reusedFrom=obj["reusedFrom"], verifiedState=None))
+    desk.require((set(obj) == fields or scoped) and raw == desk.encode(obj)
                  and desk.flow.valid_id(obj["runId"]) and desk.flow.valid_id(obj["requestId"])
                  and re.fullmatch("[0-9a-f]{64}", obj["candidate"]) and obj["stage"] in STAGES
                  and obj["status"] in ("running", "failed", "verified")
@@ -80,10 +86,7 @@ def progress(key=None):
 
 
 def _python(*args, output=subprocess.DEVNULL, timeout=60):
-    env = os.environ.copy()
-    for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "CODEX_THREAD_ID", "RELAY_AGENT_SESSION"):
-        env.pop(name, None)
-    env["COLUMNS"] = "100"
+    env = evidence.child_environment()
     subprocess.run([sys.executable, "-B", "-m", *args], cwd=desk.ROOT, env=env,
                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                    timeout=timeout, check=True)
@@ -103,9 +106,18 @@ def _step(stage, folder, paths):
         return run_tests(folder)
 
 
+def _build_frontend(folder):
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    desk.require(npm, "local npm required for frontend validation")
+    with (folder / "frontend.log").open("xb") as log:
+        subprocess.run([npm, "--offline", "--prefix", "frontend", "run", "build"], cwd=desk.ROOT,
+                       env=evidence.child_environment(), stdin=subprocess.DEVNULL, stdout=log,
+                       stderr=subprocess.STDOUT, timeout=180, check=True)
+
+
 def run_tests(folder, tests=()):
     with tempfile.TemporaryDirectory(dir=folder) as scratch, (folder / "pytest.log").open("x+b") as log:
-        _python("pytest", "-v", "--color=no", "--tb=short", "-o", "addopts=",
+        _python("pytest", "-v", "--color=no", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts=",
                 f"--basetemp={os.path.join(scratch, 'temp')}", *tests, output=log, timeout=1800)
         log.seek(max(0, log.tell() - 4096))
         match = SUMMARY.fullmatch(log.read().strip().split(b"\n")[-1])
@@ -115,9 +127,9 @@ def run_tests(folder, tests=()):
 
 def execute(args, snapshot, verify):
     """Caller holds the controller lock. Never hold the journal lock across tests."""
-    if getattr(args, "jobs", 1) > 1 and "public" not in snapshot:
-        from scripts import harness_worktrees as trees
-        snapshot["public"] = desk.digest(desk.encode(trees.public_files()))
+    plan = snapshot["plan"]
+    env = snapshot["environment"]
+    reused = evidence.consume(snapshot.get("previewReceipt"), plan, env)
     run_id = uuid.uuid4().hex
     folder = desk.file("validation-" + run_id)
     cfg = desk.write_config()
@@ -130,7 +142,7 @@ def execute(args, snapshot, verify):
     with desk.exclusive(lock):
         started = time.monotonic()
         record = dict(requestId=args.id, runId=run_id, candidate=snapshot["candidate"],
-                      stage=STAGES[0], status="running", stageMs={}, passed=0)
+                      stage=STAGES[0], status="running", stageMs={}, passed=0, plan=plan, reusedFrom=reused)
 
         def elapsed():
             return int((time.monotonic() - started) * 1000)
@@ -153,12 +165,24 @@ def execute(args, snapshot, verify):
                 if stage == "verify":
                     desk.require(type(record["passed"]) is int and record["passed"] > 0,
                                  "missing test count")
+                    desk.require(snapshot["public"] == desk.digest(desk.encode(trees.public_files()))
+                                 and env == evidence.environment(), "test inputs changed")
                     stamp = {k: record[k] for k in ("runId", "candidate", "passed", "elapsedMs")}
+                    stamp.update(plan=plan, reusedFrom=reused,
+                                 verifiedState=evidence.state_key(snapshot["manifest"], snapshot["public"], env))
                     # A rework can compare against the exact bytes the receipt identifies.
                     save_owned(f"validation-{run_id}/manifest.json", desk.encode(snapshot["manifest"]))
                     result = verify(args, validation_stamp=stamp)
                 else:
-                    if stage == "pytest" and getattr(args, "jobs", 1) > 1:
+                    if stage == "compile" and plan["frontend"]:
+                        _build_frontend(folder)
+                    if stage == "pytest" and reused:
+                        count = snapshot["previewReceipt"]["passed"]
+                    elif stage == "pytest" and plan["suite"] == "targeted":
+                        count = run_tests(folder, tuple(plan["tests"]))
+                        desk.require(evidence.log_digest(folder / "pytest.log", plan["tests"], count),
+                                     "incomplete targeted coverage")
+                    elif stage == "pytest" and getattr(args, "jobs", 1) > 1:
                         from scripts import harness_parallel
                         count = harness_parallel.run(folder, args.jobs, snapshot)
                     else:
@@ -174,4 +198,4 @@ def execute(args, snapshot, verify):
         persist("verified")
         return {k: result[k] for k in ("result", "requestId", "ticket", "candidate", "requestStage", "next")} | {
             "runId": run_id, "passed": record["passed"], "elapsedMs": record["elapsedMs"],
-            "stageMs": record["stageMs"]}
+            "stageMs": record["stageMs"], "plan": plan, "reusedFrom": reused}

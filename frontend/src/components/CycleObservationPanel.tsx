@@ -1,5 +1,6 @@
 import type { CycleObservation } from "../types";
 import { EvidenceRows } from "./CycleEvidence";
+import { CycleComparison } from "./CycleComparison";
 
 const names: Record<string, string> = {
   prev_lb_avg_pct: "昨日连板溢价", prev_lb_win_rate: "昨日连板红盘率", emotion_score: "情绪分",
@@ -18,6 +19,8 @@ export function CycleObservationPanel({ observation, linkToHistory }: { observat
       {observation.source === "hist_market_daily" && <small>历史重建</small>}
       {linkToHistory && <a className="accent cycle-link" href="#emotion">查看情绪走势 →</a>}</div>
     {observation.axes && observation.axes.as_of === observation.trade_date && <EvidenceRows axes={observation.axes} />}
+    {observation.comparison?.as_of === observation.trade_date && observation.comparison &&
+      <CycleComparison key={observation.trade_date} comparison={observation.comparison} />}
     <details open={!observation.axes}><summary>原模型同日对照 · {market?.confirmed ? "证据已满足" : "候选 · 待核"}</summary>
     {!market?.phase ? <div className="empty">当日市场周期样本待核</div> : <>
       <div className="phases">

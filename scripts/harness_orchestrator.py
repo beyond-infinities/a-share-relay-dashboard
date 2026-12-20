@@ -422,7 +422,11 @@ def impact(args: argparse.Namespace) -> dict:
     snapshot = review.candidate(args.expect, binding["taskId"], include_paths=True)
     if binding["phase"] == "verify":
         desk.require(snapshot["candidate"] == row["receipt"].get("candidate"), "candidate changed, rework")
-    return incremental.impact(snapshot, binding, journal)
+    delta = incremental.impact(snapshot, binding, journal)
+    if binding["phase"] == "active":
+        delta["plan"] = incremental.delivery_plan(snapshot, delta, binding,
+            team=bool(binding.get("teamRequired") or team._load(binding)))
+    return delta
 
 
 def validate(args: argparse.Namespace) -> dict:
@@ -447,6 +451,8 @@ def validate(args: argparse.Namespace) -> dict:
             binding["preReview"] = incremental.check_review(args, snapshot)
             binding["reviewFirst"] = True
             _persist(binding, row, "active", args.expect)
+        incremental.delivery_plan(snapshot, incremental.impact(snapshot, binding, journal), binding,
+                                  force=command.full, team=bool(team._load(binding)))
         result = validation.execute(command, snapshot, verify)
         if command.finish and result["next"] == "independent_review" and not command.manual:
             # Re-enter the operation, never the CLI or its lock. Use only the
@@ -473,10 +479,11 @@ def verify(args: argparse.Namespace, *, validation_stamp=None) -> dict:
     else:
         desk.require(row["receipt"]["status"] == "active" and binding["phase"] == "active"
                      and row["ticket"] == binding["ticket"], "request is not the bound active version")
-        team.require_integrated(binding, full=validation_stamp is not None)
+        team.require_integrated(binding, full=bool(validation_stamp and
+                                validation_stamp.get("plan", {}).get("suite") == "full"))
         if binding.get("reviewFirst"):
             desk.require(validation_stamp and binding.get("preReview", {}).get("candidate")
-                         == validation_stamp["candidate"], "reviewed full validation required")
+                         == validation_stamp["candidate"], "reviewed validation required")
         desk.require(args.note.strip(), "verification note is required")
         desk.require(_runtime_for(binding)["requestState"] == "active", "runtime not active")
         identity = review.candidate(args.expect, binding["taskId"])["candidate"]
@@ -549,6 +556,8 @@ def parser() -> argparse.ArgumentParser:
         if name == "begin":
             cmd.add_argument("--review-first", action="store_true")
             cmd.add_argument("--paths", nargs="+", required=True)
+        if name in ("preview", "validate"):
+            cmd.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
         if name == "preview":
             cmd.add_argument("--for-review", action="store_true")
             cmd.add_argument("--refresh", action="store_true")
@@ -558,9 +567,10 @@ def parser() -> argparse.ArgumentParser:
         if name in ("verify", "rework"):
             cmd.add_argument("--note", required=True)
         if name == "validate":
+            cmd.add_argument("--full", "--release", action="store_true",
+                             help="require a fresh full suite, including for release checks")
             cmd.add_argument("--finish", action="store_true", help="close only with a current delegated review")
             cmd.add_argument("--preview-run")
-            cmd.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
             for key in ("candidate", "reviewer", "evidence"):
                 cmd.add_argument("--" + key)
             cmd.add_argument("--review-result", choices=("passed", "blocked", "insufficient"))

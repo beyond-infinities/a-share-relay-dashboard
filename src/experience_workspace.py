@@ -68,7 +68,7 @@ def _preview(conn, rows, args):
 
 
 class Workspace:
-    reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current"}
+    reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current", "handbook"}
     posts = {"correction-read", "correction-save", "theme-preview", "theme-save", "theme-delete", "trade-add", "trade-import", "trade-delete",
              "trade-tags", "trade-clear", "trade-filter", "trade-chart", "trade-review", "trade-position", "trade-position-evidence",
              "strategy-backtest", "strategy-probe", "strategy-save", "strategy-send",
@@ -105,7 +105,13 @@ class Workspace:
     def request(self, action, args):
         require(isinstance(args, dict))
         require(action in self.reads | self.posts)
-        if action.startswith("correction-"):
+        if action == "handbook":
+            from src.experience_handbook import read_handbook
+            require(not args)
+            require(self.market == self.config.market_db_path.resolve()
+                    and self.history == self.config.history_db_path.resolve(), "unpaired", 403)
+            result = read_handbook(self.config.repo_root)
+        elif action.startswith("correction-"):
             result = self.correction(action, args)
         elif action.startswith(("sync-", "usage")):
             from src.experience_sync import sync

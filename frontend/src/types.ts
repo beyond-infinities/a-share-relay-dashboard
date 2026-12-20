@@ -64,8 +64,29 @@ export type CycleEvidence = {
     outcomes: {scope: string; total: number; comparable: number; negative: number; front: number; front_negative: number}[]};
 };
 
+type Count = number | null;
+export type CycleSource = {
+  source: "daily_summary" | "hist_market_daily"; score_version: string | null;
+  score: Count; prior_score: Count; phase: string | null; direction: string; delta: Count;
+  contributions: Record<"height" | "breadth" | "premium" | "promotion" | "seal", number> | null;
+  residual: Count;
+};
+export type PoolComparison = {
+  snapshot_total: Count; history_total: Count; snapshot_rows: Count; stored: Count; marked: number; comparable: number;
+  before: Count; after: Count; added: string[]; removed: string[]; excluded_st: string[];
+  non_st: Count; common: Count; snapshot_only: string[] | null; history_only: string[] | null;
+  unknown: string[] | null;
+};
+export type SourceComparison = {
+  version: number; as_of: string; prior_date: string | null; relation: string;
+  snapshot: CycleSource; history: CycleSource;
+  days: { date: string; bars: number; active: number; suspended: number; unresolved: number;
+    pools: Record<"zt" | "dt" | "zb", PoolComparison> }[];
+};
+
 export type CycleObservation = {
   source?: "daily_summary" | "hist_market_daily";
+  comparison?: SourceComparison;
   trade_date?: string;
   axes?: CycleEvidence | null;
   status: string;

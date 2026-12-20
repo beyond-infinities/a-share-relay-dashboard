@@ -214,13 +214,17 @@
 - `begin / start / preview / validate / verify / rework / finish` 每次携带 id、ticket、expect。使用非阻塞的 `harness.lock` 串行处理控制器操作，保留原有写锁、版本校验和 runtime CAS。批量检查公开路径时只调用一次 Git 忽略规则查询，逐路径的类型、禁写与权限检查保留。
 - `begin --paths FILE...` 只接收当前主写和指定 ready 票据。检查绑定、未结单和序列，先按旧登记审计工作区。合并显式路径、已核对的已有改动及工程交接，更新登记，再执行首批写前检查和领取。成功返回 revision、ticket、requestId、requestStage、firstBatchChecked、result、next。中断后先重查登记和概览，按当前版本用 `start` 补齐。工作树和前置复核模式在更新登记之前就保存 reserved 绑定与 pendingPlan，保留必需的 teamRequired、reviewFirst 标记及原始清单和分支基线。恢复时若登记尚未写入，先补原登记。若已经登记，须逐项匹配任务、文件、分支和 HEAD，不重复登记。保存 opening 后移除 pendingPlan。若在推进运行状态时中断，接续必须匹配 opening 摘要与已经确定的登记版本。恢复成功返回实际 revision。不能认领主写、跳过用户确认或扩大到未经审计的已有改动。
 - 私有 `harness-controller.json` v1 保存 version、requestId、ticket、phase、mode、taskId、dispatchId、messageId、threadId、owner、created、updated 和可选返工说明 rework 与原运行编号 previousTaskId。阶段为 reserved、active、verify、done。先保存 reserved 再推进 runtime 和回执。返工仅从 verify 或 returned 开始，以该轮票据派生新的运行编号，旧送验记录保留。返工的 active 回执成功后才建立新运行记录。预留期间收到用户通过时沿用原候选关单，收到退回则仅接续一次返工。送验时 dispatch 为 completed、process 为 exited。关闭以实际 done 回执为准，随后将 runtime 请求经 accepted 同步到 done，最后更新绑定。写入中断可按当前票据恢复。送验记录落盘后若先收到用户决定，按历史票据逐步核对并补齐缺少的状态。
-- `impact` 按当前 id、ticket、expect 读取 active 或 verify 候选，返回 candidate、scope、paths 和可选 baseCandidate。`begin` 在绑定内保存 opening 清单和 openingCandidate，记录更新后的登记版本、当前运行标识、暂存索引和文件摘要。全量送验时同一格式清单写入私有 `validation-<runId>/manifest.json`。返工按上轮 verify 回执中的摘要与运行编号核对。比较开工时（opening）或上轮送验（previous_verify）以来的变化，含恢复原状的路径。暂存索引变化、旧版或缺证回到 workspace。若可对照清单的登记版本已改变，返回 requiresHistoryReview=true 并强制预检全量，需核对提交历史和差异。结果仅辅助选测和补审。
-- `preview [--focus FILE...]` 仅限绑定的 active 票据，focus 只能缩小到本次变化的路径。协作模块运行控制器、登记与收件测试，文档运行契约测试，测试文件运行自身，其他 Python 模块尝试匹配同名测试。无映射时运行全量。可信基线未变化时返回 unchanged 和 suite=none。实际运行返回 previewed、suite=targeted 或 full、tests、passed、runId、elapsedMs 等。执行后重新核对候选与票据。预检始终 submitted=false，不写送验进度和测试证明。日志仅写入本机 `preview-<runId>` 目录。
+- `impact` 按当前 id、ticket、expect 读取 active 或 verify 候选，返回 candidate、scope、paths 和可选 baseCandidate。`begin` 在绑定内保存 opening 清单和 openingCandidate，记录更新后的登记版本、当前运行标识、暂存索引和文件摘要。正式送验时同一格式清单写入私有 `validation-<runId>/manifest.json`。返工按上轮 verify 回执中的摘要与运行编号核对。比较开工时（opening）或上轮送验（previous_verify）以来的变化，含恢复原状的路径。暂存索引变化、旧版或缺证回到 workspace。若可对照清单的登记版本已改变，返回 requiresHistoryReview=true 并强制预检全量，需核对提交历史和差异。active 时另返送验 plan，实际送验会重算。
+- `preview [--focus FILE...] [--jobs 1..4]` 仅限绑定的 active 票据。focus 只能选本次变动路径，允许局部预检。可信基线未变化时返回 unchanged、suite=none。正常返回 previewed、risk、reason、suite（targeted 或 full）、tests、passed、runId、elapsedMs。完整回归可分片。执行后重新核对候选、公开摘要与票据。submitted 始终为 false。预检日志与身份回执保存在本机 `preview-<runId>`。
 - `preview --for-review` 要求工作树已集成，从预检的同一次审计返回 candidate、changedCount、scope、paths 与适用的 baseCandidate、requiresHistoryReview。focus 只限定测试，不删减复核路径。有实际预检证据时产生 `review_ready` 事件，next 为 independent_review，需求保持 active。unchanged 不提示复核。
 - 需求 v2 回执沿用原格式。工程主写在用户明确决定的 ready 事件上可加 `delegate_review=true`。重新提案、暂缓、用户退回或送验时指定 manual 均取消当轮委托。旧事件默认没有委托。控制器 verify 事件写入 candidate，可附 `manual=true`。候选摘要包含登记版本、运行编号、Git 暂存差异和已审计路径的实际文件模式与内容摘要，删除单独标记。
-- `validate [--note TEXT] [--manual]` 仅接受绑定的 active 票据。前后各审计一次实际候选。顺序执行改动 Python 文件的编译、配置加载、`git diff --check HEAD` 和全量离线 `pytest -v`。测试限时 30 分钟，退出成功且最终摘要仅含正数通过项才送验。在 verify 回执增加可选的 `validation={runId,candidate,passed,elapsedMs}`，依次为本次运行的 32 位十六进制编号、同轮候选、通过数及送验前本地毫秒数。送验后返回最新票据、候选、下一步及耗时。测试通过不能代替复核。
-- `validate --finish` 要求提供 preview-run、candidate、reviewer、review-result=passed 和 evidence。沿用同一次控制器锁，在全量通过并写入 verify 后用其新票据调用 finish，保留独立审查和最终候选复核。成功只发布 closed 终态，返回 done 票据和本次全量统计。elapsedMs、stageMs 对应 validate，不含关单。亲验或已退回时，即使首次送验未启用前置复核，本次组合命令也只停在 verify，返回 user_verdict。中断时进度不能代替回执，查核最新票据后只补缺失步骤。
-- `progress [--id ID]` 仅报告最近一次校验。私有 `harness-validation.json` v1 原子保存 requestId、runId、candidate、stage、status、passed、elapsedMs 和 stageMs。阶段为 compile、config、diff、pytest、verify，进度在阶段切换和结束时写入，最终耗时含送验。状态为 running、failed 或 verified。无匹配返回 unknown，每轮使用自己的运行锁，查询者只读探测。锁已释放但记录仍在运行时显示 interrupted，探测期间记录发生变化提示 reread。文件操作异常只返回简要提示，避免回显本机路径。进度不参与授权。失败先核对原单及当前票据，已写入的 verify 只补后续步骤。测试日志仅在本机 `.agent-local/validation-<runId>/pytest.log` 保留。
+- `validate [--note TEXT] [--manual] [--jobs 1..4] [--full | --release]` 仅接受绑定的 active 票据。正式检查包括编译、涉及前端时的离线构建、配置加载、`git diff --check HEAD`、所需 pytest 及送验。测试限时 30 分钟，通过数必须为正，无错误、警告或跳过。前后核对候选、公开摘要与环境。只有 pytest 可复用。
+- `plan={risk,suite,reason,tests,frontend}`。L0 至 L2 使用 targeted 和排序去重的测试相对路径，L3 使用 full 和空列表。reason 表示本地决策原因，frontend 表示正式检查还需要构建。Python 反查公开源码中静态 import、相对导入、函数内引用、可定位的动态导入及同名测试，包含测试对测试的引用。另补 README、协作约定和前端路由文件的直接读取测试。每项须有覆盖，跨模块补契约测试。无法解析、原文件删除、缺测试、无可靠基线、核心模块、直接写库和集成工作树等走全量。完整范围见[分级表](REQUESTS.md#test-scope)。
+- `begin` 可在 opening 中记录 `approvedEnvironment`。只有最近 verified 的正式运行与已关单 verify 回执一致、HEAD、完整文件清单、索引、公开源码和环境摘要相符才允许按开工差异选测。未匹配时纳入整个工作区改动。返工也核对恢复原状的文件。
+- 唯一私有缓存 `harness-test-cache.json` v1 仅存 proof 摘要或 null。摘要绑定预检回执、完整计划、策略版本、解释器、包版本及位置、测试环境、本机配置摘要和逐文件通过日志。测试进程剔除命令标识，环境摘要仅归一化临时目录及本地应用目录中的沙箱随机编号，保留其余路径。仅同一任务同票据同版、选测清单相同且每个文件有通过记录才可复用。新预检前清空，送验前一次消费。缺证或不匹配时重测。发布、全量、工作树集成不复用。日志与私有环境不进入公开资料。
+- verify 事件的 `validation` 保留 `runId,candidate,passed,elapsedMs`，新增 `plan,reusedFrom,verifiedState`，后两者为预检运行编号或 null、可验证的工作区状态摘要或 null。兼读旧四字段证据并保留旧摘要格式。新关单摘要分列风险、选测或全量及复用运行号。复核证据、候选、票据仍分别核对。
+- `validate --finish` 要求提供 preview-run、candidate、reviewer、review-result=passed 和 evidence。沿用同一次控制器锁，在正式检查通过并写入 verify 后用其新票据调用 finish，保留独立审查和最终候选复核。成功只发布 closed 终态，返回 done 票据和本次计划、复用来源和统计。elapsedMs、stageMs 对应 validate，不含关单。亲验或已退回时，即使首次送验未启用前置复核，本次组合命令也只停在 verify，返回 user_verdict。中断时进度不能代替回执，查核最新票据后只补缺失步骤。
+- `progress [--id ID]` 仅报告最近一次校验。私有 `harness-validation.json` v1 原子保存 requestId、runId、candidate、stage、status、passed、elapsedMs 和 stageMs，新记录另含 plan、reusedFrom。阶段为 compile、config、diff、pytest、verify，进度在阶段切换和结束时写入，最终耗时含送验。状态为 running、failed 或 verified。无匹配返回 unknown，每轮使用自己的运行锁，查询者只读探测。锁已释放但记录仍在运行时显示 interrupted，探测期间记录发生变化提示 reread。文件操作异常只返回简要提示，避免回显本机路径。进度不参与授权。失败先核对原单及当前票据，已写入的 verify 只补后续步骤。本次执行的日志保存在本机验证目录。复用时按原预检编号查日志。
 - `event --id ID --expect REVISION [--after EVENT_ID] [--wait SECONDS]` 读取最近一次本地结果。preview、validate、首次 verify 与关单返回事件标识及 completed、decision 或故障提示。私有 `<id>.signal.json` v1 只存 requestId、eventId、revision、ticket 和 outcome。写信号前在短锁内复查主写、登记及票据，进度与清单保存前也检查登记和主写。信号落盘失败不回滚回执。预检和校验执行失败时命令仍以非零退出，尽力留下 failed。读取时复核票据、阶段和委托，冲突返回 stale。已读或无记录默认返回 none，可等待 0 至 1800 秒，期限到返回 timeout。等待时本机每半秒只读信号文件，不持控制器锁，不调用模型。信号仅提示接续，不触发写入、外发或跨会话唤醒。
 - 受托 `finish` 核对 verify 票据、候选和运行状态，重新审计工作区。成功时 done 记录 `by_user=false` 及 `review={candidate,reviewer,evidence,tests,review_result,test_result}`。两个结果字段均要求 passed，缺失或失败无法关单，历史重放同样校验。存在 validation 时从回执生成测试证据，禁止冲突覆盖。旧版 verify 仍需主写提供测试证据。复核者身份与结论由主写据实记录。无委托时保留用户验收路径。已 accepted 时可直接 finish。重复处理 done 只核对或补齐运行记录，不重复写验收，不自动发送消息或提交代码。
 
@@ -228,7 +232,7 @@
 #### 3.5.4 单会话调度的工作树开发试点
 
 - 自动检查沿用相同的票据和登记。open 返回 round、returnFile、autoCheckAvailable。watch 校验当前轮次，有界等待 0 到 1800 秒，等待期不占控制器锁。各工作树交回文件绑定轮次、任务和全部分配文件的字节摘要。触发前在锁内复查当前状态，并持久记录已消费。handoff 的 waitMs、detectedMs 和 preflightMs 分别记录等待、最后一份交回到检测、检测到测试启动的时间。文件摘要仅用于检测漂移。自动检查不集成、不验收。
-- 委托单可启用 review-first。预检回执绑定任务、登记、票据、候选、全部公开文件摘要、运行号和通过数。全量启动前匹配预检回执及主写提供的独立复核通过记录，返工沿用前置要求。关单再次匹配实际候选、复核人和证据。审批事实仍由主写核对，亲验不受替代。 `preview --refresh` 可为无新增差异的当前候选重跑预检。人工退回或改亲验后仍可补审送验，不能恢复委托关单。
+- 委托单可启用 review-first。预检回执绑定任务、登记、票据、候选、全部公开文件摘要、运行号和通过数。正式验证前匹配预检回执及主写提供的独立复核通过记录，返工沿用前置要求。关单再次匹配实际候选、复核人和证据。审批事实仍由主写核对，亲验不受替代。 `preview --refresh` 可为无新增差异的当前候选重跑预检。人工退回或改亲验后仍可补审送验，不能恢复委托关单。
 - 全量分片为同一份公开源码的独立副本，各自收集完整测试列表。已知慢模块按相对开销调度，独立的工作树测试可按函数拆开，新增模块自动纳入。每份收集顺序一致，分配集合与实际通过节点逐项核对。漏测、重复、跳过、警告、超时或任一分片失败均不送验。只有主进程可登记全量结果。
 
 `python -B -m scripts.harness_team <操作> --id ID --expect REVISION --ticket TICKET` 只供原主写使用。prepare 使用 ready 票据，其余操作使用绑定的 active 票据，沿用控制器锁。父会话核对真实用户授权并分配普通开发 worker，程序不调用模型、不自动派单。全部操作限制在同一需求内。工作树只隔离文件，系统权限由客户端负责。
@@ -326,6 +330,13 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 #### 3.5.12 精选题材库
 
 独立工作区 `/api/v1/workspace/` 使用本机同源校验、`X-Relay-Workspace: 1`、禁缓存和 JSON。读操作使用 GET，写入或含私有参数的操作只接受同源 POST。统一返回 `schema_version=1, kind, data`，拒绝额外字段、数据库路径入参和过期版本。写入仅限本机配置的双库，检查禁写目录。错误使用固定短码，回执不含底层异常。
+
+`GET handbook` 无参数，要求双库路径与启动配置配对，无需行情或实际建库。只读配置根下被忽略的 `DISCUSSIONS.local.md` 和 `TRADING_PRINCIPLES.local.md`，每份限 4 MiB、UTF-8、普通单链接文件。仅消费讨论档内唯一的 `~~~relay-handbook-v1` 到独立 `~~~` 行之间的 JSON 数组，最多 256 条。每项均为显式编写的阅读摘录，禁止加入交割明细、凭据或整篇笔记。
+
+- 拒绝网络根路径及重解析目录。说明、情境、例证和边界只含空格时按缺项显示。
+- 返回 `data={status,categories,entries,pending}`。固定七类按市场认知、交易模式、选股与入场、仓位管理、持有与退出、交易纪律、研究与假设排序。同类保持原顺序。无可读索引或数组为空为 `missing`，结构、重复编号或状态组合错误为 `invalid`。有有效索引为 `ready`，原文不唯一、缺失或已变更的条目仅在 `pending` 列编号。
+- 每行固定字符串字段 `id,category,title,scope,reason,example,limit,adoption,evidence,source,revision,digest`。修订日期为 ISO 日或空串。采纳按原意列已确认、仅限本例、个人倾向、个人回忆、未采纳或待核。证据独立列个人经验、情境讨论、历史对照、待验证或待核。研究与假设只允许未采纳或待核。缺例证、边界等用空串，不推定采纳。
+- `source` 为手册的同编号 P 条目或讨论档的小写锚点。去掉索引、统一 LF 后，从唯一条目行或锚点行起，含锚点紧随的标题，止于下一锚点、二三级标题或手册编号行。首尾去空白的 UTF-8 原文 SHA-256 十六进制与 `digest` 核对，需重新确认的摘录不展示。响应仅给来源定位和摘录字段，省略摘要指纹。页面只渲染文本，打开不记使用频次，不改原则、成交、历史库或模型。
 
 `GET themes` 只读现存 `CUSTOM_` 前缀条目、成分和版本。`POST theme-preview` 仅接收 `name, text`，按原简称与代码规则返回 `code, matched, unmatched, revision`。`theme-save` 另带预览版本，`theme-delete` 仅收 `code, revision`。同一 DuckDB 事务内核对成员、同名版本与匹配结果，原子替换或删除单一精选题材。空匹配不保存，编号冲突不替换。成功回执的 `job` 只表示近 60 日增量重算是否已提交，空值表示未入队。
 
@@ -499,6 +510,14 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 ### 周期分层对照
 
+独立前端在盘后快照的 `cycle_observation` 增加可选只读 `comparison`。首页和情绪页使用筛选前的同一载荷。只取所选日与紧邻工作日，周一对周五，其他缺口待核。SQLite 在同一只读事务内按日期补读前日公开指标与股池代码，DuckDB 用只读事务查询两日汇总和日线。仅输出统计、公开代码和阶段。不改变原 `rows`、`axes`、评分、日期选择或存储。
+
+- `version=1,as_of,prior_date,relation,snapshot,history,days`。前日为待匹配日期。两侧分别给 `source`（daily_summary 或 hist_market_daily）、`score_version,score,prior_score,phase,delta,direction,contributions,residual`。旧表未登记评分版本，保留 null。仅同源两日都有 0 至 100 有效分时计算分差，保留一位小数，方向为上升、下降或持平。两侧方向相反、方向一致、一侧持平和待核分开。缺失不补零，不凭任一侧确认修复。
+- 共用 `emotion_score_components(metrics)` 的现行五项加权分。仅当两日评分必要输入可核，昨连均幅与晋级率未回退，并且逐日复算恰好还原存量分，才列最高板、涨跌停、昨连溢价、晋级率、封板表现的同源贡献变化 `height,breadth,premium,promotion,seal`。各取三位小数，分差减去贡献合计为取整余差。任一条件不满足时整组和余差为 null。分项吻合不能证明历史版本相同。
+- `days[]` 列 `date,bars,active,suspended,unresolved,pools`。代码不合法、重复及交易状态不明的行归入待核。每个涨停、跌停、炸板池（zt、dt、zb）列 `snapshot_total,history_total,snapshot_rows,marked,stored`，分别为两源原汇总、快照明细、交易中有有效原标记的行数和其中命中的家数。缺表或不能核对的数量留空。明细异常、重复码不参与成员对比。
+- `comparable,before,after,added,removed` 仅在交易状态为 1、标记有效、ST 状态与正前收及收盘可核的共同日线上比较。沿用历史同步普通限幅与 `limit_prices`，主板 ST 用 5%，收盘到达涨跌停参考价判对应标志。炸板还需最高价有效且不低于收盘，最高价到达涨停参考价、收盘未封住。新股和特殊限幅仍需另核。无可比行时重算数留空。
+- 在重算命中中单列 `excluded_st`，余下 `non_st` 与当日快照明细按代码比较。列 `common,snapshot_only,history_only,unknown`，即交集数、双方独有代码和缺可比日线的快照代码。即使两边总数相同仍比较成员。两源都能核实汇总与明细家数一致，且存在可比日线，才计算这四项。合法零家保留为零，缺行或汇总冲突时四项为 null，保留存量和重算。读取可选表失败不能释放 SQLite 只读快照。成员变更、ST 筛选假设与其余未解释差异分列，不能据此推定旧标记产生原因、原始股票池规则或因果分差。
+
 首页与情绪页共用 `cycle_observation.axes`，无所选日则为 null。as_of 是观察日。prior_date、background 只展示紧邻可核日及其原大阶段名称，不能据此确认趋势。原 cycles、分数、确认与评分公式不变。主路径读取 SQLite 盘后快照，历史观察使用 hist_market_daily 并标识来源，两种评分不混合。跨周末取周五，其他缺口暂停对照，不把缺失计作弱势。
 
 - environment 显示上证涨跌幅、同源正成交额环比、同日历史日线中交易状态为 1 且涨跌幅有效的上涨与下跌数。仅代表有记录部分。feedback 沿用原 22、40、60、78 分界描述冰点、低位、中位、强势、过热。delta 对比相邻可见日，strong_days 在至多 30 日窗口内跨强势和过热累计。分数走弱或持平不标修复。分数回升且当前低于 60 或前日低于 40 时，昨连平均溢价为正才标修复观察。其余回升标增强。不因延续遮蔽当日跌停、炸板或负溢价，不自动切换大周期或给出仓位。历史重建晋级率为空时，均幅可能使用其他群体，分层对照的昨连溢价与红盘率均待核。
@@ -526,6 +545,9 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-20 | 工程协作 | 验证计划、选测复用证明与新旧回执兼容。完整验证增加发布强制开关。 |
+| `v1.16.0-dev` | 2026-12-20 | 同日周期对照 | 增加 `cycle_observation.comparison`，同源分项变化与两日股池成员拆解只读展示。 |
+| `v1.16.0-dev` | 2026-12-20 | 交易守则 | 增加只读工作区 `GET handbook`、本机阅读索引与原文变动提示。 |
 | `v1.16.0-dev` | 2026-12-17 | 工程协作 | 增加[单一试点的事件通知与领取](#inbox-events)，绑定原提案、登记和参与会话，按阶段预留，复用原回执完成领取与验收收尾。 |
 | `v1.16.0-dev` | 2026-12-19 | D17 简报与笔记 | 单独的按日私有接口，保留手动保存、生成、逐只补取与只读讨论。重抓和笔记保存串行保留原文。 |
 | `v1.16.0-dev` | 2026-12-19 | 归因纠正与工作区入口 | 分组导航与归因纠正迁入独立前端，写入检查版本。 |
