@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from src.analytics import compute_emotion_score_and_phase
+from src.common.price_limits import limit_prices
 from src.common.baostock_client import (
     baostock_session,
     fetch_bs_table as _fetch_bs_table,
@@ -176,16 +177,15 @@ def annotate_bars_limit_and_lianban(
     eff_limit = np.where((out["is_st"] == 1) & (board_limits == 10.0), 5.0, board_limits)
 
     pre = out["preclose"].fillna(0.0).to_numpy(dtype=float)
-    valid = (pre > 0) & (out["tradestatus"].to_numpy() == 1)
-    limit_up = np.round(pre * (1.0 + eff_limit / 100.0), 2)
-    limit_down = np.round(pre * (1.0 - eff_limit / 100.0), 2)
+    limit_up, limit_down = limit_prices(pre, eff_limit)
 
     close_arr = out["close"].fillna(0.0).to_numpy(dtype=float)
     high_arr = out["high"].fillna(0.0).to_numpy(dtype=float)
 
-    is_zt = valid & (close_arr >= limit_up - 0.005)
-    is_dt = valid & (close_arr <= limit_down + 0.005)
-    touched_zt = valid & (~is_zt) & (high_arr >= limit_up - 0.005)
+    valid = (out["tradestatus"].to_numpy() == 1) & np.isfinite(close_arr) & (close_arr > 0)
+    is_zt = valid & (close_arr >= limit_up)
+    is_dt = valid & (close_arr <= limit_down)
+    touched_zt = valid & ~is_zt & np.isfinite(high_arr) & (high_arr >= limit_up)
 
     out["is_zt"] = is_zt.astype(int)
     out["is_dt"] = is_dt.astype(int)

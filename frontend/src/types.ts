@@ -55,8 +55,19 @@ export type CycleLayer = {
   status?: string;
 };
 
+export type CycleEvidence = {
+  as_of: string; prior_date: string | null; background: string | null;
+  environment: {index_pct: number | null; amount_change: number | null; advances: number | null; declines: number | null};
+  feedback: {score: number | null; band: string; delta: number | null; change: string; strong_days: number;
+    premium: number | null; red: number | null; risks: string[]; limit_down: number | null; broken: number | null};
+  themes: {stages: {name: string; scope: string; stage: string}[];
+    outcomes: {scope: string; total: number; comparable: number; negative: number; front: number; front_negative: number}[]};
+};
+
 export type CycleObservation = {
-  source?: "daily_summary";
+  source?: "daily_summary" | "hist_market_daily";
+  trade_date?: string;
+  axes?: CycleEvidence | null;
   status: string;
   reason: string;
   rows: Record<string, unknown>[];

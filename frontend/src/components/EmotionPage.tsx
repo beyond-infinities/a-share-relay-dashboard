@@ -1,3 +1,5 @@
+import { RelayComparison } from "./RelayComparison";
+import { ShortFeedback } from "./ShortFeedback";
 import { useEffect, useState } from "react";
 import { fetchEmotion } from "../api/client";
 import type { CycleObservation, EmotionDay, EmotionPayload, MarketBreadth } from "../types";
@@ -101,6 +103,8 @@ export default function EmotionPage({ date, cycle }: { date: string; cycle?: Cyc
         <div className="panel notice" role="status">正在读取市场广度和情绪趋势…</div>}
       {cycle && <CycleObservationPanel observation={cycle} />}
     </div>
+    <RelayComparison key={date} date={date} />
+    <ShortFeedback date={date} />
     {selected && <History history={selected.history} date={date} />}
   </>;
 }

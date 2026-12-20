@@ -4,9 +4,11 @@ import { MarketToolbar, useUnsavedWarning } from "./components/MarketToolbar";
 import type { NoteEdits } from "./components/JournalPage";
 import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
+import { PositionReview } from "./components/PositionReview";
 import { MetricCards } from "./components/MetricCards";
 import { RelayLadderTable } from "./components/RelayLadderTable";
 import { RelayFeedback } from "./components/RelayFeedback";
+import { RelayComparison } from "./components/RelayComparison";
 import { StockChartDialog } from "./components/StockChartDialog";
 import { ThemePanel } from "./components/ThemePanel";
 import type { Filters, Stock } from "./types";
@@ -161,9 +163,11 @@ export default function App() {
           </section>
           <ThemePanel rows={payload.theme_observation.rows} />
         </div>
+        <RelayComparison key={date} date={date} />
         <RelayFeedback payload={payload} open={openStock} />
         <AnomalyPanel rows={payload.anomaly_space.rows} open={openStock} />
         <CycleObservationPanel observation={payload.cycle_observation} linkToHistory />
+        <PositionReview date={date} summary />
       </>}
       {ready && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
         anomaly={page === "home" && "relay" in payload ? payload.anomaly_space.rows.find(row => row.code === stock.code) : undefined} />}

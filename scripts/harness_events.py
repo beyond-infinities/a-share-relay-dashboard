@@ -13,6 +13,7 @@ from scripts import agent_coordination as desk
 # The CLI returns one event inline. A reconnecting caller can wait for a new event ID.
 OUTCOMES = {
     "previewed": ("completed", "continue_in_session"),
+    "review_ready": ("completed", "independent_review"),
     "unchanged": ("completed", "continue_in_session"),
     "independent_review": ("completed", "independent_review"),
     "user_verdict": ("decision", "user_verdict"),
@@ -53,6 +54,8 @@ def dispatch(args, operation):
     outcome = result["result"]
     if outcome == "verified":
         outcome = result["next"]
+    if outcome == "previewed" and result["next"] == "independent_review":
+        outcome = "review_ready"
     if outcome in OUTCOMES:
         try:
             result["eventId"] = emit(args, outcome, result["ticket"])
@@ -88,7 +91,7 @@ def receive(args):
             desk.owner(args)
             row, history = desk.request_view(args.id)
             stage = row["receipt"]["status"]
-            expected = {"active": {"previewed", "unchanged", "failed"}, "done": {"closed"},
+            expected = {"active": {"previewed", "review_ready", "unchanged", "failed"}, "done": {"closed"},
                         "verify": {"independent_review" if desk.flow.delegated(history) else "user_verdict"}}
             if (obj["revision"] != args.expect or row["ticket"] != obj["ticket"]
                     or obj["outcome"] not in expected.get(stage, set())):

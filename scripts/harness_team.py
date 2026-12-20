@@ -15,6 +15,7 @@ import uuid
 from scripts import agent_coordination as desk
 from scripts import harness_checks as checks
 from scripts import harness_conflicts as conflicts
+from scripts import harness_handoff as handoff
 from scripts import harness_queue as queue
 from scripts import harness_review as review
 from scripts import harness_worktrees as trees
@@ -44,6 +45,7 @@ def _load(binding):
 
 def require_integrated(binding, *, full=True):
     board = _load(binding)
+    desk.require(board or not binding.get("teamRequired"), "missing team plan, inspect active receipt")
     desk.require(not board or board["phase"] == "complete", "integrate pending worktrees before verification")
     desk.require(not board or full, "integrated team requires full validate")
 
@@ -70,14 +72,25 @@ def _summary(board):
         dict(id=j["id"], state=j["state"], needs=j["needs"]) for j in board["jobs"]])
     if board["phase"] == "planned":
         result["ready"] = [j["id"] for j in queue.ready(board["jobs"])]
+    if board["phase"] in ("opening", "passed", "integrating"):
+        result["round"] = board["token"]
     if board["phase"] == "open":
         token = board["token"]
+        result.update(round=token, returnFile=handoff.MARKER,
+                      autoCheckAvailable=not board["attempts"] and not board.get("watchClaimed"))
         result["assignments"] = [
             dict(id=j["id"], directory=trees.directory(token, j["id"]).relative_to(desk.ROOT).as_posix(),
                  branch=trees.branch(token, j["id"]), paths=j["paths"])
             for j in board["jobs"] if j["state"] == "open"]
+        script = "scripts/harness_return.py"
+        if script in board["files"] and not any(
+                p.casefold() == script for job in board["jobs"] for p in job["paths"]):
+            for assignment in result["assignments"]:
+                assignment["returnArgs"] = ["-I", "-B", script, token, assignment["id"], *assignment["paths"]]
     if board.get("checks"):
         result["checks"] = board["checks"]
+    if board.get("watchClaimed"):
+        result["handoff"] = board["watchClaimed"]
     rounds = list(board.get("rounds", []))
     if board.get("checks") and board["phase"] in ("open", "passed", "integrating"):
         rounds.append(_round(board))
@@ -103,24 +116,51 @@ def _plan(args, binding, state, spec):
     return _summary(board)
 
 
+def _prepare(args, spec, controller):
+    """Use one declaration for begin, plan and open. Caller owns the controller lock."""
+    desk.require(queue.route(args.tier, args.interfaces_ready) == "worktrees" and args.by_user,
+                 "worktree tier, agreed interfaces and explicit approval required")
+    jobs = queue.declared_jobs(spec, args.paths)
+    worker_paths = [p for job in jobs for p in job["paths"]]
+    begin = argparse.Namespace(command="begin", expect=args.expect, id=args.id, ticket=args.ticket,
+                               review_first=args.review_first, paths=[*args.paths, *worker_paths])
+    opened = controller.start(begin, team_required=True)
+    active = argparse.Namespace(**vars(args))
+    active.expect, active.ticket = opened["revision"], opened["ticket"]
+    binding = controller._load_binding()
+    _plan(active, binding, _guard(active, binding), spec)
+    result = _open(active, binding, _load(binding))
+    return dict(opened, **result, next="assign_workers")
+
+
 def _open(args, binding, board):
-    desk.require(board["phase"] == "planned", "read team status before assigning more work")
+    desk.require(board["phase"] in ("planned", "opening"), "read team status before assigning more work")
     jobs = queue.ready(board["jobs"])
     desk.require(jobs, "no ready tasks")
-    token = uuid.uuid4().hex
     initial = review.candidate(args.expect, binding["taskId"], include_paths=True)
     files = trees.public_files()
     index = desk.digest(initial["manifest"]["index"].encode())
     if board.get("rounds"):
         desk.require(desk.digest(desk.encode(files)) == board.get("integratedFiles")
                      and index == board["index"], "integrated dependency baseline changed")
-    trees.create(token, jobs, board["head"], files)
+    if board["phase"] == "planned":
+        # Reserve the round before creating directories. An interrupted open must
+        # never silently create a second set of worktrees.
+        token = uuid.uuid4().hex
+        board.update(phase="opening", token=token, files=files, candidate=initial["candidate"], attempts=0,
+                     index=index, checks={}, watchClaimed=None)
+        _save(args, binding, board)
+        trees.create(token, jobs, board["head"], files)
+    else:
+        token = board["token"]
+        desk.require(board["candidate"] == initial["candidate"] and files == board["files"]
+                     and all(trees.scan(token, j["id"], board["head"]) == files for j in jobs),
+                     "interrupted assignment changed, inspect worktrees")
     desk.require(review.candidate(args.expect, binding["taskId"])["candidate"] == initial["candidate"]
                  and files == trees.public_files(), "working tree changed during assignment")
     for job in jobs:
         job["state"] = "open"
-    board.update(phase="open", token=token, files=files, candidate=initial["candidate"], attempts=0,
-                 index=index, checks={})
+    board["phase"] = "open"
     _save(args, binding, board)
     return _summary(board)
 
@@ -130,6 +170,9 @@ def _scan(board, *, allow_partial=False):
     base = board["files"]
     scopes = {j["id"]: j["paths"] for j in board["jobs"] if j["state"] in ("open", "passed")}
     snapshots = {key: trees.scan(board["token"], key, board["head"]) for key in scopes}
+    for job in board["jobs"]:
+        if job["id"] in snapshots:
+            handoff.check_snapshot(board["token"], job, snapshots[job["id"]], bool(board.get("watchClaimed")))
     # Interrupted integration separately checks every parent file against its two permitted values.
     diagnostic = conflicts.diagnose(base, base if allow_partial else trees.public_files(), snapshots, scopes)
     desk.require(diagnostic["ok"], "worktree conflicts: " + ", ".join(sorted(diagnostic["issues"])))
@@ -157,7 +200,7 @@ def _test_one(token, key, paths):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "LANG", "LC_ALL",
     }}
-    env.update(ASHARE_CONFIG_PATH=str(folder / "config.local.toml"), ASHARE_DATA_DIR=str(folder / "data"),
+    env.update(ASHARE_DATA_DIR=str(folder / "data"),
                HOME=str(folder), USERPROFILE=str(folder), TMP=str(folder), TEMP=str(folder),
                PYTHONNOUSERSITE="1", COLUMNS="100")
     started = time.monotonic()
@@ -202,6 +245,8 @@ def _check(args, binding, board):
     _unchanged(args, binding, board)
     changes = _scan(board)
     _payload(board, changes)
+    if args.command in ("watch", "collect"):
+        board["watchClaimed"]["preflightMs"] = int((time.monotonic() - args.detected_at) * 1000)
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {key: pool.submit(_test_one, board["token"], key, files) for key, files in changes.items()}
@@ -257,23 +302,59 @@ def _integrate(args, binding, board):
     return _summary(board)
 
 
+def _collect(args, binding, board):
+    """After the parent inspects the returned work, advance only that round."""
+    desk.require(args.round and args.round == board.get("token"), "not the assigned worktree round")
+    if board["phase"] == "open":
+        timing = handoff.wait(board, 0, lambda: True)
+        if timing is None:
+            return dict(phase="timeout", checked=False, next="inspect_returns")
+        args.detected_at = time.monotonic()
+        board["watchClaimed"] = timing
+        _save(args, binding, board)
+        result = _check(args, binding, board)
+        if board["phase"] != "passed":
+            return dict(result, next="inspect_checks")
+    if board["phase"] in ("passed", "integrating"):
+        _integrate(args, binding, board)
+    if board["phase"] in ("planned", "opening"):
+        return dict(_open(args, binding, board), next="assign_workers")
+    desk.require(board["phase"] == "complete", "inspect team status before collecting")
+    return dict(_summary(board), next="preview")
+
+
 def run(args, spec=None):
     from scripts import harness_orchestrator as controller
     desk.require_primary_checkout()
     controller._preflight()
+    if args.command == "watch":
+        with desk.exclusive("harness.lock"):
+            bound, _, _ = controller._current(args)
+            _guard(args, bound)
+            initial = _load(bound)
+            desk.require(initial and initial["phase"] == "open" and initial["token"] == args.round,
+                         "not the assigned worktree round")
+        timing = handoff.wait(initial, args.wait, lambda: _load(bound) == initial)
+        if timing is None:
+            return dict(phase="timeout", checked=False)
+        args.detected_at = time.monotonic()
     with desk.exclusive("harness.lock"):
+        if args.command == "prepare":
+            return _prepare(args, spec, controller)
         binding, _, _ = controller._current(args)
         state = _guard(args, binding)
         board = _load(binding)
         if args.command == "plan":
             desk.require(not board or board["phase"] == "stopped", "team already planned")
             return _plan(args, binding, state, spec)
+        if args.command == "status" and binding.get("teamRequired") and not board:
+            return dict(phase="unplanned", next="plan")
         desk.require(board, "no team plan")
         if args.command == "status":
             desk.require(board["revision"] == args.expect, "team registration changed")
             return _summary(board)
         if args.command == "stop":
-            desk.require(board["phase"] in ("planned", "open", "passed"), "cannot stop integration")
+            desk.require(board["phase"] in ("planned", "opening", "open", "passed"), "cannot stop integration")
             board.update(phase="stopped", checks={})
             _save(args, binding, board)
             return _summary(board)
@@ -281,6 +362,13 @@ def run(args, spec=None):
                      "team registration changed")
         if args.command == "open":
             return _open(args, binding, board)
+        if args.command == "collect":
+            return _collect(args, binding, board)
+        if args.command == "watch":
+            desk.require(binding == bound and board == initial, "worktree round changed")
+            board["watchClaimed"] = timing
+            _save(args, binding, board)
+            return _check(args, binding, board)
         if args.command == "check":
             return _check(args, binding, board)
         if args.command == "integrate":
@@ -290,12 +378,17 @@ def run(args, spec=None):
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument("command", choices=("plan", "open", "status", "stop", "check", "integrate"))
+    cli.add_argument("command", choices=("prepare", "plan", "open", "status", "stop", "watch", "check",
+                                         "integrate", "collect"))
+    cli.add_argument("--round")
+    cli.add_argument("--wait", type=int, default=600)
     for key in ("id", "expect", "ticket"):
         cli.add_argument("--" + key, required=True)
     cli.add_argument("--tier", choices=queue.TIERS, default="module")
     cli.add_argument("--interfaces-ready", action="store_true")
     cli.add_argument("--by-user", action="store_true")
+    cli.add_argument("--paths", nargs="+", default=[])
+    cli.add_argument("--review-first", action="store_true")
     return cli
 
 
@@ -303,7 +396,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         worktrees = queue.route(args.tier, args.interfaces_ready) == "worktrees"
-        spec = json.load(sys.stdin) if args.command == "plan" and worktrees else None
+        spec = json.load(sys.stdin) if args.command in ("prepare", "plan") and worktrees else None
         result = run(args, spec)
     except desk.Denied as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
@@ -312,7 +405,9 @@ def main(argv=None):
         print(json.dumps({"error": "local worktree operation failed, inspect status"}), file=sys.stderr)
         return 1
     print(json.dumps(result))
-    if args.command == "check" and result["phase"] != "passed":
+    if args.command == "collect" and result["next"] not in ("assign_workers", "preview"):
+        return 1
+    if args.command in ("watch", "check") and result["phase"] != "passed":
         return 1
     return 0
 

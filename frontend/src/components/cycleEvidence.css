@@ -1,0 +1,9 @@
+.cycle-axes { font-size: 13px; line-height: 1.65; margin-block: 10px; }
+.cycle-axes header { display: flex; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; align-items: baseline; }
+.cycle-axes header b { font-size: 16px; }
+.cycle-axes article { border-block-start: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: 9px 0; }
+.cycle-axes p { margin: 2px 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cycle-axes small { opacity: .78; font-size: 12px; }
+.cycle-axes .cycle-warning { font-weight: 600; }
+#cycle summary { cursor: pointer; font-weight: 550; font-size: 13px; }
+#cycle > details > summary { padding-block: 8px; }

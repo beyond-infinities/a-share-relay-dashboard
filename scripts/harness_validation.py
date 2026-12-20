@@ -115,6 +115,9 @@ def run_tests(folder, tests=()):
 
 def execute(args, snapshot, verify):
     """Caller holds the controller lock. Never hold the journal lock across tests."""
+    if getattr(args, "jobs", 1) > 1 and "public" not in snapshot:
+        from scripts import harness_worktrees as trees
+        snapshot["public"] = desk.digest(desk.encode(trees.public_files()))
     run_id = uuid.uuid4().hex
     folder = desk.file("validation-" + run_id)
     cfg = desk.write_config()
@@ -155,7 +158,11 @@ def execute(args, snapshot, verify):
                     save_owned(f"validation-{run_id}/manifest.json", desk.encode(snapshot["manifest"]))
                     result = verify(args, validation_stamp=stamp)
                 else:
-                    count = _step(stage, folder, snapshot["paths"])
+                    if stage == "pytest" and getattr(args, "jobs", 1) > 1:
+                        from scripts import harness_parallel
+                        count = harness_parallel.run(folder, args.jobs, snapshot)
+                    else:
+                        count = _step(stage, folder, snapshot["paths"])
                     if stage == "pytest":
                         record["passed"] = count
                 record["stageMs"][stage] = elapsed() - step_started

@@ -1,0 +1,22 @@
+.relay-comparison { margin-top: 16px; }
+.relay-comparison .panel-head { flex-wrap: wrap; gap: 6px; }
+.relay-comparison > p { padding: 18px; color: var(--sub); }
+.relay-comparison small { color: var(--sub); }
+.comparison-body {
+  padding: 16px 20px;
+  display: grid;
+  grid-template-columns: minmax(320px, 2fr) minmax(380px, 3fr);
+  gap: 28px;
+  align-items: center;
+}
+.comparison-period { font-weight: 600; color: var(--blue); margin-bottom: 9px; }
+.comparison-body p { line-height: 1.9; }
+.comparison-body small { display: block; margin-top: 9px; }
+.comparison-body table { min-width: 0; width: 100%; table-layout: fixed; }
+.comparison-body th, .comparison-body td { text-align: right; padding: 6px 12px; position: static; }
+.comparison-body th:first-child { text-align: left; }
+.comparison-body tr > :nth-child(3) { background: #eef5ff; font-weight: 600; }
+@media (max-width: 860px) {
+  .comparison-body { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 14px; }
+  .comparison-body th, .comparison-body td { font-size: 12px; padding: 6px 3px; white-space: normal; overflow-wrap: anywhere; }
+}

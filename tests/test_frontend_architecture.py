@@ -155,3 +155,14 @@ def test_trip_review_distinguishes_selected_fills_from_stock_chart():
     assert 'workspace<Evidence>("trade-review"' in review and "fetch(" not in review
     assert all(part in review for part in ("data.id !== id", "data.code !== code", "data.revision !== revision",
                                            "abort.signal.aborted", "流水时间", "计入股数", "单笔无法判定"))
+
+
+def test_selected_day_relay_comparison_is_shared_and_read_only():
+    src = ROOT / "frontend/src"
+    for name in ("App.tsx", "components/EmotionPage.tsx"):
+        assert '<RelayComparison key={date} date={date}' in (src / name).read_text(encoding="utf-8")
+    panel = (src / "components/RelayComparison.tsx").read_text(encoding="utf-8")
+    api = (src / "api/relayComparison.ts").read_text(encoding="utf-8")
+    assert "fetch(" not in panel and "controller.abort()" in panel and "data?.trade_date === date" in panel
+    assert '"/api/v1/relay-comparison?' in api and "data.trade_date !== date" in api and "data.read_only !== true" in api
+    assert "共同样本" in panel and "全市场可核复牌" in panel and "不参与评分" in panel

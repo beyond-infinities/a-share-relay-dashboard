@@ -1,0 +1,10 @@
+.short-feedback { container-type: inline-size; }
+.feedback-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 12px; }
+.feedback-grid article { background: color-mix(in srgb, currentColor 3%, transparent); padding: 14px; border-radius: 10px; }
+.feedback-grid h3, .feedback-grid dl div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.feedback-grid h3 { font-size: 15px; margin: 0 0 10px; }
+.feedback-grid dl, .feedback-grid dd { margin: 0; }
+.feedback-grid dl div { padding: 5px 0; }
+.feedback-grid dd { font-variant-numeric: tabular-nums; }
+.short-feedback p { font-size: 13px; line-height: 1.65; margin: 10px 0 4px; }
+.short-feedback small, .feedback-grid dt { font-size: 12px; font-weight: 400; opacity: .8; }

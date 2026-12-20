@@ -22,6 +22,8 @@ import pandas as pd
 from src.analytics import build_broken_high_boards, enrich_zt_pool, prepare_prev_lianban_display
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.common.stock_codes import get_benchmark_for_code
+from src.cycle_evidence import cycle_axes
+from src.relay_market_sample import _previous_candidate
 from src.storage.sqlite_market import _split_attribution_topics, effective_source_status
 
 
@@ -480,7 +482,9 @@ def load_day_data_readonly(
             "summary": summary,
             "cycle_history": _read_only_frame(
                 conn,
-                "SELECT trade_date, emotion_score, emotion_phase FROM daily_summary "
+                "SELECT trade_date, emotion_score, emotion_phase, "
+                + ("total_amount" if "total_amount" in summary else "NULL AS total_amount")
+                + " FROM daily_summary "
                 "WHERE trade_date < ? AND trade_date GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' "
                 "AND strftime('%Y%m%d',substr(trade_date,1,4)||'-'||substr(trade_date,5,2)||'-'||"
                 "substr(trade_date,7,2),'+0 days')=trade_date ORDER BY trade_date DESC LIMIT 29",
@@ -510,6 +514,11 @@ def load_day_data_readonly(
                 conn,
                 "SELECT * FROM tier_promotions WHERE trade_date = ? ORDER BY from_tier ASC",
                 trade_date,
+            ),
+            "prior_topics": _read_only_frame(
+                conn,
+                "SELECT * FROM zt_daily_attributions WHERE trade_date = ?",
+                _previous_candidate(trade_date) or "",
             ),
             "daily_attributions": _read_only_frame(
                 conn,
@@ -869,7 +878,16 @@ def build_cycle_observation(
     }
 
 
-def snapshot_cycle(data: Mapping[str, Any] | None, trade_date: str, themes: list) -> dict[str, Any]:
+def _observed(rows, trade_date, themes, path, source, evidence=(), outcomes=()):
+    current = build_cycle_observation(rows, trade_date, theme_rows=themes)
+    previous = _previous_candidate(trade_date)
+    prior = [row for row in rows if previous and row["trade_date"] <= previous]
+    baseline = build_cycle_observation(prior, previous or "")["cycles"]["market"]
+    return current | {"source": source, "axes": cycle_axes(current, baseline, path, evidence, outcomes)}
+
+
+def snapshot_cycle(data: Mapping[str, Any] | None, trade_date: str, themes: list,
+                   history_db_path: Path | str | None = None) -> dict[str, Any]:
     """Use one SQLite snapshot for both the selected session and its comparison series."""
     summary = (data or {}).get("summary") or {}
     rows = []
@@ -877,7 +895,11 @@ def snapshot_cycle(data: Mapping[str, Any] | None, trade_date: str, themes: list
         rows = _json_value(_frame(data.get("cycle_history")).to_dict(orient="records"))
         display = prepare_prev_lianban_display(summary, data.get("prev_zt_pool"))
         rows.append({"trade_date": trade_date, **_summary(display)})
-    return build_cycle_observation(rows, trade_date, theme_rows=themes) | {"source": "daily_summary"}
+    def records(key):
+        return _json_value(_frame((data or {}).get(key)).to_dict(orient="records"))
+
+    return _observed(rows, trade_date, themes, history_db_path, "daily_summary",
+                     records("prior_topics"), records("prev_zt_pool"))
 
 
 def load_cycle_observation_readonly(
@@ -909,11 +931,13 @@ def load_cycle_observation_readonly(
         win_rate = "prev_lb_win_rate" if "prev_lb_win_rate" in fields else "NULL"
         rows = conn.execute(
             "SELECT trade_date, emotion_score, emotion_phase, max_height, zt_count, "
-            f"lianban_count, dt_count, zb_rate, prev_lb_avg_pct, {win_rate}, promo_lb_rate "
-            "FROM hist_market_daily WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 30",
+            f"lianban_count, dt_count, zb_rate, prev_lb_avg_pct, {win_rate}, promo_lb_rate, "
+            + ("total_amount " if "total_amount" in fields else "NULL ")
+            + "FROM hist_market_daily WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 30",
             [trade_date],
         ).fetchall()
         columns = ["trade_date", "emotion_score", "emotion_phase", "max_height", "zt_count", "lianban_count", "dt_count", "zb_rate", "prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate"]
+        columns.append("total_amount")
         market_rows = [dict(zip(columns, row)) for row in reversed(rows)]
         if feedback is not None and market_rows and market_rows[-1]["trade_date"] == trade_date:
             for key in ("prev_lb_avg_pct", "prev_lb_win_rate", "promo_lb_rate"):
@@ -923,7 +947,7 @@ def load_cycle_observation_readonly(
         return result | {"status": "missing", "reason": "cycle_snapshot_unavailable"}
     finally:
         conn.close()
-    return build_cycle_observation(market_rows, trade_date, theme_rows=theme_rows)
+    return _observed(market_rows, trade_date, theme_rows, path, "hist_market_daily")
 
 
 def build_anomaly_space_rows(candidate_rows: Sequence[Mapping[str, Any]], trade_date: str) -> dict[str, Any]:

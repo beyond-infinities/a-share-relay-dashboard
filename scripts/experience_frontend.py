@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, urlparse
 
 from src.experience_anomaly import load_anomaly_readonly
 from src.experience_emotion import load_emotion_readonly
+from src.experience_relay_comparison import load_relay_comparison
+from src.short_feedback import load_short_feedback
 from src.experience_radar import load_radar_day_readonly, load_radar_readonly
 from src.experience_rotation import load_rotation_readonly
 from src.experience_kline import load_stock_chart_readonly
@@ -242,7 +244,7 @@ def build_api_payload(
     trade_date = context["trade_date"]
     data = _attach_concept_tags(data, concept_path)
     theme_observation = load_theme_observations_readonly(trade_date, concept_path)
-    cycle_observation = snapshot_cycle(data, trade_date, theme_observation.get("rows", []))
+    cycle_observation = snapshot_cycle(data, trade_date, theme_observation.get("rows", []), concept_path)
     candidate_rows = []
     if data is not None and hasattr(data.get("zt_pool"), "to_dict"):
         candidate_rows = data["zt_pool"].to_dict(orient="records")
@@ -429,9 +431,12 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(result)
             return
-        if parsed.path in {"/api/v1/emotion", "/api/v1/rotation"}:
+        readers = {"/api/v1/emotion": load_emotion_readonly, "/api/v1/rotation": load_rotation_readonly,
+                   "/api/v1/short-feedback": load_short_feedback,
+                   "/api/v1/relay-comparison": load_relay_comparison}
+        if parsed.path in readers:
             view = parsed.path.rsplit("/", 1)[1]
-            reader = load_rotation_readonly if view == "rotation" else load_emotion_readonly
+            reader = readers[parsed.path]
             params = parse_qs(parsed.query, keep_blank_values=True)
             try:
                 if set(params) != {"date"} or len(params["date"]) != 1:

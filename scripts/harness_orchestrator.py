@@ -238,7 +238,7 @@ def _reserve(row, owner, note):
     return binding
 
 
-def start(args: argparse.Namespace) -> dict:
+def start(args: argparse.Namespace, *, team_required=False) -> dict:
     state = desk.owner(args)
     if args.command != "begin":
         _check_scope(args.expect)
@@ -264,10 +264,24 @@ def start(args: argparse.Namespace) -> dict:
         desk.require(stage == "ready" and args.command in ("start", "begin"), "request is not ready")
         binding = _reserve(row, state["owner"], "")
         if args.command == "begin":
-            incremental.prepare(args, binding)
+            if team_required:
+                binding["teamRequired"] = True
+            if args.review_first:
+                desk.require(desk.flow.delegated(journal), "review-first requires delegated review")
+                binding["reviewFirst"] = True
+            incremental.prepare(args, binding, _save_binding)
         _persist(binding, row, "reserved", args.expect)
     elif existing["phase"] == "reserved":
         binding = existing
+        if "pendingPlan" in binding:
+            desk.require(args.command == "start" and stage == "ready", "inspect reserved start")
+            incremental.prepare(args, binding, _save_binding)
+            _persist(binding, row, "reserved", args.expect)
+        if "opening" in binding:
+            opening = binding["opening"]
+            desk.require(opening["registration"] == args.expect
+                         and desk.digest(desk.encode(opening)) == binding.get("openingCandidate"),
+                         "reserved registration changed")
         if stage == "active":
             _preceded_by(binding, journal)
         elif stage == "returned" and binding.get("previousTaskId") and binding["ticket"] != args.ticket:
@@ -285,6 +299,8 @@ def start(args: argparse.Namespace) -> dict:
             desk.require(existing["ticket"] == args.ticket, "harness binding ticket changed")
         binding = _reserve(row, state["owner"], args.note.strip())
         binding["previousTaskId"] = existing["taskId"]
+        if existing.get("reviewFirst"):
+            binding["reviewFirst"] = True
         _persist(binding, row, "reserved", args.expect)
     else:
         desk.require(existing["ticket"] == args.ticket, "harness binding ticket changed")
@@ -310,7 +326,10 @@ def start(args: argparse.Namespace) -> dict:
         return dict(result=RESULT_STARTED, requestId=row["id"], ticket=row["ticket"], revision=args.expect,
                     requestStage="active", firstBatchChecked=True, next="continue_in_session")
     recovered = existing and existing is binding
-    return _summary(row, binding, runtime, RESULT_RECOVERED if recovered else RESULT_STARTED)
+    result = _summary(row, binding, runtime, RESULT_RECOVERED if recovered else RESULT_STARTED)
+    if recovered:
+        result["revision"] = args.expect
+    return result
 
 
 def status(args: argparse.Namespace) -> dict:
@@ -413,13 +432,31 @@ def validate(args: argparse.Namespace) -> dict:
     desk.require(_runtime_for(binding)["requestState"] == "active", "runtime not active")
 
     def execute(command):
-        if command.command == "validate":
+        if command.command == "validate" or command.for_review:
             team.require_integrated(binding)
         snapshot = review.candidate(command.expect, binding["taskId"], include_paths=True)
         if command.command == "preview":
             return incremental.preview(command, snapshot, incremental.impact(snapshot, binding, journal))
         desk.require(command.note.strip(), "verification note is required")
-        return validation.execute(command, snapshot, verify)
+        if command.finish or binding.get("reviewFirst") or any((args.preview_run, args.candidate, args.reviewer,
+                                              args.evidence, args.review_result)):
+            # A return or manual verdict revokes delegated closure, not permission to resubmit.
+            desk.require(binding.get("reviewFirst") or desk.flow.delegated(journal)
+                         or (command.finish and (command.manual or binding.get("previousTaskId"))),
+                         "review-first requires delegated review")
+            binding["preReview"] = incremental.check_review(args, snapshot)
+            binding["reviewFirst"] = True
+            _persist(binding, row, "active", args.expect)
+        result = validation.execute(command, snapshot, verify)
+        if command.finish and result["next"] == "independent_review" and not command.manual:
+            # Re-enter the operation, never the CLI or its lock. Use only the
+            # ticket issued by this validation and the review just checked.
+            close = argparse.Namespace(**vars(command))
+            close.command, close.ticket = "finish", result["ticket"]
+            closed = finish(close)
+            for field in ("result", "ticket", "requestStage", "next"):
+                result[field] = closed[field]
+        return result
 
     return events.dispatch(args, execute)
 
@@ -437,6 +474,9 @@ def verify(args: argparse.Namespace, *, validation_stamp=None) -> dict:
         desk.require(row["receipt"]["status"] == "active" and binding["phase"] == "active"
                      and row["ticket"] == binding["ticket"], "request is not the bound active version")
         team.require_integrated(binding, full=validation_stamp is not None)
+        if binding.get("reviewFirst"):
+            desk.require(validation_stamp and binding.get("preReview", {}).get("candidate")
+                         == validation_stamp["candidate"], "reviewed full validation required")
         desk.require(args.note.strip(), "verification note is required")
         desk.require(_runtime_for(binding)["requestState"] == "active", "runtime not active")
         identity = review.candidate(args.expect, binding["taskId"])["candidate"]
@@ -472,6 +512,10 @@ def finish(args: argparse.Namespace) -> dict:
     if stage == "verify":
         desk.require(binding["ticket"] == row["ticket"], "harness binding ticket changed")
         proof = review.checked_review(args, row, journal)
+        if binding.get("reviewFirst"):
+            pre = binding.get("preReview", {})
+            desk.require(all(proof[k] == pre.get(k) for k in ("candidate", "reviewer", "evidence")),
+                         "review differs from pre-validation record")
     else:
         desk.require(len(journal["events"]) >= 2, "missing verification history")
         _preceded_by(binding, journal)
@@ -503,14 +547,23 @@ def parser() -> argparse.ArgumentParser:
         cmd.add_argument("--ticket", required=True)
         cmd.add_argument("--expect", required=True)
         if name == "begin":
+            cmd.add_argument("--review-first", action="store_true")
             cmd.add_argument("--paths", nargs="+", required=True)
         if name == "preview":
+            cmd.add_argument("--for-review", action="store_true")
+            cmd.add_argument("--refresh", action="store_true")
             cmd.add_argument("--focus", nargs="+")
         if name == "start":
             cmd.add_argument("--mode", choices=(MODE_IN_SESSION,), default=MODE_IN_SESSION)
         if name in ("verify", "rework"):
             cmd.add_argument("--note", required=True)
         if name == "validate":
+            cmd.add_argument("--finish", action="store_true", help="close only with a current delegated review")
+            cmd.add_argument("--preview-run")
+            cmd.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
+            for key in ("candidate", "reviewer", "evidence"):
+                cmd.add_argument("--" + key)
+            cmd.add_argument("--review-result", choices=("passed", "blocked", "insufficient"))
             cmd.add_argument("--note", default="本地校验通过，等待验收")
         if name in ("verify", "validate"):
             cmd.add_argument("--manual", action="store_true", help="require a personal verdict on this candidate")

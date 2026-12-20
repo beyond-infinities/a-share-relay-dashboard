@@ -35,9 +35,10 @@ def _safe_file(name):
     desk.local_path(name)
 
 
-def parse_jobs(spec, allowed):
+def declared_jobs(spec, parent=()):
+    """Validate a complete, explicit declaration before changing the registration."""
     desk.require(isinstance(spec, list) and spec, "specify a nonempty task list")
-    jobs, taken = {}, set()
+    jobs, taken = {}, {name.casefold() for name in parent}
     for item in spec:
         desk.require(isinstance(item, dict) and set(item) <= {"id", "paths", "needs"}, "invalid task")
         key, paths, needs = item.get("id"), item.get("paths"), item.get("needs", [])
@@ -48,7 +49,7 @@ def parse_jobs(spec, allowed):
         for name in paths:
             _safe_file(name)
             folded = name.casefold()
-            desk.require(name in allowed and folded not in taken, "unregistered or overlapping worker file")
+            desk.require(folded not in taken, "overlapping worker file")
             desk.require(not any(folded.startswith(p + "/") or p.startswith(folded + "/") for p in taken),
                          "worker file/directory collision")
             taken.add(folded)
@@ -61,6 +62,12 @@ def parse_jobs(spec, allowed):
         ordered.extend(ready)
         pending = [key for key in pending if key not in ready]
     return [jobs[key] for key in ordered]
+
+
+def parse_jobs(spec, allowed):
+    jobs = declared_jobs(spec)
+    desk.require(all(p in allowed for job in jobs for p in job["paths"]), "unregistered worker file")
+    return jobs
 
 
 def ready(jobs):

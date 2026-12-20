@@ -212,12 +212,14 @@
 - `overview` 只读检查主写登记、开放与损坏记录、旧序列、工作区和当前绑定。输出 revision、ownerMatch、next，检查通过后带 open、damagedCount、candidate、changedCount 等。开放单只含编号、阶段和票据。单一待开发项建议 start，多项提示 choose_order，空队列 idle。已有未完成序列先按原流程处理，已结束的旧登记不拦截新任务。`status [--id ID]` 保留单条详细运行状态。
 - `overview --brief` 复用一次只读主工作树检查，核对登记与分支基线。返回 `audited=false`，以 openCount 代替清单，省略候选和文件审计。送验后提示 `inspect_candidate`。此结果不授予写入或关单权限。
 - `begin / start / preview / validate / verify / rework / finish` 每次携带 id、ticket、expect。使用非阻塞的 `harness.lock` 串行处理控制器操作，保留原有写锁、版本校验和 runtime CAS。批量检查公开路径时只调用一次 Git 忽略规则查询，逐路径的类型、禁写与权限检查保留。
-- `begin --paths FILE...` 只接收当前主写和指定 ready 票据。检查绑定、未结单和序列，先按旧登记审计工作区。合并显式路径、已核对的已有改动及工程交接，更新登记，再执行首批写前检查和领取。成功返回 revision、ticket、requestId、requestStage、firstBatchChecked、result、next。中断后先重查登记，已登记未领取时用新版本和 `start` 补齐。不能认领主写、跳过用户确认或扩大到未经审计的已有改动。
+- `begin --paths FILE...` 只接收当前主写和指定 ready 票据。检查绑定、未结单和序列，先按旧登记审计工作区。合并显式路径、已核对的已有改动及工程交接，更新登记，再执行首批写前检查和领取。成功返回 revision、ticket、requestId、requestStage、firstBatchChecked、result、next。中断后先重查登记和概览，按当前版本用 `start` 补齐。工作树和前置复核模式在更新登记之前就保存 reserved 绑定与 pendingPlan，保留必需的 teamRequired、reviewFirst 标记及原始清单和分支基线。恢复时若登记尚未写入，先补原登记。若已经登记，须逐项匹配任务、文件、分支和 HEAD，不重复登记。保存 opening 后移除 pendingPlan。若在推进运行状态时中断，接续必须匹配 opening 摘要与已经确定的登记版本。恢复成功返回实际 revision。不能认领主写、跳过用户确认或扩大到未经审计的已有改动。
 - 私有 `harness-controller.json` v1 保存 version、requestId、ticket、phase、mode、taskId、dispatchId、messageId、threadId、owner、created、updated 和可选返工说明 rework 与原运行编号 previousTaskId。阶段为 reserved、active、verify、done。先保存 reserved 再推进 runtime 和回执。返工仅从 verify 或 returned 开始，以该轮票据派生新的运行编号，旧送验记录保留。返工的 active 回执成功后才建立新运行记录。预留期间收到用户通过时沿用原候选关单，收到退回则仅接续一次返工。送验时 dispatch 为 completed、process 为 exited。关闭以实际 done 回执为准，随后将 runtime 请求经 accepted 同步到 done，最后更新绑定。写入中断可按当前票据恢复。送验记录落盘后若先收到用户决定，按历史票据逐步核对并补齐缺少的状态。
 - `impact` 按当前 id、ticket、expect 读取 active 或 verify 候选，返回 candidate、scope、paths 和可选 baseCandidate。`begin` 在绑定内保存 opening 清单和 openingCandidate，记录更新后的登记版本、当前运行标识、暂存索引和文件摘要。全量送验时同一格式清单写入私有 `validation-<runId>/manifest.json`。返工按上轮 verify 回执中的摘要与运行编号核对。比较开工时（opening）或上轮送验（previous_verify）以来的变化，含恢复原状的路径。暂存索引变化、旧版或缺证回到 workspace。若可对照清单的登记版本已改变，返回 requiresHistoryReview=true 并强制预检全量，需核对提交历史和差异。结果仅辅助选测和补审。
 - `preview [--focus FILE...]` 仅限绑定的 active 票据，focus 只能缩小到本次变化的路径。协作模块运行控制器、登记与收件测试，文档运行契约测试，测试文件运行自身，其他 Python 模块尝试匹配同名测试。无映射时运行全量。可信基线未变化时返回 unchanged 和 suite=none。实际运行返回 previewed、suite=targeted 或 full、tests、passed、runId、elapsedMs 等。执行后重新核对候选与票据。预检始终 submitted=false，不写送验进度和测试证明。日志仅写入本机 `preview-<runId>` 目录。
+- `preview --for-review` 要求工作树已集成，从预检的同一次审计返回 candidate、changedCount、scope、paths 与适用的 baseCandidate、requiresHistoryReview。focus 只限定测试，不删减复核路径。有实际预检证据时产生 `review_ready` 事件，next 为 independent_review，需求保持 active。unchanged 不提示复核。
 - 需求 v2 回执沿用原格式。工程主写在用户明确决定的 ready 事件上可加 `delegate_review=true`。重新提案、暂缓、用户退回或送验时指定 manual 均取消当轮委托。旧事件默认没有委托。控制器 verify 事件写入 candidate，可附 `manual=true`。候选摘要包含登记版本、运行编号、Git 暂存差异和已审计路径的实际文件模式与内容摘要，删除单独标记。
 - `validate [--note TEXT] [--manual]` 仅接受绑定的 active 票据。前后各审计一次实际候选。顺序执行改动 Python 文件的编译、配置加载、`git diff --check HEAD` 和全量离线 `pytest -v`。测试限时 30 分钟，退出成功且最终摘要仅含正数通过项才送验。在 verify 回执增加可选的 `validation={runId,candidate,passed,elapsedMs}`，依次为本次运行的 32 位十六进制编号、同轮候选、通过数及送验前本地毫秒数。送验后返回最新票据、候选、下一步及耗时。测试通过不能代替复核。
+- `validate --finish` 要求提供 preview-run、candidate、reviewer、review-result=passed 和 evidence。沿用同一次控制器锁，在全量通过并写入 verify 后用其新票据调用 finish，保留独立审查和最终候选复核。成功只发布 closed 终态，返回 done 票据和本次全量统计。elapsedMs、stageMs 对应 validate，不含关单。亲验或已退回时，即使首次送验未启用前置复核，本次组合命令也只停在 verify，返回 user_verdict。中断时进度不能代替回执，查核最新票据后只补缺失步骤。
 - `progress [--id ID]` 仅报告最近一次校验。私有 `harness-validation.json` v1 原子保存 requestId、runId、candidate、stage、status、passed、elapsedMs 和 stageMs。阶段为 compile、config、diff、pytest、verify，进度在阶段切换和结束时写入，最终耗时含送验。状态为 running、failed 或 verified。无匹配返回 unknown，每轮使用自己的运行锁，查询者只读探测。锁已释放但记录仍在运行时显示 interrupted，探测期间记录发生变化提示 reread。文件操作异常只返回简要提示，避免回显本机路径。进度不参与授权。失败先核对原单及当前票据，已写入的 verify 只补后续步骤。测试日志仅在本机 `.agent-local/validation-<runId>/pytest.log` 保留。
 - `event --id ID --expect REVISION [--after EVENT_ID] [--wait SECONDS]` 读取最近一次本地结果。preview、validate、首次 verify 与关单返回事件标识及 completed、decision 或故障提示。私有 `<id>.signal.json` v1 只存 requestId、eventId、revision、ticket 和 outcome。写信号前在短锁内复查主写、登记及票据，进度与清单保存前也检查登记和主写。信号落盘失败不回滚回执。预检和校验执行失败时命令仍以非零退出，尽力留下 failed。读取时复核票据、阶段和委托，冲突返回 stale。已读或无记录默认返回 none，可等待 0 至 1800 秒，期限到返回 timeout。等待时本机每半秒只读信号文件，不持控制器锁，不调用模型。信号仅提示接续，不触发写入、外发或跨会话唤醒。
 - 受托 `finish` 核对 verify 票据、候选和运行状态，重新审计工作区。成功时 done 记录 `by_user=false` 及 `review={candidate,reviewer,evidence,tests,review_result,test_result}`。两个结果字段均要求 passed，缺失或失败无法关单，历史重放同样校验。存在 validation 时从回执生成测试证据，禁止冲突覆盖。旧版 verify 仍需主写提供测试证据。复核者身份与结论由主写据实记录。无委托时保留用户验收路径。已 accepted 时可直接 finish。重复处理 done 只核对或补齐运行记录，不重复写验收，不自动发送消息或提交代码。
@@ -225,13 +227,20 @@
 <a id="harness-team"></a>
 #### 3.5.4 单会话调度的工作树开发试点
 
-`python -B -m scripts.harness_team <操作> --id ID --expect REVISION --ticket TICKET` 仅适用于原主写和绑定的 active 回执，沿用控制器锁。父会话核对真实用户授权并分配普通开发 worker，程序不调用模型、不自动派单。全部操作限制在同一需求内。工作树只隔离文件，系统权限由客户端负责。
+- 自动检查沿用相同的票据和登记。open 返回 round、returnFile、autoCheckAvailable。watch 校验当前轮次，有界等待 0 到 1800 秒，等待期不占控制器锁。各工作树交回文件绑定轮次、任务和全部分配文件的字节摘要。触发前在锁内复查当前状态，并持久记录已消费。handoff 的 waitMs、detectedMs 和 preflightMs 分别记录等待、最后一份交回到检测、检测到测试启动的时间。文件摘要仅用于检测漂移。自动检查不集成、不验收。
+- 委托单可启用 review-first。预检回执绑定任务、登记、票据、候选、全部公开文件摘要、运行号和通过数。全量启动前匹配预检回执及主写提供的独立复核通过记录，返工沿用前置要求。关单再次匹配实际候选、复核人和证据。审批事实仍由主写核对，亲验不受替代。 `preview --refresh` 可为无新增差异的当前候选重跑预检。人工退回或改亲验后仍可补审送验，不能恢复委托关单。
+- 全量分片为同一份公开源码的独立副本，各自收集完整测试列表。已知慢模块按相对开销调度，独立的工作树测试可按函数拆开，新增模块自动纳入。每份收集顺序一致，分配集合与实际通过节点逐项核对。漏测、重复、跳过、警告、超时或任一分片失败均不送验。只有主进程可登记全量结果。
 
+`python -B -m scripts.harness_team <操作> --id ID --expect REVISION --ticket TICKET` 只供原主写使用。prepare 使用 ready 票据，其余操作使用绑定的 active 票据，沿用控制器锁。父会话核对真实用户授权并分配普通开发 worker，程序不调用模型、不自动派单。全部操作限制在同一需求内。工作树只隔离文件，系统权限由客户端负责。
+
+- **prepare** 使用 plan 的任务数组、tier、by-user 和 interfaces-ready，可附 review-first 和主写专属 paths。先检查授权、文件重叠和依赖图，再用合并路径执行 begin、plan、open。返回开工回执字段与首轮分配，next 为 assign_workers。绑定写入 teamRequired，计划缺失时 status 返回 unplanned，禁止送验。此时核对已领取的回执后补 plan。
 - **plan** 从标准输入接收 JSON 数组，每项含 id、paths 和可选 needs。编号为小写字母开头的短标识，依赖引用同一清单。文件必须为登记内精确路径，不能重叠、跨目录别名、指向私有路径或形成环。`--tier small` 返回 solo，module 返回 solo_review。parallel 和 architecture 先给出 agree_interfaces，用户已授权、接口与集成次序明确后加 `--by-user --interfaces-ready` 才能排队。未获授权不进入工作树流程。维持用户指定的独立复核要求。
 - **open** 从依赖已集成的任务中按拓扑顺序选取最多两个，返回 assignments，含任务编号、相对目录、隔离分支与精确文件。使用私有 `.agent-local/wt-<批次>` 下的本地 Git 数据库，从主库本机 HEAD 读取一层提交，不设置远程。同一批工作树的分支为 `harness/<批次>/<任务>`，叠加同一份已审计公开工作区快照。下一批开工前比对上批集成后的文件及暂存索引摘要，有变化则停止。主仓库分支、索引和 worktree 列表保持不变。私有配置、数据库、交接与凭据不分配给开发者。
+- 创建目录前保存 opening 和轮次，创建完成并重验后才发出分配。中断时 open 复核同一轮完整快照，拒绝覆盖缺损的目录。工作树含独立交回脚本且整个计划各轮均未分配该脚本及其大小写别名时附 returnArgs，按顺序为 `-I`、`-B`、`scripts/harness_return.py`、round、任务 id 和有序 paths。仅在分配的工作树根执行，独占创建 `.harness-return`。交回文件始终不参与集成。
 - **check** 等所有 worker 停笔并由主写读过实际差异后执行。检查主目录、工作树、分支、索引与文件摘要，包括未跟踪和忽略的改动。仅自动接收约定目录已有父目录中的 UTF-8 文本新增和修改，删除、链接及越界均拒绝。在测试前和集成前都核对目标父目录、UTF-8 和空字节。两个工作树最多并行执行两组本地 pytest。变动测试文件及 Python 模块选对应测试，文档选契约测试，无法匹配时扩大到全量。子进程不继承主写身份，使用各自临时目录与空配置。退出成功且终态只含通过数才计通过。失败保持 open，修正后再检查。测试汇总不代替主写全量验证。
 - **integrate** 必须处于 passed 或 integrating。主写复核最新票据、登记、暂存索引和各文件。按约定次序逐文件替换，保留其他改动。若写入中断，同一命令只接续原值或已核对的目标值。全部回读后将本批任务标为 integrated。后继依赖从集成后的新快照开始。待所有批次 complete 后再按单会话流程送验、独立 QA、关单。
-- **status / stop** 读取本轮进度或停止尚未进入集成的计划。停止后不清理原文件，只有重新核对和排期才能继续。记录在私有 `team-<运行摘要>.json` v1，含版本、任务关联、登记、票据、任务依赖、阶段、分支批次、文件摘要及检查结果。planned、open、passed、integrating、complete 和 stopped 分开记录。检查用时仅指本地测试，不代表模型运行时间。
+- **collect --round ROUND** 由主写核对交回差异后调用。若 open，交回未齐返回 timeout，已齐则沿用 watch 的一次性检查，检查未通过返回 inspect_checks。两者均非零退出，已消费的失败不会重试。passed 或 integrating 直接核对并集成，随后自动为已授权依赖开下一轮，返回 assign_workers。全部完成返回 complete 与 next=preview，同轮重复读取不重测、不重写。旧轮次不得操作下一轮。
+- **status / stop** 读取本轮进度或停止尚未进入集成的计划。停止后不清理原文件，只有重新核对和排期才能继续。记录在私有 `team-<运行摘要>.json` v1，含版本、任务关联、登记、票据、任务依赖、阶段、分支批次、文件摘要及检查结果。planned、opening、open、passed、integrating、complete 和 stopped 分开记录。检查用时仅指本地测试，不代表模型运行时间。
 
 `metrics` 返回 rounds、jobs、passed、failedJobs、retries、wallMs、workerMs、peakJobs、ok。passed 累计各批最后一次测试的执行数，跨组可能重复。wallMs 为各批最后一次测试的实际等待时间之和，workerMs 累计每个进程的用时。耗时不包含模型排队和分配时间。冲突诊断只报告分类和数量，授权仍由主写核对。
 
@@ -247,6 +256,9 @@
 - `src.anomaly_projection.project_space` 假设基准及等待期收平、适用涨停幅度不变。分别以 T+1 至 T+5 为首板日，`paths[]` 给出 `start, first, second, both_below, release_pp`。每步按模拟前收重算涨停价（四舍五入到分）、滚动 10/30 日线、相对前收空间及严格未触线标记。第二步使用第一步涨停价。触线含等号，末日起步的第二步及双板结论为 null。`release_pp` 相对当日收盘距离，单位为百分点。`trigger_line_headroom_pct` 专指 T+1 空间。最早通过的起始偏移为 `first_start, pair_start`。`groups` 的 `space_release, first_board_untriggered, two_board_untriggered` 仅存对应 `{code}` 引用，明细统一读取 `rows`。不设置接近或回落阈值，不评级或推断监管事实。
 - D16d 在同一载荷增加 `cycle_observation`。首页按 SQLite `daily_summary` 所选日和此前最多 29 个有效日期的盘后快照构建市场大周期和小周期双层观察，并把题材行分为 `old_cycle`、`new_cycle_candidates` 和 `unknown`。市场行同时保留 `support`、`counter_evidence`、`unmet`、`missing`、`evidence_as_of` 和 `big_phase_confirmed`。主升候选只有在连续性证据满足后才确认，单日修复不确认主升。新周期候选不会切换大周期，缺证标为待核，不改历史评分、不回填未来数据、不触发交易。 目标日与首页使用同一份 D04 样本，分差和持续性均使用同源历史。独立的 `load_cycle_observation_readonly` 仍可核对日线重建结果，不能将重建值混入盘后快照。
 - D04 对昨日连板反馈增加展示状态 `prev_lb_sample_status` 和 `prev_lb_sample_count`。`ready` 只表示存在可核的 `yesterday_lianban >= 2` 样本，`missing` 表示样本为空，`pending` 表示字段或样本不可核。状态不是重新评分，缺样本时 `prev_lb_avg_pct`、`prev_lb_win_rate`、晋级率和简报中的昨日连板反馈均显示待核，不用全体涨停或首板样本替代。有效样本保留原值，停复牌匹配、评分和存储路径不变。
+- D04 独立前端对照使用 `GET /api/v1/relay-comparison?date=YYYYMMDD`。仅接收单个合法日期。返回 `schema_version=1, kind=relay_comparison, read_only=true, trade_date, legacy, sample, delta`。不改写两库，不影响原指标、评分、历史曲线、简报及筛选。两页均按所选日展示。
+  - legacy.count 为原口径昨日连板样本数，三项指标沿用该日汇总及明细的缺样本保护。sample.previous_date 为可核前一市场交易日，不按个股最后一根日线回退。跨周末按市场日匹配。跨工作日断档须有同一基准指数两端的有效收盘、且其他快照与市场日线未记录中间交易日，否则待核。本地指数日历也可能不完整，不能据此认定交易所休市。优先核对前日快照涨停家数、板数和明细（snapshot），否则只用前日可核日线（daily_bars），缺证标 unknown。原始范围为前一市场日连板数至少 2 的股票。
+  - sample.raw_count = comparable + suspended + missing。明确当日停牌计 suspended。仅当日交易正常、收盘与前收有效、涨幅有限、晋级状态可核且无昨日停牌冲突时进入共同分母 comparable。缺行及其他不可核归入 missing。全市场可观察的昨停今交易数量 resumed 单列，不计入分母。三项均基于同一组可比股，avg_pct 为涨跌幅均值，win_rate 为涨幅严格大于零的比例，promo_rate 为当日涨停比例。均幅保留两位，比例保留一位。delta 按新减原取两位，单位为百分点。非 ready（empty 或 pending）时新指标为空，任一侧缺证相应差值为空，真实零值保留。
 - `home` 只允许展示盘面汇总、指数、情绪和同步时间等公开字段，明确排除 `daily_summary.notes`。`relay` 含 `funnel`、按过滤条件生成的 `ladder`、可选 `first_board` 以及 `risk.broken_high / limit_up_failed / limit_down`。梯队行的 `concept_tags` 是 DuckDB F10 长期概念，`daily_attribution` 是按日题材的最终显示标签，两者并列且互不替代。`daily_attribution_evidence` 保留原题材、原始原因、来源、时间、AI 初判、纠正和历史。没有接口字段时返回空数组并保留 pending 证据，不从后续行情反推。
 - 原文与明细按日期和代码逐股合并，有效纠正优先，晚到消息保持隔离。授权盘后同步中东财缺原因时，补查智股网同日公开复盘的逐股涨停原因，验证日期、代码、名称和首封时间。只取匹配的涨停原因，不采纳评论、预案或晚间消息。标为 `source_status=post_close` 的资料仅以 `post_close_topics` 展示，附盘后来源，与盘中归因分开，不回填原始涨停池或加入盘中证据。读取页面不触发外部请求。
 - `filters` 固定保留 `min_lianban, concept, industry, board_shape, show_first_board`，便于独立前端在切页或缺数据时恢复当前选择。概念标签可由上层传入，监管徽章可由现有缓存查询传入，接口自身不触发查询。
@@ -477,7 +489,40 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 ---
 
+### 接力盈亏与容错
+
+`GET /api/v1/short-feedback?date=YYYYMMDD` 只读 DuckDB，另读 SQLite 盘后日期阻止跨越已知行情缺口，返回 `short_feedback` v1，含 read_only、trade_date、previous_date、status、groups 与 excluded。入参须为有效日期。沿用 D04 的前一市场日候选及指数校历规则。缺连续日线时 pending，不跨缺口找个股。成交状态、正价、OHLC 次序、正额和今前收与昨收一致性用于可比检查。
+
+- sealed、broken 限昨非 ST 主板 00 / 60，有至少五个市场日前的交易记录，前一日可交易且原标志未涨停。最高等于按分计算的 10% 参考价且非一字，收在板上为封住，其余为炸板。复牌、历史或限价未核、一字在可见候选内单列。缺昨日前一日或早期证据时总数待核。今日 ST 不可比。不能据此断定所有特殊限幅均已识别。
+- relay 按昨日原始涨停且至少两板，含 ST，今日断板照算。total、comparable、suspended、missing 分列可见原样本、共同可比、明确停牌和其他不可核。分母为各组可比数。opening、closing 是今开、今收较昨板价的中位百分比，tail 为开盘第 10 百分位，gap 为前收到开盘、intraday 为开到收的中位百分比。revisited、recovered 为最高、收盘达到昨板价的百分比。locked_down 是一字跌停数，连板另列断板数 failed 与跌停百分比 limit_down。今日封跌停标志沿用库值，未回算存量。
+- 仅观察已存记录，样本可能不全。零可比的结果为 null，状态 ready 表示至少一组可比。价格触及不证明可成交，不参与评分。
+
+### 周期分层对照
+
+首页与情绪页共用 `cycle_observation.axes`，无所选日则为 null。as_of 是观察日。prior_date、background 只展示紧邻可核日及其原大阶段名称，不能据此确认趋势。原 cycles、分数、确认与评分公式不变。主路径读取 SQLite 盘后快照，历史观察使用 hist_market_daily 并标识来源，两种评分不混合。跨周末取周五，其他缺口暂停对照，不把缺失计作弱势。
+
+- environment 显示上证涨跌幅、同源正成交额环比、同日历史日线中交易状态为 1 且涨跌幅有效的上涨与下跌数。仅代表有记录部分。feedback 沿用原 22、40、60、78 分界描述冰点、低位、中位、强势、过热。delta 对比相邻可见日，strong_days 在至多 30 日窗口内跨强势和过热累计。分数走弱或持平不标修复。分数回升且当前低于 60 或前日低于 40 时，昨连平均溢价为正才标修复观察。其余回升标增强。不因延续遮蔽当日跌停、炸板或负溢价，不自动切换大周期或给出仓位。历史重建晋级率为空时，均幅可能使用其他群体，分层对照的昨连溢价与红盘率均待核。
+- themes.stages 沿用当日 D16b 可见题材及新老范围。outcomes 按昨日同期可核的原始归因与今日可见题材名精确匹配，再看今日昨涨停池下跌数及其中昨连板的下跌数。仅采用取证与入库时刻均在昨日且顺序可核且来源状态 available 的原记录，排除改口、事后回填和缺时间，缺归因、范围重叠、未匹配分列。分母为各组涨跌幅可核数。仅供观察分布，不代表当时可知的今日分组、可成交性或传导因果。
+
+### 仓位与风险复盘
+
+`POST /api/v1/workspace/trade-position` 为私有只读操作，沿用本机同源工作区校验。仅接收有效 date（YYYYMMDD）及布尔 summary。账本以 SQLite 只读事务按日读取，不建库、不记录使用事件、不触发同步。首页需主动点开，摘要不返回代码、方向明细或价格。完整视图由当日复盘或交易回合的入场日、退出日进入，范围是该日可见的全部成交，切日或切回合清除。
+
+结果含 read_only、date、summary、status、count、skipped、sequence 与 events。unavailable、no_records 不证明无成交，partial 单列不可核笔数，ready 仅说明可见行通过检查。time 是流水记录时间，可能为委托时间或由分钟补零。sequence 仅比较首次买卖记录，不证明实际成交先后，同刻标记 same_stamp，缺时刻放末尾且不推买卖顺序。成交事实与当日涨停归因是两类资料，不追认当时知道的逻辑。无账户标识时不能认定两笔属于同一账户。账户、计划、上限、实际与偏差均保留 null，不从流水推断仓位、决策、旧仓已清或收益。
+
+私有只读 `POST /api/v1/workspace/trade-position-evidence` 仅接收 date 和 text，后者为本机用户选择的 UTF-8 JSON 原文。版本 1 需 version、date、account（别名）、currency（CNY）、as_of、plans 和 decisions。每条复制同一账户、日期、币种。时间按当日北京时间 HH:MM:SS。计划需唯一 version、at、reason、source、target 与 cap（百分数 0 至 100，最多两位小数，至少一项有值）。只用严格早于观察时刻的最近一条「当时计划」，同秒版本冲突拒绝，整份替代不补旧值。事后回忆与模型建议仅作对照。用户声明的决策给出 at、code、role（原仓或新交易）、reason、invalidation、intent（主动集中、分散或待核）、thesis。输出只含截至观察时刻的记录。此输入不读写文件路径、不与账本合并、不保存，不识别券商原始文件。
+
+### 资产快照与仓位偏差
+
+`trade-position-evidence` v1 可选同一日的 snapshots 数组。所有条目须与文件的 date、account、currency 完全一致。at 是整份持仓与权益的同一估值时点，每时点至多一份。kind 为收盘（15:00:00，event_at 为 null）、成交前或成交后（严格早于或晚于用户声明的 event_at）。只返回估值和关联成交均不晚于 as_of 的快照。来源 source、持仓完整性 complete 和 scope 均由用户提供。不同账户、错日、时间冲突、重复代码、重复字段或非有限数拒绝。仅处理普通股票多头，金额为元，最多两位小数。
+
+- 资产缺项、非正净资产、持仓不全、其他资产口径、市值合计不符或超过净资产时 metrics 为 null。只有完整且市值为零的空列表才确认零仓。每份独立取严格早于该快照的计划，不将收盘数据或后来版本套给先前成交。只提供估值证据也可复盘。
+- actual 与各股占比以市值除以净资产 equity。target_delta、cap_delta 是实际分别减计划和上限，excess 只取正向超额，单位为百分点。先用十进制原值比较，再四舍五入到两位。无计划或上限则相应差额为 null。无上限不判断是否超过。相邻完整快照仅给净变化，不推断成交或价格贡献。
+- positions 逐股列 code、value、groups。只用用户直接声明的共同交易判断，不由题材或成交推断。同组按代码去重，组间不可相加。分列占净资产与占已持股票市值 stock_value，零持仓时后者无定义。空分组单列未归属数量，归属不全不计算组间时点变化。所有比例依赖材料本身，未连接券商或核算账户真实性。
+
 ## 6. Contract Changelog（契约变更留痕）
+
+历史日线判板使用 `src.common.price_limits.limit_prices(preclose, percent)`，接收未复权前收和适用百分数数组，返回按分四舍五入的涨、跌参考价。按[深交所价格规则](https://investor.szse.cn/knowledge/stock/deal/t20180801_553961.html)，整分前收取整后价差小于一分时按前收增减一分。无效前收返回缺失。全量与增量沿用相同的板块和 ST 口径。普通限幅不能证明无价格限制日曾封板，缺上市或特殊状态证据须另核。此变更不自动重写旧日线。
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
@@ -485,7 +530,15 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | `v1.16.0-dev` | 2026-12-19 | D17 简报与笔记 | 单独的按日私有接口，保留手动保存、生成、逐只补取与只读讨论。重抓和笔记保存串行保留原文。 |
 | `v1.16.0-dev` | 2026-12-19 | 归因纠正与工作区入口 | 分组导航与归因纠正迁入独立前端，写入检查版本。 |
 | `v1.16.0-dev` | 2026-12-19 | 数据质量与复盘验证 | 补充入库导航、样本核查、独立预案、盘后补跑与可选多题材比较，见 3.5.17 至 3.5.20。 |
+| `v1.16.0-dev` | 2026-12-20 | 昨日连板 | 增加前一市场日共同样本与原统计的只读对照。 |
+| `v1.16.0-dev` | 2026-12-20 | 资产快照与仓位偏差 | 可选本机 JSON 的完整资产快照与事前版本对照。 |
+| `v1.16.0-dev` | 2026-12-20 | 仓位与风险复盘 | 私有按日成交时间线与缺项提示。 |
+| `v1.16.0-dev` | 2026-12-20 | 周期分层对照 | 增列市场、短线及题材证据，保留原双层结果。 |
+| `v1.16.0-dev` | 2026-12-20 | 接力盈亏与容错 | 增加固定昨日分组的历史日线结果。 |
+| `v1.16.0-dev` | 2026-12-20 | D16d 历史判板 | 统一半分边界与无效收盘处理。 |
 | `v1.16.0-dev` | 2026-12-20 | 交割单 | 新增[只读回合复盘](#trade-review)，分列流水归属、账面结果与规则证据边界。 |
+| `v1.16.0-dev` | 2026-12-20 | 工程协作 | [本地编排](#harness-team)合并准备与按轮集成，同版增量预检和受托收尾各用一次调用。 |
+| `v1.16.0-dev` | 2026-12-20 | 工程协作 | [自动交回检查](#harness-team)、预检与独立复核前置、隔离分片全量验证。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | 新增[分级队列与双工作树试点](#harness-team)，按依赖分配，独立测试后由主写集成。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | [单会话控制器](#harness-controller)合并登记与领取，增加开发期选测、增量复核范围和本地终态事件。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | [单会话控制器](#harness-controller)增加简要概览、一次本地校验送验、进度及回执测试证据。 |

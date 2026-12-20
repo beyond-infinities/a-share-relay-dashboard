@@ -1,4 +1,5 @@
 import type { CycleObservation } from "../types";
+import { EvidenceRows } from "./CycleEvidence";
 
 const names: Record<string, string> = {
   prev_lb_avg_pct: "昨日连板溢价", prev_lb_win_rate: "昨日连板红盘率", emotion_score: "情绪分",
@@ -14,8 +15,10 @@ export function CycleObservationPanel({ observation, linkToHistory }: { observat
   return <section className="panel" id="cycle">
     <div className="panel-head"><h2>双层周期观察</h2>
       {observation.source === "daily_summary" && <small>依据盘后快照</small>}
-      <span className="tag">{market?.confirmed ? "证据已满足" : "候选 · 待核"}</span>
+      {observation.source === "hist_market_daily" && <small>历史重建</small>}
       {linkToHistory && <a className="accent cycle-link" href="#emotion">查看情绪走势 →</a>}</div>
+    {observation.axes && observation.axes.as_of === observation.trade_date && <EvidenceRows axes={observation.axes} />}
+    <details open={!observation.axes}><summary>原模型同日对照 · {market?.confirmed ? "证据已满足" : "候选 · 待核"}</summary>
     {!market?.phase ? <div className="empty">当日市场周期样本待核</div> : <>
       <div className="phases">
         <div>大周期 <b>{market.phase}</b></div><div>小周期 <b>{market.small_phase ?? "待核"}</b></div>
@@ -26,5 +29,6 @@ export function CycleObservationPanel({ observation, linkToHistory }: { observat
         <strong>{key}</strong><p>{list?.map(item => names[item] ?? item).join(" · ") || "—"}</p>
       </div>)}</div>
     </>}
+    </details>
   </section>;
 }

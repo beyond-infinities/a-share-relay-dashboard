@@ -5,6 +5,7 @@ import Chart from "./Chart";
 import StockChart, { type TradePoint } from "./StockChart";
 import { TradeEntry, Executions, type Execution, type Write } from "./TradeEditor";
 import TripEvidence from "./TripEvidence";
+import { PositionReview } from "./PositionReview";
 
 type Trip = { id: number; code: string; name: string; tags: string[]; status: string; entry_date: string; exit_date: string;
   buy_qty: number; avg_buy_price: number; avg_sell_price: number; net_pnl: number; return_pct: number; holding_days: number;
@@ -134,6 +135,7 @@ export default function TradesPage() {
             </tr>)}</tbody></table></div>
         </section>
         <Review key={data.revision+":"+trip.id} trip={trip} revision={data.revision} write={write} busy={busy}/>
+        <PositionReview key={"position:" + data.revision + ":" + trip.id} date={trip.entry_date} exit={trip.exit_date} />
       </>}
       {!!data.executions.length && <Executions rows={data.executions} write={write} busy={busy}/>}
     </>}

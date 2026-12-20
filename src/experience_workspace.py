@@ -70,10 +70,10 @@ def _preview(conn, rows, args):
 class Workspace:
     reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current"}
     posts = {"correction-read", "correction-save", "theme-preview", "theme-save", "theme-delete", "trade-add", "trade-import", "trade-delete",
-             "trade-tags", "trade-clear", "trade-filter", "trade-chart", "trade-review",
+             "trade-tags", "trade-clear", "trade-filter", "trade-chart", "trade-review", "trade-position", "trade-position-evidence",
              "strategy-backtest", "strategy-probe", "strategy-save", "strategy-send",
              "sync-launch", "sync-history", "usage", "usage-view", "usage-clear"}
-    writes = posts - {"correction-read", "trade-chart", "trade-review", "trade-filter",
+    writes = posts - {"correction-read", "trade-chart", "trade-review", "trade-filter", "trade-position", "trade-position-evidence",
                       "theme-preview", "sync-history", "usage"}
 
     def __init__(self, market: Path, history: Path, config: LocalConfig):
@@ -113,6 +113,12 @@ class Workspace:
         elif action.startswith("strateg"):
             from src.experience_strategy import strategy
             result = strategy(self, action, args)
+        elif action == "trade-position-evidence":
+            from src.position_evidence import read_evidence
+            result = read_evidence(args)
+        elif action == "trade-position":
+            from src.position_review import read_position
+            result = read_position(self, args)
         elif action.startswith("trade"):
             from src.experience_trades import trades
             result = trades(self, action, args)

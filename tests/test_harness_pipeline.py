@@ -9,7 +9,7 @@ from scripts import harness_events as events
 from scripts import harness_incremental as incremental
 from scripts import harness_orchestrator as harness
 from scripts import harness_validation as validation
-from tests.test_agent_coordination import appoint, checkout, details, invoke
+from tests.test_agent_coordination import appoint, change, checkout, details, invoke
 from tests.test_harness_review import act, ready, run
 from tests.test_harness_validation import active, review
 
@@ -259,3 +259,67 @@ def test_takeover_during_tests_stops_old_progress_and_signal_writes(active, monk
     assert details(active)["receipt"]["status"] == "active"
     if before:
         assert desk.file(validation.RECORD).read_bytes() == before[0]
+
+
+def test_review_first_needs_current_preview_and_independent_pass(checkout, monkeypatch):
+    key = ready(appoint())
+    act(key, "begin", "--review-first", "--paths", "src/sample.py")
+    file = sample(checkout)
+    tests = desk.local_path("tests")
+    tests.mkdir()
+    (tests / "test_sample.py").write_text("pass")
+    calls = []
+    monkeypatch.setattr(validation, "run_tests", lambda folder, tests=(): calls.append(tests) or 1)
+    monkeypatch.setattr(validation, "_python", lambda *args: None)
+    native = desk.git
+    monkeypatch.setattr(desk, "git", lambda *a: "" if a[0] == "-c" else native(*a))
+    before = act(key, "preview")
+
+    def options(preview):
+        return ["--preview-run", preview["runId"], *review(preview["candidate"])]
+
+    with pytest.raises(desk.Denied):
+        act(key, "validate")
+    with pytest.raises(desk.Denied):
+        act(key, "verify", "--note", "missing")
+    with pytest.raises(desk.Denied):
+        act(key, "validate", *options(before), "--review-result", "blocked")
+    file.write_text("value = 42")
+    with pytest.raises(desk.Denied):
+        act(key, "validate", *options(before))
+    current = act(key, "preview")
+    with pytest.raises(desk.Denied):
+        act(key, "validate", *options(current), "--preview-run", before["runId"])
+    assert calls == [("tests/test_sample.py",)] * 2
+    result = act(key, "validate", *options(current))
+    assert calls[-1] == () and result["requestStage"] == "verify"
+    with pytest.raises(desk.Denied):
+        act(key, "finish", *review(result["candidate"]), "--reviewer", "other")
+    assert act(key, "finish", *review(result["candidate"]))["requestStage"] == "done"
+
+
+@pytest.mark.parametrize("verdict", ["manual", "returned"])
+def test_unchanged_review_first_can_resubmit_without_reinstating_delegation(checkout, monkeypatch, verdict):
+    key = ready(appoint())
+    sample(checkout)
+    act(key, "begin", "--review-first", "--paths", "src/sample.py")
+    monkeypatch.setattr(validation, "run_tests", lambda folder, tests=(): 1)
+    monkeypatch.setattr(validation, "_python", lambda *args: None)
+    native = desk.git
+    monkeypatch.setattr(desk, "git", lambda *a: "" if a[0] == "-c" else native(*a))
+
+    def submit(*extra):
+        assert act(key, "preview")["result"] == "unchanged"
+        before = act(key, "preview", "--refresh")
+        return act(key, "validate", "--preview-run", before["runId"], *review(before["candidate"]), *extra)
+
+    if verdict == "manual":
+        assert submit("--manual")["next"] == "user_verdict"
+    else:
+        assert submit()["next"] == "independent_review"
+        change(key, "verdict", "returned", "user found issue", "--by-user")
+    act(key, "rework", "--note", "recheck original")
+    result = submit()
+    assert result["next"] == "user_verdict"
+    with pytest.raises(desk.Denied):
+        act(key, "finish", *review(result["candidate"]))
