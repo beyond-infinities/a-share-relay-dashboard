@@ -11,6 +11,7 @@ import sqlite3
 import duckdb
 
 from src.common.stock_codes import BENCHMARK_INDICES
+from src.daily_coverage import bulk_threshold
 from src.history_store import get_history_connection
 
 
@@ -46,9 +47,9 @@ def read_target_evidence(day: str, db_path: Path | str, history_db_path: Path | 
                 bars, universe = conn.execute(
                     """SELECT count(*) FILTER (WHERE trade_date = ?),
                               greatest(count(DISTINCT code), (SELECT count(*) FROM stock_meta))
-                       FROM daily_bars""", [day],
+                       FROM daily_bars WHERE trade_date <= ?""", [day, day],
                 ).fetchone()
-                threshold = max(1, universe // 2)
+                threshold = bulk_threshold(universe)
                 history.update(bar_count=bars, bulk_threshold=threshold, covered=bars >= threshold)
                 indices = conn.execute(
                     "SELECT index_code FROM index_daily_bars WHERE trade_date = ? AND close > 0", [day],

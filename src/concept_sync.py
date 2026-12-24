@@ -17,10 +17,10 @@ import pandas as pd
 from src.common.http_client import DEFAULT_BROWSER_HEADERS, http_session, request_failure
 from src.common.stock_codes import to_em_secucode as _to_em_secucode
 from src.config import get_default_bypass_proxy
+from src.storage.derived_state import concept_window, derived_transaction
 from src.fetcher import _proxy_context
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
-    disable_legacy_sina_concepts,
     get_history_connection,
     init_history_db,
     load_f10_tagged_codes,
@@ -160,6 +160,9 @@ def rebuild_concept_daily(
     min_members: int = 5,
     max_members: int = 250,
     incremental_days: int | None = None,
+    *,
+    reuse_verified: bool = False,
+    disable_legacy: bool = False,
 ) -> int:
     """Recompute daily concept strength, 20cm+10cm resonance, and ranks across DuckDB history.
 
@@ -167,24 +170,21 @@ def rebuild_concept_daily(
     recent `incremental_days + 30` trading days for sub-second updates.
     """
     init_history_db(db_path)
-    with get_history_connection(db_path) as conn:
+    with derived_transaction(db_path) as conn:
         # Mark overly broad/tiny boards as noise automatically (preserve CUSTOM_ curated themes if >= 2 stocks)
         conn.execute(
             """
             UPDATE concept_meta
             SET is_noise = CASE
+                WHEN ? AND starts_with(concept_code, 'gn_') THEN 1
                 WHEN concept_code LIKE 'CUSTOM_%' THEN CASE WHEN member_count >= 2 THEN 0 ELSE 1 END
                 WHEN is_noise = 1 THEN 1
                 WHEN member_count < ? OR member_count > ? THEN 1
                 ELSE 0
             END
             """,
-            [int(min_members), int(max_members)],
+            [bool(disable_legacy), int(min_members), int(max_members)],
         )
-
-        active_cnt = conn.execute("SELECT COUNT(*) FROM concept_meta WHERE is_noise = 0").fetchone()[0]
-        if active_cnt == 0:
-            return 0
 
         cutoff_date: str | None = None
         if incremental_days is not None and int(incremental_days) > 0:
@@ -196,6 +196,11 @@ def rebuild_concept_daily(
                 ).fetchall()
                 if d_rows:
                     cutoff_date = str(d_rows[-1][0])
+
+        window = concept_window(cutoff_date or "", min_members, max_members)
+        inputs = window.inputs(conn)
+        if reuse_verified and window.matches(conn, inputs):
+            return conn.execute("SELECT count(*) FROM concept_daily").fetchone()[0]
 
         if cutoff_date:
             conn.execute("DELETE FROM concept_daily WHERE trade_date >= ?", [cutoff_date])
@@ -226,9 +231,9 @@ def rebuild_concept_daily(
                     SUM(CASE WHEN b.lianban_count >= 2 THEN 1 ELSE 0 END) AS lianban_count,
                     MAX(b.lianban_count) AS max_height,
                     SUM(b.touched_zt) AS zb_count,
-                    ROUND(AVG(b.pct_chg), 2) AS avg_pct,
+                    ROUND(CAST(AVG(CAST(b.pct_chg AS DECIMAL(18,10))) AS DECIMAL(24,12)), 2) AS avg_pct,
                     ROUND(AVG(CASE WHEN b.pct_chg > 0 THEN 1.0 ELSE 0.0 END), 3) AS up_ratio,
-                    ROUND(SUM(COALESCE(b.amount, 0.0)), 2) AS total_amount
+                    ROUND(SUM(CAST(COALESCE(b.amount, 0.0) AS DECIMAL(24,6))), 2) AS total_amount
                 FROM daily_bars b
                 INNER JOIN stock_concepts sc ON b.code = sc.code
                 INNER JOIN concept_meta cm ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
@@ -245,7 +250,7 @@ def rebuild_concept_daily(
                          ELSE 0.0 END AS zb_rate,
                     ROW_NUMBER() OVER (
                         PARTITION BY trade_date
-                        ORDER BY zt_count DESC, has_resonance DESC, lianban_count DESC, avg_pct DESC
+                        ORDER BY zt_count DESC, has_resonance DESC, lianban_count DESC, avg_pct DESC, concept_code ASC
                     ) AS rank_by_zt
                 FROM agg
             )
@@ -258,6 +263,7 @@ def rebuild_concept_daily(
             """,
             sql_params,
         )
+        window.remember(conn, inputs)
         cnt = conn.execute("SELECT COUNT(*) FROM concept_daily").fetchone()[0]
     return int(cnt or 0)
 
@@ -447,14 +453,23 @@ def _fetch_one_stock_f10_concepts(code: str, bypass_proxy: bool = True) -> tuple
                     resp.raise_for_status()
                     raise RuntimeError("F10 回执异常")
                 payload = resp.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("ssbk"), list):
+                    raise ValueError("F10 板块列表缺失")
                 boards: list[tuple[str, str]] = []
-                for item in payload.get("ssbk") or []:
-                    # Industry & style tags have IS_PRECISE=None; real themes have IS_PRECISE in ('0', '1')
-                    if item.get("IS_PRECISE") is None:
+                for item in payload["ssbk"]:
+                    if not isinstance(item, dict) or "IS_PRECISE" not in item:
+                        raise ValueError("F10 板块类型缺失")
+                    b_code = item.get("BOARD_CODE")
+                    b_name = item.get("BOARD_NAME")
+                    if not all(isinstance(v, str) and v.strip() for v in (b_code, b_name)):
+                        raise ValueError("F10 板块信息缺失")
+                    b_code, b_name = b_code.strip(), b_name.strip()
+                    # Validate the row before filtering non-theme and style tags.
+                    if item["IS_PRECISE"] is None:
                         continue
-                    b_code = str(item.get("BOARD_CODE") or "").strip()
-                    b_name = str(item.get("BOARD_NAME") or "").strip()
-                    if not b_code or not b_name or is_noise_concept_name(b_name):
+                    if str(item["IS_PRECISE"]) not in ("0", "1"):
+                        raise ValueError("F10 板块类型异常")
+                    if is_noise_concept_name(b_name):
                         continue
                     boards.append((b_code, b_name))
                 return str(code).zfill(6), boards, None
@@ -518,15 +533,21 @@ def sync_f10_incremental_concepts(
                 if progress_cb and (done_cnt % 50 == 0 or done_cnt == len(pending)):
                     progress_cb(done_cnt, len(pending), f"已增量打标 {done_cnt}/{len(pending)} 只活跃股")
                 if len(batch_map) >= 100:
-                    report.total_links += upsert_f10_stock_concepts(batch_map, db_path=db_path)
+                    report.total_links += upsert_f10_stock_concepts(
+                        batch_map, db_path=db_path, member_limits=(min_members, max_members))
                     batch_map.clear()
 
         if batch_map:
-            report.total_links += upsert_f10_stock_concepts(batch_map, db_path=db_path)
+            report.total_links += upsert_f10_stock_concepts(
+                batch_map, db_path=db_path, member_limits=(min_members, max_members))
 
-    disable_legacy_sina_concepts(db_path=db_path)
+    if report.errors:
+        # Valid batches can resume from their checkpoints. Do not publish a
+        # mixed-generation concept table until all remaining reads succeed.
+        return report
     report.rebuilt_rows = rebuild_concept_daily(
-        db_path=db_path, min_members=min_members, max_members=max_members
+        db_path=db_path, min_members=min_members, max_members=max_members,
+        reuse_verified=not force, disable_legacy=True,
     )
     return report
 
@@ -585,6 +606,9 @@ def main() -> None:
                 sleep_sec=args.sleep,
                 progress_cb=_cb,
             )
+        if args.source == "f10" and rep.errors:
+            print(f"F10 同步未完成，{len(rep.errors)} 只查询失败，已保留成功批次，未重算波段。")
+            raise SystemExit(1)
         print(
             f"概念同步完成({args.source}): 目标数 {rep.total_boards} | 新同步 {rep.synced_boards} | 缓存跳过 {rep.skipped_cached} | "
             f"噪点过滤 {rep.skipped_noise} | 成分关联 {rep.total_links:,} | concept_daily {rep.rebuilt_rows:,} | 错误 {len(rep.errors)}"

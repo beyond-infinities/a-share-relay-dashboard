@@ -171,3 +171,53 @@ def test_targeted_benchmark_sync_recovers_only_missing_session(monkeypatch, tmp_
         assert rows[-1] == expected
         if count == 3:
             assert rows[1] == (105, 5)
+
+
+@pytest.mark.parametrize("invalid_day,expected", [("2026-01-09", None), ("2026-01-08", 5.)])
+def test_invalid_lead_in_checks_only_immediate_predecessor(monkeypatch, tmp_path, invalid_day, expected):
+    history = tmp_path / "index.duckdb"
+    init_history_db(history)
+    with duckdb.connect(str(history)) as conn:
+        conn.execute("""INSERT INTO index_daily_bars (trade_date,index_code,close,pct_chg)
+                        VALUES ('20260109','sh000002',100,1),('20260112','sh000002',105,5)""")
+    monkeypatch.setattr(anomaly_monitor, "BENCHMARK_INDICES", {"sh000002": "上证A指"})
+    df = pd.DataFrame({"date": [invalid_day, "2026-01-12", "2026-03-13"], "close": [0, 105, 110]})
+    monkeypatch.setattr(anomaly_monitor, "_retry_call", lambda *a, **kw: (df, "", False))
+    _, warnings = anomaly_monitor.sync_benchmark_indices(days=30, end_date="20260313", db_path=history)
+    assert any("前收" in msg for msg in warnings) == (expected is None)
+    with duckdb.connect(str(history), read_only=True) as conn:
+        assert conn.execute("SELECT pct_chg FROM index_daily_bars WHERE trade_date='20260112'").fetchone() == (expected,)
+
+
+@pytest.mark.parametrize("lead,first,expected", [
+    (True, 105., 5.),    # Friday warms Monday without being written.
+    (False, 105., 5.),   # Truncated source, same close.
+    (False, 110., None), # Revised price, old return is invalid.
+    (True, 110., 10.),
+])
+def test_benchmark_window_preserves_or_recomputes_first_return(monkeypatch, tmp_path, lead, first, expected):
+    history = tmp_path / "index.duckdb"
+    init_history_db(history)
+    with duckdb.connect(str(history)) as conn:
+        conn.execute("""INSERT INTO index_daily_bars (trade_date,index_code,close,pct_chg) VALUES
+                     ('20260112','sh000002',105,5), ('20260113','sh000002',108,2.857),
+                     ('20260114','sh000002',110,1.852)""")
+    monkeypatch.setattr(anomaly_monitor, "BENCHMARK_INDICES", {"sh000002": "上证A指"})
+
+    def quotes(*args, **kw):
+        assert kw["start_date"] <= "20260109" and kw["end_date"] == "20260313"
+        days = [("2026-01-09", 100.)] if lead else []
+        # Tuesday was completely omitted by the vendor. Do not attribute two days to Wednesday.
+        days.extend([("2026-01-12", first), ("2026-01-14", 110.), ("2026-03-13", 112.)])
+        return pd.DataFrame(days, columns=["date", "close"]), "", False
+
+    monkeypatch.setattr(anomaly_monitor, "_retry_call", quotes)
+    for attempt in range(2):
+        count, warnings = anomaly_monitor.sync_benchmark_indices(days=30, end_date="20260313", db_path=history)
+        assert count == (4 if first == 110 and not attempt else 3)
+        assert bool(warnings) == (expected is None)
+        with duckdb.connect(str(history), read_only=True) as conn:
+            assert conn.execute("SELECT trade_date,close,pct_chg FROM index_daily_bars ORDER BY 1 LIMIT 3").fetchall() == [
+                ("20260112", first, expected), ("20260113", 108., 2.857 if first == 105 else -1.818),
+                ("20260114", 110., None)
+            ]

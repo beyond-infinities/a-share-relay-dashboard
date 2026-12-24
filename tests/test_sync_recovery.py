@@ -240,16 +240,17 @@ def test_explicit_history_window_is_checked_before_recent_limit(market):
     ).today_covered
 
 
-@pytest.mark.parametrize("active_reaches_target", [False, True])
-def test_partial_tx_after_active_backfill_never_triggers_aggregates(market, monkeypatch, active_reaches_target):
+@pytest.mark.parametrize("target_count", [0, 1, 2])
+def test_partial_tx_after_active_backfill_never_triggers_aggregates(market, monkeypatch, target_count):
     duckdb_core.init_history_db(market.db)
     with duckdb_core.get_history_connection(market.db) as db:
         db.executemany("insert into stock_meta (code, bs_code, updated_at) values (?, ?, 'test')",
                        [(c, "sz." + c) for c in market.codes])
-    if not active_reaches_target:
+    active = market.codes[:max(1, target_count)]
+    if not target_count:
         market.responses["000001"] = ["20261217"]
     monkeypatch.setattr(history, "get_recent_trade_dates", lambda **kw: ["20261217", "20261218"])
-    monkeypatch.setattr(history, "collect_active_core_codes", lambda **kw: ["000001"])
+    monkeypatch.setattr(history, "collect_active_core_codes", lambda **kw: active)
     tx = Mock(return_value=history.DailyTxSyncReport(skipped_reason="partial_batch_failure", errors=["failed"]))
     monkeypatch.setattr(history, "sync_daily_bars_today_tx", tx)
     for name in ("collect_recent_active_codes", "sync_f10_incremental_concepts", "rebuild_concept_daily",
@@ -259,19 +260,19 @@ def test_partial_tx_after_active_backfill_never_triggers_aggregates(market, monk
         replace(PRESETS["daily"], sync_eod=False), db_path=market.db.with_suffix(".db"), history_db_path=market.db,
     )
     assert not result.all_ok and result.errors and not result.steps[0].ok
-    assert result.steps[0].metrics["bs_bars_written"] == (2 if active_reaches_target else 1)
-    assert result.steps[0].metrics["missing_dates"] == ([] if active_reaches_target else ["20261218"])
+    assert result.steps[0].metrics["bs_bars_written"] == (2 * target_count or 1)
+    assert result.steps[0].metrics["missing_dates"] == ([] if target_count == 2 else ["20261218"])
     assert [s.metrics.get("blocked_by") for s in result.steps[1:]] == ["history", "history"]
     assert tx.call_args.kwargs["rebuild_emotion"] is False
-    assert history.load_sync_checkpoints(market.db) == {"000001": "20261218" if active_reaches_target else "20261217"}
+    assert history.load_sync_checkpoints(market.db) == dict.fromkeys(active, "20261218" if target_count else "20261217")
     market.rebuild.assert_not_called()
-    if active_reaches_target:
+    if target_count:
         market.requested.clear()
         retry = pipeline.run_unified_sync_pipeline(
             replace(PRESETS["daily"], sync_eod=False), db_path=market.db.with_suffix(".db"), history_db_path=market.db,
         )
         assert not retry.all_ok and [s.metrics.get("blocked_by") for s in retry.steps[1:]] == ["history", "history"]
-        assert tx.call_count == 2 and tx.call_args.kwargs["codes"] == market.codes[1:]
+        assert tx.call_count == 2 and tx.call_args.kwargs["codes"] == market.codes[target_count:]
         assert not market.requested
         market.rebuild.assert_not_called()
 

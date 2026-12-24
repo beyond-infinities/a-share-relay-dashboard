@@ -619,6 +619,9 @@ def test_starter_packs_contract_and_mocked_pipeline_execution(tmp_path: Path):
 
     with (
         patch("src.pipeline.sync_latest_n_days", return_value=SyncResult(synced_dates=["20261210"])),
+        patch("src.pipeline.get_recent_trade_dates",
+              side_effect=lambda count, **kw: pd.bdate_range(end="20241210", periods=count).strftime("%Y%m%d").tolist()),
+        patch("src.pipeline.sync_trade_dates", side_effect=lambda dates, **kw: SyncResult(synced_dates=dates)),
         patch("src.pipeline.sync_benchmark_indices", return_value=(120, [])),
         patch("src.pipeline.sync_anomaly_candidates_qfq", return_value=(10, [])),
         patch(

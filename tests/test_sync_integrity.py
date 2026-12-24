@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 import socket
 import sqlite3
 from types import SimpleNamespace
@@ -36,6 +37,47 @@ class Cursor:
     def get_row_data(self):
         self.i += 1
         return self.rows[self.i - 1]
+
+
+@pytest.mark.parametrize("at,bound,last", [
+    ("2026-12-21 08:00", "20261220", "20261218"),
+    ("2026-12-21 14:59", "20261220", "20261218"),
+    ("2026-12-21 15:00", "20261221", "20261221"),
+    ("2026-12-20 17:00", "20261220", "20261218"),
+    ("2026-12-22 10:00", "20261221", "20261221"),
+])
+def test_evening_uses_one_closed_session_even_across_midnight(tmp_path, monkeypatch, at, bound, last):
+    clock = Mock(side_effect=[datetime.fromisoformat(at)])
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz == timezone(timedelta(hours=8))
+            return clock()
+
+    monkeypatch.setattr(pipeline, "datetime", Frozen)
+    days = pd.bdate_range(end=bound, periods=3).strftime("%Y%m%d").tolist()
+    calendar = Mock(return_value=days)
+    pools = Mock(return_value=SyncResult(skipped_dates=days))
+    index = Mock(return_value=(4, []))
+    adjusted = Mock(return_value=(1, 45))
+    daily = Mock(return_value=history.HistorySyncReport())
+    for name, fn in [
+        ("get_recent_trade_dates", calendar), ("sync_trade_dates", pools),
+        ("sync_benchmark_indices", index), ("sync_anomaly_candidates_qfq", adjusted),
+        ("sync_baostock_history", daily),
+    ]:
+        monkeypatch.setattr(pipeline, name, fn)
+    options = pipeline.PipelineOptions(eod_days=3, history_mode="recent_n_days",
+                                       sync_concepts=False, refresh_trades=False)
+    report = pipeline.run_unified_sync_pipeline(
+        options, bypass_proxy=True, db_path=tmp_path / "m.db", history_db_path=tmp_path / "h.duckdb")
+    assert report.all_ok and clock.call_count == 1
+    calendar.assert_called_once_with(count=3, end_date=bound, bypass_proxy=True)
+    assert pools.call_args.kwargs["dates"] == days
+    assert index.call_args.kwargs["end_date"] == adjusted.call_args.kwargs["as_of_date"] == last
+    assert daily.call_args.kwargs["end_date"] == bound
+    assert daily.call_args.kwargs["expected_session"] == last
+    assert daily.call_args.kwargs["requested_dates"] == days
 
 
 class Source:
@@ -90,6 +132,36 @@ def market(tmp_path, monkeypatch):
         )
 
     return source, db, run
+
+
+def test_session_disagreement_stops_before_stock_queries(market):
+    source, db, run = market
+    with pytest.raises(ValueError, match="末日冲突"):
+        run(expected_session="20261217", requested_dates=["20261217"])
+    assert not source.requests
+
+
+def test_evening_rejects_existing_newer_prices(market, tmp_path, monkeypatch):
+    _, db, run = market
+    assert not run().errors
+    monkeypatch.setattr(pipeline, "_closed_day_bound", lambda: "20261217")
+    monkeypatch.setattr(pipeline, "get_recent_trade_dates", lambda **kw: ["20261217"])
+    monkeypatch.setattr(pipeline, "sync_trade_dates", lambda **kw: pytest.fail("unexpected write"))
+    result = pipeline.run_unified_sync_pipeline(
+        pipeline.PipelineOptions(history_mode="recent_n_days"), bypass_proxy=True,
+        db_path=tmp_path / "market.db", history_db_path=db)
+    assert not result.all_ok and "本地行情晚于" in result.errors[0]
+
+
+def test_evening_calendar_failure_stops_before_writes(monkeypatch, tmp_path):
+    monkeypatch.setattr(pipeline, "_closed_day_bound", lambda: "20261218")
+    monkeypatch.setattr(pipeline, "get_recent_trade_dates", lambda **kw: ["20261218", "20261219", "20261221"])
+    monkeypatch.setattr(pipeline, "sync_trade_dates", lambda **kw: pytest.fail("unexpected write"))
+    monkeypatch.setattr(pipeline, "sync_baostock_history", lambda **kw: pytest.fail("unexpected write"))
+    result = pipeline.run_unified_sync_pipeline(
+        pipeline.PipelineOptions(eod_days=3, history_mode="recent_n_days"), bypass_proxy=True, db_path=tmp_path / "m.db",
+        history_db_path=tmp_path / "h.duckdb")
+    assert not result.all_ok and "已收盘" in result.errors[0]
 
 
 def test_disjoint_gaps_ipo_suspension_and_whole_day_loss(market):

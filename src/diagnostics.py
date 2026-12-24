@@ -30,7 +30,7 @@ from src.anomaly_monitor import compute_stock_anomaly_metrics, get_benchmark_for
 from src.config import get_default_history_db_path, get_default_market_db_path
 from src.history_store import get_history_connection
 from src.kline_engine import compute_qfq_bars_and_mas
-from src.migrations import get_duckdb_schema_status, get_sqlite_schema_status
+from src.migrations import get_duckdb_schema_status, get_sqlite_schema_status, sqlite_user_tables
 
 
 @dataclass
@@ -53,7 +53,7 @@ class DiagnosticReport:
 
 
 def _open_sqlite_ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10.0)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -103,14 +103,10 @@ def collect_readonly_diagnostics(
     if sql_path.exists():
         conn = _open_sqlite_ro(sql_path)
         try:
-            tables = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            }
+            tables = sqlite_user_tables(conn)
             for tbl in sorted(tables):
-                cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                identifier = tbl.replace('"', '""')
+                cnt = conn.execute(f'SELECT COUNT(*) FROM "{identifier}"').fetchone()[0]
                 report.sqlite_counts[tbl] = int(cnt)
 
             if "daily_summary" in tables:
@@ -156,7 +152,8 @@ def collect_readonly_diagnostics(
                 ).fetchall()
             }
             for tbl in sorted(tables):
-                cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                identifier = tbl.replace('"', '""')
+                cnt = conn.execute(f'SELECT COUNT(*) FROM "{identifier}"').fetchone()[0]
                 report.duckdb_counts[tbl] = int(cnt)
 
             # Determine deterministic sample stocks for K-line & anomaly verification

@@ -15,8 +15,10 @@ from typing import Any
 
 import duckdb
 
+from src.daily_coverage import bulk_threshold
 from src.db import DEFAULT_DB_PATH
 from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection
+from src.migrations import sqlite_user_tables
 from src.history_sync import DailyBarsGapStatus, compute_daily_bars_gap_from_coverage
 from src.pipeline import PipelineOptions
 
@@ -309,12 +311,7 @@ def _probe_sqlite_metrics(
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=10.0)
-        tables = {
-            str(r[0])
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()
-        }
+        tables = sqlite_user_tables(conn)
         metrics.market_db_exists = True
 
         if "daily_summary" in tables:
@@ -413,7 +410,7 @@ def _probe_duckdb_metrics(
                     metrics.daily_bars_min_date = clean_days[-1][0] if clean_days else ""
 
                     universe = max(metrics.daily_bar_stock_count, metrics.stock_meta_count)
-                    threshold = max(1, int(universe * 0.5))
+                    threshold = bulk_threshold(universe)
                     bulk_dates = [td for td, cnt in clean_days if cnt >= threshold]
                     metrics.daily_bars_bulk_days = len(bulk_dates)
 
@@ -424,7 +421,7 @@ def _probe_duckdb_metrics(
                             "SELECT COUNT(DISTINCT code) FROM daily_bars WHERE trade_date <= ?", [as_of]
                         ).fetchone()[0]
                         universe = max(as_of_stocks, metrics.stock_meta_count)
-                        threshold = max(1, int(universe * 0.5))
+                        threshold = bulk_threshold(universe)
                         bulk_dates = [td for td, cnt in clean_days if cnt >= threshold]
                     cov["stock_meta_count"] = metrics.stock_meta_count
                     cov["daily_bar_stock_count"] = as_of_stocks

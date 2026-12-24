@@ -51,6 +51,17 @@ class _FakeBSResult:
         return self._rows[self._idx]
 
 
+def _with_bs_calendar(fake_bs, ipo="2000-01-01"):
+    def calendar(start_date, end_date):
+        dates = pd.date_range(start_date, end_date)
+        return _FakeBSResult(["calendar_date", "is_trading_day"],
+                             [[d.strftime("%Y-%m-%d"), str(int(d.weekday() < 5))] for d in dates])
+
+    fake_bs.query_trade_dates.side_effect = calendar
+    fake_bs.query_stock_basic.side_effect = lambda code: _FakeBSResult(
+        ["code", "ipoDate", "outDate"], [[code, ipo, ""]])
+
+
 def _make_tx_bar(
     code: str,
     trade_date: str,
@@ -247,7 +258,7 @@ def test_tx_sync_suspended_zero_price_guard_and_stale_date_isolation(tmp_path: P
             turnover=0.0,
             tradestatus=0,
         ),  # clean suspended
-        _make_tx_bar("000003", "20261210", close=15.0, preclose=15.0, volume=0.0, tradestatus=1),  # vol=0 forced to tradestatus=0
+        _make_tx_bar("000003", "20261210", close=15.0, preclose=15.0, volume=0.0, amount=0.0, tradestatus=1),
         _make_tx_bar("000004", "20261210", close=0.0, preclose=0.0, open_p=0.0, high=0.0, low=0.0, volume=0.0, tradestatus=0),  # invalid zero price dropped
         _make_tx_bar("000005", "20261115", close=20.8, preclose=20.8, volume=0.0, tradestatus=0),  # old quote date must NOT overwrite 20261115!
     ]
@@ -373,6 +384,7 @@ def test_baostock_checkpoint_bug_fixes_empty_and_lagging_pre_1730(tmp_path: Path
             return _FakeBSResult(k_fields, [])
         return _FakeBSResult(k_fields, _make_bs_kline_rows(bs_code, ["20261209"], [11.0], pre_init=10.0))
 
+    _with_bs_calendar(fake_bs, "2026-12-09")
     fake_bs.query_history_k_data_plus.side_effect = _k_round1
     monkeypatch.setitem(sys.modules, "baostock", fake_bs)
 
@@ -391,7 +403,8 @@ def test_baostock_checkpoint_bug_fixes_empty_and_lagging_pre_1730(tmp_path: Path
 
     # Round 2 (after 17:30 on 20261210): both stocks now have 20261210 -> NEITHER is skipped!
     def _k_round2(bs_code, fields, **kwargs):
-        return _FakeBSResult(k_fields, _make_bs_kline_rows(bs_code, ["20261209", "20261210"], [11.0, 12.1], pre_init=10.0))
+        rows = _make_bs_kline_rows(bs_code, ["20261209", "20261210"], [11.0, 12.1], pre_init=10.0)
+        return _FakeBSResult(k_fields, [r for r in rows if kwargs["start_date"] <= r[0] <= kwargs["end_date"]])
 
     fake_bs.query_history_k_data_plus.side_effect = _k_round2
     rep2 = sync_baostock_history(
@@ -490,7 +503,12 @@ def test_baostock_scopes_repair_gaps_and_reconnect_retry(tmp_path: Path, monkeyp
     fake_bs.query_history_k_data_plus.side_effect = _flaky_k
     monkeypatch.setitem(sys.modules, "baostock", fake_bs)
 
-    # Without repair_gaps, 600410 is skipped with 0 Baostock queries
+    # Coverage (not a checkpoint alone) can skip both existing bars.
+    _with_bs_calendar(fake_bs, "2026-12-09")
+    with get_history_connection(duck_db) as conn:
+        conn.executemany("""
+            INSERT INTO daily_bars(trade_date,code,open,high,low,close,volume,amount,tradestatus)
+            VALUES (?, '600410',10,10,10,10,100,1000,1)""", [("20261209",), ("20261210",)])
     rep_skip = sync_baostock_history(
         lookback_days=7,
         end_date="20261210",
@@ -721,14 +739,15 @@ def test_sync_recent_gap_smart_layered_tiers_0_1_short_and_long(tmp_path: Path, 
     _seed_until(db2, 27)  # D0..D26; missing D27, D28, D29
     fake_bs = MagicMock()
     fake_bs.login.return_value = MagicMock(error_code="0", error_msg="ok")
-    # At 15:35 Baostock has D26(ZT=1), D27(ZT=2), D28(ZT=3), NOT D29 yet!
+    _with_bs_calendar(fake_bs)
+    # D26 is cached. At 15:35 Baostock has D27(ZT=2), D28(ZT=3), NOT D29 yet!
     bs_called_codes: list[str] = []
 
     def _k_t2(bs_code, fields, **kwargs):
         bs_called_codes.append(bs_code)
         return _FakeBSResult(
             k_fields,
-            _make_bs_kline_rows(bs_code, [dates[26], dates[27], dates[28]], [11.0, 12.10, 13.31], pre_init=10.0),
+            _make_bs_kline_rows(bs_code, [dates[27], dates[28]], [12.10, 13.31], pre_init=11.0),
         )
 
     fake_bs.query_history_k_data_plus.side_effect = _k_t2
@@ -908,6 +927,7 @@ def test_baostock_error_code_10002007_triggers_reconnect_and_retry(tmp_path: Pat
 
     fake_bs = MagicMock()
     fake_bs.login.return_value = MagicMock(error_code="0", error_msg="ok")
+    _with_bs_calendar(fake_bs, "2026-12-10")
     fake_bs.query_history_k_data_plus.side_effect = _k_fn
     monkeypatch.setitem(sys.modules, "baostock", fake_bs)
 
@@ -921,7 +941,7 @@ def test_baostock_error_code_10002007_triggers_reconnect_and_retry(tmp_path: Pat
     assert calls["000001"] == 2
     assert calls["000002"] == 2
     assert rep.synced_stocks == 1
-    assert len(rep.errors) == 1 and "10002007" in rep.errors[0]
+    assert "10002007" in rep.errors[0] and rep.missing_dates == ["20261210"]
     assert fake_bs.logout.call_count >= 3  # 2 reconnects + final logout
 
 
@@ -943,13 +963,14 @@ def test_baostock_overlap_and_post_tx_tail_preserve_lianban_streak(tmp_path: Pat
     seeded.loc[seeded["trade_date"] == "20261209", "lianban_count"] = 1
     upsert_daily_bars(seeded, db_path=duck_db)
 
-    # Pre-17:30 Baostock returns 20261204 (overlap!), 20261207, 20261208 (NOT 20261209 yet)
+    # Pre-17:30 Baostock returns only the requested gap. D4 seeds D7 and the TX tail is relabeled.
     k_fields = ["date", "code", "open", "high", "low", "close", "preclose", "volume", "amount", "turn", "pctChg", "isST", "tradestatus"]
     fake_bs = MagicMock()
     fake_bs.login.return_value = MagicMock(error_code="0", error_msg="ok")
+    _with_bs_calendar(fake_bs)
     fake_bs.query_history_k_data_plus.return_value = _FakeBSResult(
         k_fields,
-        _make_bs_kline_rows("sz.000001", ["20261204", "20261207", "20261208"], [12.10, 13.31, 14.64], pre_init=11.00),
+        _make_bs_kline_rows("sz.000001", ["20261207", "20261208"], [13.31, 14.64], pre_init=12.10),
     )
     monkeypatch.setitem(sys.modules, "baostock", fake_bs)
 
@@ -957,7 +978,7 @@ def test_baostock_overlap_and_post_tx_tail_preserve_lianban_streak(tmp_path: Pat
         start_date="20261207",
         end_date="20261209",
         codes=["000001"],
-        repair_gaps=True,
+        repair_gaps=False,
         db_path=duck_db,
         rebuild=False,
     )

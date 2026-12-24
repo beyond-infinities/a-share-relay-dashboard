@@ -15,7 +15,7 @@ ratio to today's close (`P_trig / Close_T`), and remaining headroom `%` to track
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ import akshare as ak
 import numpy as np
 import pandas as pd
 
-from src.common.baostock_client import baostock_session
+from src.common.baostock_client import SourceUnavailable, baostock_session, read_with_retry
 from src.common.stock_codes import (
     BENCHMARK_INDICES,
     get_benchmark_for_code,
@@ -64,15 +64,47 @@ def _fetch_batch_tx_spot_closes(
     bypass_proxy: bool = True,
     chunk_size: int = 50,
 ) -> list[tuple[str, str, float]]:
-    """Fetch same-day latest closes in 1-shot chunks via shared `qt.gtimg.cn` client (fast, zero WAF)."""
+    """Only final, timestamped quotes may fill an absent closing price."""
     bars = fetch_tx_spot_bars_batch(
-        codes,
-        bypass_proxy=bypass_proxy,
-        chunk_size=chunk_size,
-        timeout=8.0,
-        include_suspended=False,
+        codes, bypass_proxy=bypass_proxy, chunk_size=chunk_size, timeout=8.0, include_suspended=False,
     )
-    return [(str(b["trade_date"]), str(b["code"]), float(b["close"])) for b in bars if float(b["close"]) > 0]
+    result = []
+    for bar in bars:
+        hms = str(bar.get("quote_hms", ""))
+        day = str(bar.get("trade_date", ""))
+        try:
+            if len(day) != 8 or len(hms) != 6 or datetime.strptime(day + hms, "%Y%m%d%H%M%S").hour < 15:
+                continue
+            price = float(bar["close"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if np.isfinite(price) and price > 0:
+            result.append((day, str(bar["code"]), price))
+    return result
+
+
+def _adjusted_series(bs, code: str, start: str, end: str) -> tuple[list[tuple[str, str, float]], bool]:
+    """Validate the whole response before merging any part of this stock."""
+    symbol = to_bs_code(code)
+    df = read_with_retry(bs, lambda: bs.query_history_k_data_plus(
+        symbol, "date,code,close,tradestatus", start_date=start, end_date=end,
+        frequency="d", adjustflag="2",
+    ))
+    if df.empty:
+        raise ValueError("候选前复权日线为空")
+    rows = []
+    seen = set()
+    for day, ticker, close, status in df[["date", "code", "close", "tradestatus"]].itertuples(index=False, name=None):
+        if (ticker != symbol or day in seen or not start <= day <= end
+                or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day or str(status) not in ("0", "1")):
+            raise ValueError("候选前复权代码、日期或交易状态异常")
+        seen.add(day)
+        if str(status) == "1":
+            price = float(close)
+            if not np.isfinite(price) or price <= 0:
+                raise ValueError("候选前复权价格异常")
+            rows.append((day.replace("-", ""), code, price))
+    return rows, end in seen
 
 
 def sync_anomaly_candidates_qfq(
@@ -81,20 +113,31 @@ def sync_anomaly_candidates_qfq(
     bypass_proxy: bool = True,
     db_path: Path | str = DEFAULT_DB_PATH,
     history_db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+    issues: list[str] | None = None,
 ) -> tuple[int, int]:
     """Fast-sync 45-day forward-adjusted (前复权) closes for high-momentum & recent ZT anomaly candidates.
 
-    Uses Baostock `adjustflag='2'` (前复权, zero HTTP WAF) + 1-shot `qt.gtimg.cn` batch quote top-up
-    so 15:35 post-close anomaly calculations are exact to the penny even before Baostock closes at 17:30.
-    Returns (stocks_synced, rows_written).
+    Validate each adjusted daily response, then top up missing target closes
+    from final quotes. The counts describe writes, not historical coverage.
     """
     cand_codes: set[str] = set()
-    end_dt = pd.to_datetime(as_of_date) if as_of_date else pd.Timestamp.now()
-    cutoff = end_dt.strftime("%Y%m%d") if as_of_date else None
+    halts = set()
+    now = datetime.now(timezone(timedelta(hours=8)))
+    bound = (now - timedelta(days=int(now.hour < 15))).date()
+    end_dt = pd.to_datetime(as_of_date) if as_of_date else pd.Timestamp(bound)
+    if end_dt.date() > bound:
+        if issues is not None:
+            issues.append("候选前复权目标日尚未收盘")
+        return 0, 0
+    cutoff = end_dt.strftime("%Y%m%d")
 
     if Path(history_db_path).exists():
         init_history_db(history_db_path)
         with get_history_connection(history_db_path, read_only=True) as conn:
+            halts = set(conn.execute(
+                "SELECT trade_date,code FROM daily_bars WHERE tradestatus=0 AND trade_date BETWEEN ? AND ?",
+                [(end_dt - timedelta(days=75)).strftime("%Y%m%d"), cutoff],
+            ).fetchall())
             d_rows = conn.execute(
                 """SELECT DISTINCT trade_date FROM daily_bars
                    WHERE trade_date <= COALESCE(?, trade_date) ORDER BY trade_date DESC LIMIT 32""",
@@ -158,58 +201,67 @@ def sync_anomaly_candidates_qfq(
     start_dash = (end_dt - timedelta(days=75)).strftime("%Y-%m-%d")
 
     all_rows: list[tuple[str, str, float]] = []
-    synced_set: set[str] = set()
-
+    verified_end = set()
+    rejected = set()
+    incomplete = set(valid_codes)
     try:
         with baostock_session(timeout=15.0, raise_on_login_error=False) as bs:
             if bs is not None:
-                for code_s in valid_codes:
-                    bs_code = to_bs_code(code_s)
+                for code in valid_codes:
                     try:
-                        rs = bs.query_history_k_data_plus(
-                            bs_code,
-                            "date,close,tradestatus",
-                            start_date=start_dash,
-                            end_date=end_dash,
-                            frequency="d",
-                            adjustflag="2",  # forward-adjusted (前复权)
-                        )
-                        if rs.error_code != "0":
-                            continue
-                        got_any = False
-                        while rs.error_code == "0" and rs.next():
-                            r = rs.get_row_data()
-                            if len(r) >= 3 and str(r[2]) == "1":
-                                td = str(r[0]).replace("-", "")
-                                try:
-                                    cls_v = float(r[1])
-                                except (TypeError, ValueError):
-                                    continue
-                                if len(td) == 8 and cls_v > 0:
-                                    all_rows.append((td, code_s, cls_v))
-                                    got_any = True
-                        if got_any:
-                            synced_set.add(code_s)
-                    except Exception:
+                        rows, complete = _adjusted_series(bs, code, start_dash, end_dash)
+                    except SourceUnavailable:
+                        # The adapter has already attempted a reconnect. Do not
+                        # repeat its timeout for the rest of the universe.
+                        rejected.add(code)
+                        break
+                    except (TypeError, ValueError, OverflowError, KeyError):
+                        rejected.add(code)
                         continue
+                    if any((day, code) in halts for day, _, _ in rows):
+                        # An older conflict must not turn an explicit end-day
+                        # suspension into a missing close eligible for top-up.
+                        rejected.add(code)
+                        continue
+                    all_rows.extend(rows)
+                    incomplete.discard(code)
+                    if complete:
+                        verified_end.add(code)
     except Exception:
+        # Keep stocks whose complete response has already been checked.
         pass
 
-    # Top-up same-day closes via 1-shot batch qt.gtimg.cn (covers 15:35-17:30 before Baostock updates)
-    spot_rows = _fetch_batch_tx_spot_closes(valid_codes, bypass_proxy=bypass_proxy)
-    for td, c_s, cls_v in spot_rows:
-        if not cutoff or td <= cutoff:
-            all_rows.append((td, c_s, cls_v))
-            synced_set.add(c_s)
-
+    # Tencent is an exact-day top-up only. Never overwrite a verified
+    # adjustment or an explicitly suspended day with a live/older quote.
+    wanted = set(valid_codes) - verified_end - rejected
+    target = end_dt.strftime("%Y%m%d")
+    if wanted:
+        init_history_db(history_db_path)
+        # A top-up is allowed to add a missing row, never to replace a
+        # cached adjusted close when the primary response is lagging.
+        with get_history_connection(history_db_path, read_only=True) as conn:
+            cached = dict(conn.execute(
+                "SELECT code, close FROM recent_qfq_bars WHERE trade_date=?", [target]).fetchall())
+        try:
+            quotes = _fetch_batch_tx_spot_closes(sorted(wanted), bypass_proxy=bypass_proxy)
+        except Exception:
+            quotes = []
+        for day, code, price in quotes:
+            if day == target and code in wanted and np.isfinite(price) and price > 0:
+                if (day, code) in halts:
+                    continue
+                if code not in cached:
+                    all_rows.append((day, code, price))
+                elif cached[code] != price:
+                    incomplete.add(code)
+                wanted.remove(code)
+    if issues is not None and (incomplete or wanted):
+        issues.append(f"前复权历史待核 {len(incomplete)} 只，截止日缺证 {len(wanted)} 只")
     if not all_rows:
         return 0, 0
-
     df_qfq = pd.DataFrame(all_rows, columns=["trade_date", "code", "close"])
-    if cutoff:
-        df_qfq = df_qfq[df_qfq["trade_date"] <= cutoff]
     written = upsert_recent_qfq_bars(df_qfq, db_path=history_db_path)
-    return len(synced_set), written
+    return int(df_qfq["code"].nunique()), written
 
 
 def _benchmark_closes(raw: pd.DataFrame) -> pd.DataFrame:
@@ -236,8 +288,21 @@ def sync_benchmark_indices(
     end_dt = pd.to_datetime(end_date) if end_date else pd.Timestamp.now()
     end_ymd = end_dt.strftime("%Y%m%d")
     start_ymd = (end_dt - timedelta(days=max(60, int(days * 1.7)))).strftime("%Y%m%d")
+    # Fetch a short lead-in across weekends and exchange holidays. Never write it.
+    lead = (pd.Timestamp(start_ymd) - timedelta(days=21)).strftime("%Y%m%d")
+    with get_history_connection(db_path, read_only=True) as conn:
+        known = conn.execute(
+            "SELECT trade_date, index_code, close, pct_chg FROM index_daily_bars WHERE trade_date BETWEEN ? AND ?",
+            [lead, end_ymd],
+        ).fetchall()
+        sessions = {r[0] for r in conn.execute(
+            "SELECT DISTINCT trade_date FROM daily_bars WHERE trade_date BETWEEN ? AND ?", [lead, end_ymd]
+        ).fetchall()}
+    previous = {(code, day): (price, pct) for day, code, price, pct in known}
+    sessions.update(day for day, *_ in known)
 
-    frames: list[pd.DataFrame] = []
+    series: dict[str, pd.DataFrame] = {}
+    invalid: dict[str, set[str]] = {}
     warnings: list[str] = []
 
     for idx_code, idx_name in BENCHMARK_INDICES.items():
@@ -245,14 +310,17 @@ def sync_benchmark_indices(
             ak.index_zh_daily_tx,
             f"腾讯{idx_name}({idx_code})",
             bypass_proxy=bypass_proxy,
-            symbol=idx_code, start_date=start_ymd, end_date=end_ymd,
+            symbol=idx_code, start_date=lead, end_date=end_ymd,
         )
         df = _benchmark_closes(raw if not failed else pd.DataFrame())
         invalid_days = set()
         if not failed and "date" in raw:
             requested = pd.to_datetime(raw["date"], errors="coerce").dt.strftime("%Y%m%d")
-            invalid_days = set(requested[requested.between(start_ymd, end_ymd)]) - set(df["trade_date"])
-        if df.empty or invalid_days or (end_date and end_ymd not in set(df["trade_date"])):
+            invalid_days = set(requested[requested.between(lead, end_ymd)]) - set(df["trade_date"])
+            sessions.update(invalid_days)
+        if not df["trade_date"].between(start_ymd, end_ymd).any() or invalid_days or (
+            end_date and end_ymd not in set(df["trade_date"])
+        ):
             fallback, warn_sina, failed2 = _retry_call(
                 ak.index_zh_daily_sina,
                 f"新浪{idx_name}({idx_code})", symbol=idx_code,
@@ -260,28 +328,67 @@ def sync_benchmark_indices(
             )
             if not failed2:
                 extra = _benchmark_closes(fallback)
+                if "date" in fallback:
+                    dates = pd.to_datetime(fallback["date"], errors="coerce").dt.strftime("%Y%m%d")
+                    invalid_days.update(set(dates[dates.between(lead, end_ymd)]) - set(extra["trade_date"]))
+                    sessions.update(invalid_days)
                 if df.empty:
                     df = extra
                 else:
                     # Fill intervening sessions too, or a multi-session return would be stored as daily.
-                    gap = extra["trade_date"].between(start_ymd, end_ymd) & ~extra["trade_date"].isin(df["trade_date"])
+                    gap = extra["trade_date"].between(lead, end_ymd) & ~extra["trade_date"].isin(df["trade_date"])
                     df = pd.concat([df, extra[gap]], ignore_index=True)
             if df.empty:
                 warnings.append(warn_sina or warn_tx or f"{idx_name}({idx_code}) 拉取失败")
                 continue
             if end_date and end_ymd not in set(df["trade_date"]):
                 warnings.append(f"{idx_name}({idx_code}) 缺少 {end_ymd} 有效收盘")
-        df = df.sort_values("trade_date")
-        df["pct_chg"] = (df["close"].pct_change() * 100.0).round(3)
-        for missing in invalid_days - set(df["trade_date"]):
-            following = df.index[df["trade_date"] > missing]
-            if len(following):
-                df.loc[following[0], "pct_chg"] = np.nan
-        df = df[(df["trade_date"] >= start_ymd) & (df["trade_date"] <= end_ymd)]
+        prices = df[df["trade_date"].between(lead, end_ymd)].set_index("trade_date")
+        sessions.update(prices.index)
+        series[idx_code] = prices
+        invalid[idx_code] = invalid_days - set(prices.index)
+
+    frames: list[pd.DataFrame] = []
+    calendar = sorted(sessions)
+    prior = dict(zip(calendar[1:], calendar))
+    for idx_code, prices in series.items():
+        # Reindex before shifting. An absent quote must break the return series
+        # even if it was silently omitted rather than supplied as a zero.
+        df = prices.reindex(calendar)
+        df["pct_chg"] = (df["close"].pct_change(fill_method=None) * 100.0).round(3)
+        df = df.loc[start_ymd:end_ymd].dropna(subset=["close"]).reset_index()
         if df.empty:
             continue
+        first = df.at[0, "trade_date"]
+        old = previous.get((idx_code, first))
+        if pd.isna(df.at[0, "pct_chg"]):
+            # Only a truncated source can reuse the original first return.
+            # Do not carry a stale value across a correction or an interior hole.
+            if (old and first == prices.index.min() and prior.get(first) not in invalid[idx_code]
+                    and old[0] == df.at[0, "close"]
+                    and old[1] is not None and np.isfinite(old[1])):
+                df.at[0, "pct_chg"] = old[1]
+            elif old or first == start_ymd or first != calendar[0]:
+                warnings.append(f"{idx_code} {first} 缺可核前收，首日涨跌幅待核")
         df["index_code"] = idx_code
         frames.append(df[["trade_date", "index_code", "close", "pct_chg"]])
+        # Changing a close also changes the next return. If the provider
+        # omitted that next session, retain its stored price and repair just
+        # its return. Never fill the source gap for subsequent calculations.
+        repairs = []
+        for day, prev in prior.items():
+            if prev < start_ymd or day in prices.index or prev not in prices.index:
+                continue
+            cached = previous.get((idx_code, day))
+            before = previous.get((idx_code, prev))
+            price = prices.at[prev, "close"]
+            if not cached or (before and before[0] == price):
+                continue
+            if cached[0] and np.isfinite(cached[0]) and cached[0] > 0:
+                pct = np.round((cached[0] / price - 1.0) * 100, 3)
+                repairs.append((day, idx_code, cached[0], pct))
+        if repairs:
+            frames.append(pd.DataFrame(repairs, columns=["trade_date", "index_code", "close", "pct_chg"]))
 
     if not frames:
         return 0, warnings

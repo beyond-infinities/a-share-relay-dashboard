@@ -13,6 +13,7 @@ from src.migrations import (
     backup_sqlite_database,
     get_sqlite_current_version,
     run_sqlite_migrations,
+    sqlite_user_tables,
 )
 
 DEFAULT_DB_PATH = get_default_market_db_path()
@@ -37,13 +38,7 @@ def get_connection(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Co
 def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
     """Create all database tables/indexes and run versioned idempotent schema migrations."""
     with get_connection(db_path) as conn:
-        existing_tables = {
-            str(r[0])
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()
-        }
-        had_existing_tables = bool(existing_tables)
+        had_existing_tables = bool(sqlite_user_tables(conn))
         cur_ver = get_sqlite_current_version(conn)
 
         # Take an atomic WAL-safe backup BEFORE modifying any existing legacy SQLite database

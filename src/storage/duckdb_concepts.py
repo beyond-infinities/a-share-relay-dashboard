@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.storage import duckdb_core
+from src.storage.derived_state import derived_transaction
 from src.storage.duckdb_core import DEFAULT_HISTORY_DB_PATH
 
 
@@ -58,13 +59,20 @@ def load_f10_tagged_codes(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> set[
         return set()
     duckdb_core.init_history_db(db_path)
     with duckdb_core.get_history_connection(db_path, read_only=True) as conn:
-        rows = conn.execute("SELECT code FROM stock_f10_checkpoint").fetchall()
+        rows = conn.execute("""
+            SELECT cp.code FROM stock_f10_checkpoint cp
+            LEFT JOIN (SELECT code, count(*) AS n FROM stock_concepts
+                       WHERE starts_with(concept_code, 'EM_') GROUP BY code) sc USING (code)
+            WHERE cp.tag_count = coalesce(sc.n, 0)
+        """).fetchall()
     return {str(r[0]).zfill(6) for r in rows}
 
 
 def upsert_f10_stock_concepts(
     stock_boards_map: dict[str, list[tuple[str, str]]],
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+    *,
+    member_limits: tuple[int, int] | None = None,
 ) -> int:
     """Batch upsert per-stock F10 concept tags (prefix EM_) and checkpoints without touching CUSTOM_ themes."""
     duckdb_core.init_history_db(db_path)
@@ -72,7 +80,9 @@ def upsert_f10_stock_concepts(
         return 0
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    codes = sorted(stock_boards_map.keys())
+    codes = sorted({str(code).zfill(6) for code in stock_boards_map})
+    if len(codes) != len(stock_boards_map):
+        raise ValueError("F10 股票代码重复")
     link_rows: list[tuple[str, str, str]] = []
     cp_rows: list[tuple[str, int, str]] = []
     for code, boards in stock_boards_map.items():
@@ -86,15 +96,21 @@ def upsert_f10_stock_concepts(
             link_rows.append((cc, b_name, c_norm))
         cp_rows.append((c_norm, len(seen_bc), now_str))
 
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with derived_transaction(db_path) as conn:
         c_ph = ", ".join(["?"] * len(codes))
         conn.execute(
-            f"DELETE FROM stock_concepts WHERE concept_code LIKE 'EM_%' AND code IN ({c_ph})",
+            f"""CREATE TEMP TABLE changed_boards AS
+                SELECT DISTINCT concept_code FROM stock_concepts
+                WHERE starts_with(concept_code, 'EM_') AND code IN ({c_ph})""", codes,
+        )
+        conn.execute(
+            f"DELETE FROM stock_concepts WHERE starts_with(concept_code, 'EM_') AND code IN ({c_ph})",
             codes,
         )
         if link_rows:
             link_df = pd.DataFrame(link_rows, columns=["concept_code", "concept_name", "code"])
             conn.register("tmp_f10_sc", link_df)
+            conn.execute("INSERT INTO changed_boards SELECT DISTINCT concept_code FROM tmp_f10_sc")
             conn.execute(
                 "INSERT OR REPLACE INTO stock_concepts (concept_code, concept_name, code) SELECT concept_code, concept_name, code FROM tmp_f10_sc"
             )
@@ -107,17 +123,23 @@ def upsert_f10_stock_concepts(
         )
         conn.unregister("tmp_f10_cp")
 
-        # Refresh concept_meta member counts for all EM_ concepts
-        conn.execute("DELETE FROM concept_meta WHERE concept_code LIKE 'EM_%'")
+        # Do not reset noise flags for boards unrelated to this successful batch.
+        conn.execute("""DELETE FROM concept_meta WHERE concept_code IN (SELECT concept_code FROM changed_boards)
+                        AND NOT EXISTS (SELECT 1 FROM stock_concepts sc WHERE sc.concept_code=concept_meta.concept_code)""")
         conn.execute(
             """
-            INSERT INTO concept_meta (concept_code, concept_name, member_count, is_noise, updated_at)
-            SELECT concept_code, MIN(concept_name), COUNT(DISTINCT code), 0, ?
-            FROM stock_concepts
-            WHERE concept_code LIKE 'EM_%'
-            GROUP BY concept_code
+            INSERT OR REPLACE INTO concept_meta (concept_code, concept_name, member_count, is_noise, updated_at)
+            WITH members AS (
+                SELECT concept_code, MIN(concept_name) AS label, count(DISTINCT code) AS n
+                FROM stock_concepts WHERE concept_code IN (SELECT concept_code FROM changed_boards)
+                GROUP BY concept_code
+            )
+            SELECT a.concept_code, a.label, a.n,
+                   CASE WHEN a.n < ? OR a.n > ? THEN 1
+                        WHEN a.n = m.member_count THEN m.is_noise ELSE 0 END, ?
+            FROM members a LEFT JOIN concept_meta m USING (concept_code)
             """,
-            [now_str],
+            [*(member_limits or (None, None)), now_str],
         )
     return len(link_rows)
 
@@ -308,7 +330,7 @@ def load_recent_concept_heat(
                    max_height, has_resonance, avg_pct, rank_by_zt
             FROM concept_daily
             WHERE trade_date IN ({ph}) AND zt_count > 0
-            ORDER BY trade_date ASC, zt_count DESC, has_resonance DESC
+            ORDER BY trade_date ASC, rank_by_zt ASC, concept_code ASC
             """,
             dates,
         ).df()

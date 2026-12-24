@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from src.daily_coverage import bulk_threshold
 from src.storage import duckdb_core
 from src.storage.duckdb_core import DEFAULT_HISTORY_DB_PATH
 
@@ -490,7 +491,7 @@ def load_daily_bars_coverage_summary(
     meta_cnt = int(meta_row[0] or 0) if meta_row else 0
     bar_stock_cnt = int(bar_stock_row[0] or 0) if bar_stock_row else 0
     universe = max(bar_stock_cnt, meta_cnt)
-    threshold = max(1, int(universe * 0.5))
+    threshold = bulk_threshold(universe)
 
     clean_days = [(str(r[0]), int(r[1] or 0)) for r in all_day_rows if r[0]]
     duckdb_max = clean_days[0][0] if clean_days else ""

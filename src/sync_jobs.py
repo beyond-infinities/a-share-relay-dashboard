@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 import threading
@@ -22,6 +22,7 @@ from src.job_logger import (
     compute_db_delta,
     load_persisted_job_logs,
     persist_job_log,
+    persist_job_start,
 )
 from src.pipeline import (
     PipelineOptions,
@@ -54,6 +55,11 @@ class SyncJobSnapshot:
 
 
 def _snapshot_from_log_record(rec: JobLogRecord) -> SyncJobSnapshot:
+    # This conversion is only used for history loaded under the audit store
+    # reservation. Restored starts never own a worker or publish notifications.
+    if rec.status == "running":
+        rec = replace(rec, status="failed", errors=["未收到结束回执，执行结果待核。"],
+                      extra={**rec.extra, "awaiting_terminal": True})
     steps = [
         PipelineStepResult(
             stage=str(s.get("stage", "")),
@@ -319,7 +325,8 @@ class SyncJobManager:
                     db_path=self._db_path,
                     log_dir=self._log_dir,
                 )
-            except Exception:
+            except BaseException:
+                # Audit interruption cannot undo the runner's already verified result.
                 audit_failed = True
 
         # Release only after audit persistence, before advertising a terminal snapshot.
@@ -338,14 +345,45 @@ class SyncJobManager:
                 self._active_job.extra["audit_failed"] = True
             if observer_failed:
                 self._active_job.extra["observer_failed"] = True
-            self._active_job.status = status
-            cloned = self._clone(self._active_job)
-            self._history.insert(0, cloned)
-            self._history = self._history[: self._max_history]
-            self._pending_notification = cloned
-            self._notification_announced = False
-            self._active_job = None
-            self._active_start_ts = 0.0
+            self._publish_terminal(status)
+
+    def _publish_terminal(self, status: str) -> None:
+        """Called under self._lock after the worker releases its reservations."""
+        self._active_job.status = status
+        cloned = self._clone(self._active_job)
+        self._history.insert(0, cloned)
+        self._history = self._history[: self._max_history]
+        self._pending_notification = cloned
+        self._notification_announced = False
+        self._active_job = None
+        self._active_start_ts = 0.0
+
+    def _interrupted(self, job_id: str, report: PipelineReport | None) -> None:
+        """Last resort when even result aggregation or finalization could not finish."""
+        with self._lock:
+            snap = self._active_job
+            if snap is None or snap.job_id != job_id:
+                return
+            message = "任务收尾中断，执行结果和写入范围待核。"
+            snap.extra["audit_failed"] = True
+            snap.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            snap.elapsed_sec = round(max(0.0, time.perf_counter() - self._active_start_ts), 1)
+            snap.stage, snap.error, snap.detail = "执行异常", message, message
+            snap.report = PipelineReport(errors=[message])
+            # The result object itself may be what failed. Copy only usable
+            # evidence and never let a bad field strand the assignment.
+            try:
+                if isinstance(report, PipelineReport):
+                    for step in report.steps:
+                        if (isinstance(step, PipelineStepResult) and isinstance(step.metrics, dict)
+                                and isinstance(step.warnings, list) and isinstance(step.elapsed_sec, (float, int))):
+                            snap.report.steps.append(PipelineStepResult(**asdict(step)))
+                    snap.report.warnings.extend(w for w in report.warnings if isinstance(w, str))
+                    snap.report.errors.extend(e for e in report.errors if isinstance(e, str))
+            except BaseException:
+                pass
+            snap.logs.append(message)
+            self._publish_terminal("failed")
 
     def submit_task(
         self,
@@ -394,32 +432,45 @@ class SyncJobManager:
             initial_copy = self._clone(snap)
 
         def _worker() -> None:
-            with locks:
-                before_snap = after_snap = None
-                try:
-                    before_snap = capture_db_state_snapshot(snap_db, snap_hist) if self._persist else None
-                    cb = lambda stage, pct, msg: self._update_progress(job_id, stage, pct, msg)
-                    rep = runner(cb)
-                except Exception as exc:
-                    rep = PipelineReport(steps=[PipelineStepResult(title, False, str(exc))], errors=[str(exc)])
-                if self._persist:
-                    if not before_snap:
-                        before_snap = dict.fromkeys(_METRIC_LABELS)
-                        rep.warnings.append("未能采集任务开始时的库状态。")
+            rep = None
+            try:
+                with locks:
+                    before_snap = after_snap = None
                     try:
-                        after_snap = capture_db_state_snapshot(snap_db, snap_hist)
-                    except Exception:
-                        after_snap = dict.fromkeys(_METRIC_LABELS)
-                        rep.warnings.append("未能采集任务结束时的库状态。")
-                self._finalize(
-                    job_id,
-                    locks=locks,
-                    status="completed" if rep.all_ok else "failed",
-                    report=rep,
-                    error="; ".join(rep.errors) if rep.errors else None,
-                    before_snap=before_snap,
-                    after_snap=after_snap,
-                )
+                        if self._persist:
+                            before_snap = capture_db_state_snapshot(snap_db, snap_hist)
+                            persist_job_start(JobLogRecord(
+                                job_id, title, "running", snap.started_at,
+                                job_type=job_type, trigger_source=trigger_source,
+                            ), db_path=self._db_path)
+                        cb = lambda stage, pct, msg: self._update_progress(job_id, stage, pct, msg)
+                        rep = runner(cb)
+                        if not isinstance(rep, PipelineReport):
+                            raise ValueError("任务未返回有效结果，写入范围待核。")
+                    except BaseException as exc:
+                        message = str(exc) if isinstance(exc, Exception) else "后台执行中断，写入范围待核。"
+                        rep = PipelineReport(steps=[PipelineStepResult(title, False, message)], errors=[message])
+                    if self._persist:
+                        if not before_snap:
+                            before_snap = dict.fromkeys(_METRIC_LABELS)
+                            rep.warnings.append("未能采集任务开始时的库状态。")
+                        try:
+                            after_snap = capture_db_state_snapshot(snap_db, snap_hist)
+                        except BaseException:
+                            after_snap = dict.fromkeys(_METRIC_LABELS)
+                            rep.warnings.append("未能采集任务结束时的库状态。")
+                    self._finalize(
+                        job_id,
+                        locks=locks,
+                        status="completed" if rep.all_ok else "failed",
+                        report=rep,
+                        error="; ".join(rep.errors) if rep.errors else None,
+                        before_snap=before_snap,
+                        after_snap=after_snap,
+                    )
+            except BaseException:
+                # The thread boundary must also handle SystemExit from a runner or a hook.
+                self._interrupted(job_id, rep)
 
         try:
             threading.Thread(target=_worker, name=f"sync-job-{job_id}", daemon=True).start()

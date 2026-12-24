@@ -258,4 +258,5 @@ Phase cutoffs:
 | `v1.16.0-dev` | 2026-12-20 | D19 交易守则按类别展开阅读，分列采纳和证据状态。独立工作区只取已核对的本机摘要。 | `src/experience_handbook.py`, `frontend/src/components/HandbookPage.tsx`, `tests/test_experience_handbook.py` |
 | `v1.16.0-dev` | 2026-12-20 | D16d 在快照与日线重建之间核对方向、分项贡献、存量标记和成员。主评分继续使用原公式及舍入顺序。 | `src/cycle_comparison.py`, `src/analytics.py`, `frontend/src/components/CycleComparison.tsx`, `tests/test_cycle_comparison.py` |
 | `v1.16.0-dev` | 2026-12-20 | Harness 按差异和反向依赖选测，复用同版选测证据，关键改动和发版完整回归。 | `scripts/harness_test_plan.py`, `scripts/harness_test_evidence.py`, `scripts/harness_validation.py`, `tests/test_harness_test_plan.py` |
+| `v1.16.0-dev` | 2026-12-24 | 统一晚间回溯的收盘日，按输入与输出校验复用日线汇总和波段评分。跨窗修复保留完整波段，任务历史区分启动、终态和归档结果。 | `src/storage/derived_state.py`, `src/theme_wave_state.py`, `src/history_sync.py`, `src/sync_jobs.py`, `tests/` |
 

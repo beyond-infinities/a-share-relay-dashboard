@@ -289,7 +289,7 @@ def test_sparse_history_is_not_bulk_coverage(cfg, offline, capsys):
     _seed(cfg)
     with get_history_connection(cfg.history_db_path) as conn:
         conn.executemany("INSERT INTO daily_bars(trade_date,code) VALUES (?,?)",
-                         [(OTHER, str(600000 + n)) for n in range(2, 5)])
+                         [("20241209", str(600000 + n)) for n in range(2, 5)])
     with patch("src.pipeline.sync_recent_gap_smart", return_value=SmartGapSyncReport(target_date=DAY)):
         code, result = _invoke(capsys)
     assert code == 1 and result["missing"] == ["daily_bars"]

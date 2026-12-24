@@ -20,13 +20,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Callable
 
 import duckdb
 
 SQLITE_SCHEMA_VERSION = 4
-DUCKDB_SCHEMA_VERSION = 1
+DUCKDB_SCHEMA_VERSION = 4
 SQLITE_BACKUP_KEEP = 3
 
 
@@ -58,6 +59,14 @@ class SchemaStatus:
 # ---------------------------------------------------------------------------
 # SQLite helpers & migration registry
 # ---------------------------------------------------------------------------
+
+
+def sqlite_user_tables(conn: sqlite3.Connection) -> set[str]:
+    """The underscore in SQLite's reserved prefix is literal."""
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) NOT GLOB 'sqlite_*'"
+    )
+    return {str(row[0]) for row in rows}
 
 
 def sqlite_table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -115,24 +124,38 @@ def backup_sqlite_database(
     if not path.exists() or path.stat().st_size == 0:
         return None
     backup_dir = path.parent / "backups"
+    # Avoid sharing a rotation set between e.g. market.db and market.sqlite.
+    if path.suffix != ".db":
+        backup_dir = backup_dir / path.name
     backup_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    backup_file = backup_dir / f"{path.stem}_v{old_version}_{ts}.db"
-
-    dst = sqlite3.connect(str(backup_file))
+    # Older releases dropped the source extension. Their files cannot be
+    # safely assigned to one rotation set, even when the stem matches.
+    backup_file = backup_dir / f"{path.stem}_v{old_version}_auto_{ts}.db"
+    # Never open an existing backup for writing, even after a clock rollback.
+    backup_file.touch(exist_ok=False)
     try:
-        conn.backup(dst)
-    finally:
-        dst.close()
+        dst = sqlite3.connect(str(backup_file))
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
+    except BaseException:
+        backup_file.unlink(missing_ok=True)
+        raise
 
-    # Rotate older backups for this DB stem, keeping only the newest `keep` files
     if keep > 0:
+        # Match only this database's generated names. Glob syntax also
+        # interprets brackets in valid filenames and can select other stores.
+        pattern = re.compile(re.escape(path.stem) + r"_v[0-9]+_auto_[0-9]{8}_[0-9]{6}_[0-9]{6}\.db")
         existing = sorted(
-            backup_dir.glob(f"{path.stem}_v*_*.db"),
+            (p for p in backup_dir.iterdir() if p != backup_file and pattern.fullmatch(p.name)
+             and not p.is_symlink() and p.is_file()),
             key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )
-        for stale in existing[keep:]:
+        # Reserve a slot for the just-completed backup regardless of mtimes.
+        for stale in existing[keep - 1:]:
             try:
                 stale.unlink()
             except OSError:
@@ -311,14 +334,9 @@ def get_sqlite_schema_status(db_path: Path | str) -> SchemaStatus:
             target_version=SQLITE_SCHEMA_VERSION,
             is_up_to_date=False,
         )
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10.0)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10.0)
     try:
-        tables = [
-            str(r[0])
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()
-        ]
+        tables = sqlite_user_tables(conn)
         cur_ver = get_sqlite_current_version(conn)
         applied_rows: list[dict[str, Any]] = []
         if "schema_migrations" in tables:
@@ -427,6 +445,39 @@ def _duckdb_m1_baseline(conn: duckdb.DuckDBPyConnection) -> None:
     )
 
 
+def _duckdb_m2_derived_state(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS derived_refresh_state (
+            stage VARCHAR PRIMARY KEY,
+            inputs VARCHAR NOT NULL,
+            outputs VARCHAR NOT NULL
+        )
+    """)
+
+
+def _duckdb_m3_smart_pending(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS smart_gap_pending (
+            target_date VARCHAR NOT NULL,
+            trade_date VARCHAR NOT NULL,
+            code VARCHAR NOT NULL,
+            PRIMARY KEY (target_date, trade_date, code)
+        )
+    """)
+
+
+def _duckdb_m4_wave_progress(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS wave_refresh_progress (
+            id INTEGER PRIMARY KEY CHECK (id=1),
+            completed_date VARCHAR NOT NULL,
+            pending_start VARCHAR NOT NULL,
+            pending_cutoff VARCHAR NOT NULL,
+            run_id VARCHAR NOT NULL
+        )
+    """)
+
+
 DUCKDB_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -434,6 +485,21 @@ DUCKDB_MIGRATIONS: tuple[MigrationStep, ...] = (
         compat_class="A",
         notes="Establish schema_migrations baseline and ensure additive legacy columns on history.duckdb",
         apply_fn=_duckdb_m1_baseline,
+    ),
+    MigrationStep(
+        version=2, name="derived_refresh_state", compat_class="A",
+        notes="Validated input and output fingerprints for incremental rollups and wave scoring",
+        apply_fn=_duckdb_m2_derived_state,
+    ),
+    MigrationStep(
+        version=3, name="smart_gap_pending", compat_class="A",
+        notes="Pending active daily bars for recovery after a partial batch",
+        apply_fn=_duckdb_m3_smart_pending,
+    ),
+    MigrationStep(
+        version=4, name="wave_refresh_progress", compat_class="A",
+        notes="Last completed wave session and interrupted scoring window",
+        apply_fn=_duckdb_m4_wave_progress,
     ),
 )
 

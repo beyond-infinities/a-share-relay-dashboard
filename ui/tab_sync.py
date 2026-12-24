@@ -11,6 +11,7 @@ import streamlit as st
 from src.config import load_local_config
 from src.data_readiness import DataReadinessReport, get_starter_packs
 from src.db import clear_usage_events, load_usage_summary
+from src.experience_sync import project_job
 from src.history_sync import rebuild_historical_emotion
 from src.job_logger import JOB_TYPE_LABELS, load_persisted_job_logs, unavailable_label
 from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, run_single_day_refresh
@@ -133,6 +134,38 @@ def _apply_sync_preset() -> None:
         st.session_state[f"sc_{field}"] = cfg[field]
 
 
+def _export_markdown(job: dict) -> str:
+    """Use only the same controlled fields as the JSON download."""
+    lines = [
+        f"# {job['title']}",
+        f"{job['id']} · {job['started']} · {job['status']} · {job['seconds']} 秒",
+        f"{job['warnings']} 条告警 · {job['errors']} 项错误",
+    ]
+    if job["partial"]:
+        lines.append("日志不完整，缺失信息待核。")
+    if job["audit_failed"]:
+        lines.append("任务日志未完整确认，请核对本地记录。")
+    if job["partial_write"]:
+        lines.append("部分数据已写入。")
+    if job["unavailable"]:
+        lines.append("未计算增减，库状态待核 · " + "、".join(job["unavailable"]))
+    if job["download"]:
+        lines.append(job["download"])
+    for step in job["steps"]:
+        state = "跳过" if step["skipped"] else "完成" if step["ok"] else "失败"
+        notes = [step["stage"], state, f"{step['seconds']} 秒", step["transfer"], step["issue"]]
+        if step["index_incomplete"]:
+            notes.append("基准指数待核")
+        if step["qfq_incomplete"]:
+            notes.append("前复权待核")
+        for key, label in (("dates", "已更新"), ("missing", "待核"), ("mismatched_dates", "来源错日")):
+            if step[key]:
+                notes.append(label + " " + "、".join(step[key]))
+        lines.append(" · ".join(filter(None, notes)))
+    lines.extend(f"{key} · {before} → {after}" for key, before, after in job["delta"])
+    return "\n\n".join(lines)
+
+
 @st.fragment(run_every=3)
 def _render_live_job_history() -> None:
     """Live-updating background task card + persisted SQLite/JSONL job history & DB delta viewer."""
@@ -206,7 +239,9 @@ def _render_live_job_history() -> None:
             "类型": JOB_TYPE_LABELS.get(r.job_type, r.job_type),
             "来源": r.trigger_source,
             "任务名称": r.title,
-            "状态": "✅ 完成" if r.status == "completed" else "⚠️ 异常",
+            "状态": ("尚无结束回执" if r.status == "running" else
+                   ("✅ 完成" if r.status == "completed" else "⚠️ 异常")
+                   + (" · 日志待核" if r.extra.get("audit_failed") is True else "")),
             "耗时(s)": round(r.elapsed_sec, 1),
             "本次数据更新摘要": r.updates_summary or "-",
         }
@@ -223,6 +258,11 @@ def _render_live_job_history() -> None:
     )
     sel_rec = rec_map[sel_jid]
     with st.expander(f"🔎 任务详情与变更明细：{sel_rec.title} (`{sel_rec.job_id}`)", expanded=False):
+        if sel_rec.status == "running":
+            st.info("仅有启动记录，执行结果和写入范围待核。")
+            return
+        if sel_rec.extra.get("audit_failed") is True:
+            st.warning("任务日志未完整确认，请核对本地记录。")
         changes = sel_rec.db_delta.get("changes") if isinstance(sel_rec.db_delta, dict) else {}
         if label := unavailable_label(sel_rec.db_delta):
             st.caption(label)
@@ -254,19 +294,20 @@ def _render_live_job_history() -> None:
             st.markdown("**📜 原始执行日志**")
             st.code("\n".join(sel_rec.logs), language="text")
 
+        safe_job = project_job(vars(sel_rec))
         ex1, ex2 = st.columns(2)
         ex1.download_button(
             "📥 导出结构化 JSON",
-            data=json.dumps(sel_rec.to_dict(), ensure_ascii=False, indent=2),
-            file_name=f"sync_job_{sel_rec.job_id}.json",
+            data=json.dumps(safe_job, ensure_ascii=False, indent=2),
+            file_name=f"sync_job_{safe_job['id']}.json",
             mime="application/json",
             use_container_width=True,
             key=f"dl_json_{sel_rec.job_id}",
         )
         ex2.download_button(
             "📝 导出 Markdown 报告",
-            data=sel_rec.to_markdown(),
-            file_name=f"sync_job_{sel_rec.job_id}.md",
+            data=_export_markdown(safe_job),
+            file_name=f"sync_job_{safe_job['id']}.md",
             mime="text/markdown",
             use_container_width=True,
             key=f"dl_md_{sel_rec.job_id}",

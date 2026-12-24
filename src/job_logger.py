@@ -157,6 +157,10 @@ class JobLogRecord:
             f"- **时间**: `{self.started_at}` → `{self.finished_at or '-'}`",
             f"- **本次数据更新摘要**: {self.updates_summary or '无显式变更'}",
         ]
+        if self.extra.get("audit_failed") is True:
+            lines.append("任务日志未完整确认，请核对月度日志。")
+        if self.extra.get("awaiting_terminal") is True:
+            lines.append("未收到结束回执，执行结果待核。")
         delta = checked_delta(self.db_delta)
         if label := unavailable_label(delta):
             lines.append(label)
@@ -296,19 +300,11 @@ def _jsonl_path_for_timestamp(started_at: str, log_dir: Path) -> Path:
     return log_dir / f"sync_jobs_{ym}.jsonl"
 
 
-def persist_job_log(
-    record: JobLogRecord,
-    *,
-    db_path: Path | str = DEFAULT_DB_PATH,
-    log_dir: Path | str | None = None,
-) -> Path | None:
-    """Persist a structured job log record to both SQLite `sync_job_logs` and monthly JSONL file."""
-    payload = record.to_dict()
-
+def _write_index(payload: dict, db_path: Path | str) -> int:
     # 1. SQLite indexed storage (for instant UI history/filtering across restarts)
     init_db(db_path)
     with get_connection(db_path) as conn:
-        conn.execute(
+        row = conn.execute(
             """
             INSERT OR REPLACE INTO sync_job_logs (
                 job_id, schema_version, job_type, trigger_source, title, status,
@@ -337,6 +333,28 @@ def persist_job_log(
                 json.dumps(payload["extra"], ensure_ascii=False),
             ),
         )
+        return row.lastrowid
+
+
+def persist_job_start(record: JobLogRecord, *, db_path: Path | str) -> None:
+    """Record just the start in SQLite. JSONL only receives the terminal report."""
+    if record.status != "running":
+        raise ValueError("仅允许记录启动状态")
+    payload = record.to_dict()
+    payload["extra"] = {"awaiting_terminal": True}
+    _write_index(payload, db_path)
+
+
+def persist_job_log(
+    record: JobLogRecord,
+    *,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    log_dir: Path | str | None = None,
+) -> Path | None:
+    """Leave an explicit pending marker until the independent JSONL append returns."""
+    payload = record.to_dict()
+    pending = {**payload["extra"], "audit_failed": True}
+    row_id = _write_index({**payload, "extra": pending}, db_path)
 
     # 2. Append-only monthly JSONL flat file (human-inspectable & externally parseable)
     resolved_log_dir = Path(log_dir) if log_dir is not None else get_default_log_dir()
@@ -346,6 +364,15 @@ def persist_job_log(
     with _JSONL_WRITE_LOCK:
         with jsonl_file.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+    # Only acknowledge our row. Never retry an append of uncertain outcome.
+    with get_connection(db_path) as conn:
+        result = conn.execute(
+            "UPDATE sync_job_logs SET extra_json=? WHERE rowid=? AND job_id=? AND extra_json=?",
+            (json.dumps(payload["extra"], ensure_ascii=False), row_id, payload["job_id"],
+             json.dumps(pending, ensure_ascii=False)),
+        )
+        if result.rowcount != 1:
+            raise RuntimeError("任务审计记录已变化，请核对月度日志")
     return jsonl_file
 
 
@@ -390,7 +417,7 @@ def load_persisted_job_logs(
                    logs_json, warnings_json, errors_json, extra_json
             FROM sync_job_logs
             {where}
-            ORDER BY started_at DESC, job_id DESC
+            ORDER BY started_at DESC, rowid DESC
             LIMIT ?
             """,
             params,

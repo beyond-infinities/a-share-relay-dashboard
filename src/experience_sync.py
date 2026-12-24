@@ -128,26 +128,43 @@ def _stage(stage):
     return stage if stage in NAMES.values() or stage == "交易日历" else "任务步骤"
 
 
-def _step_issue(step, metrics):
+def _mismatched_dates(step):
+    days = set()
+    for warning in step.get("warnings", []):
+        match = re.match(r"^([0-9]{8}): 东财接口返回的是 [0-9]{8} 的数据", str(warning))
+        if match and _valid_date(match[1]):
+            days.add(match[1])
+    return sorted(days)
+
+
+def _step_issue(step, metrics, mismatched=None):
     """Whitelist actionable diagnoses, including for logs predating structured reasons."""
     if metrics.get("blocked_by") == "history":
         return "history_blocked", []
+    if metrics.get("blocked_by") == "concepts":
+        return "concepts_blocked", []
+    issue = metrics.get("preflight_issue")
+    if issue in ("preflight_failed", "history_busy", "later_data"):
+        return issue, []
     if is_history_busy(str(step.get("summary", ""))):
         return "history_busy", []
+    if not step.get("ok") and str(step.get("stage", "")).startswith("3."):
+        return "f10_incomplete", []
     missing = [d for d in metrics.get("missing_dates", []) if _valid_date(d)]
     if metrics.get("stopped_early") is True:
         return "source_unavailable", missing
     if missing:
         return "history_gap", missing
-    mismatched = []
-    for warning in step.get("warnings", []):
-        match = re.match(r"^([0-9]{8}): 东财接口返回的是 [0-9]{8} 的数据", str(warning))
-        if match and _valid_date(match[1]):
-            mismatched.append(match[1])
+    mismatched = _mismatched_dates(step) if mismatched is None else mismatched
+    failed = [d for d in metrics.get("failed_dates", []) if _valid_date(d)]
     if mismatched:
-        return "date_mismatch", sorted(set(mismatched))
+        return "date_mismatch", sorted(set(mismatched).union(failed))
     if metrics.get("failed_dates"):
-        return "eod_incomplete", [d for d in metrics["failed_dates"] if _valid_date(d)]
+        return "eod_incomplete", failed
+    if metrics.get("qfq_incomplete") is True:
+        return "qfq_incomplete", []
+    if metrics.get("index_incomplete") is True:
+        return "index_incomplete", []
     if not step.get("ok") and metrics.get("history_mode") in ("full_market", "recent_n_days", "smart_gap"):
         return "history_incomplete", []
     return "", []
@@ -182,19 +199,35 @@ def _job(record):
                         or metrics.get("trips_refreshed") == 0
                         or not metrics and str(step.get("summary", "")).startswith((
                             "当前无交割单成交记录，已跳过", "暂无待打标股票", "DuckDB 历史底座尚未初始化，已跳过")))
-        issue, missing = _step_issue(step, metrics)
+        mismatched = _mismatched_dates(step)
+        issue, missing = _step_issue(step, metrics, mismatched)
         steps.append(dict(stage=_stage(step.get("stage")), ok=step.get("ok") is True,
+                          index_incomplete=metrics.get("index_incomplete") is True, mismatched_dates=mismatched,
+                          qfq_incomplete=metrics.get("qfq_incomplete") is True,
                           issue=issue, missing=missing, transfer=transfer_label(metrics),
-                          skipped=skipped or issue == "history_blocked",
+                          skipped=skipped or issue in {"history_blocked", "concepts_blocked"},
                           dates=dates, seconds=float(step.get("elapsed_sec", 0)), warnings=len(step.get("warnings", []))))
     # A failed after-snapshot can produce zero counts. Never label a drop as a write.
     has_writes |= any(type(a) is int and type(b) is int and 0 <= a < b for _, a, b in delta)
-    return dict(id=_text(record["job_id"], r"[a-f0-9]{8,32}"), title=title, steps=steps, delta=delta,
+    extra = record.get("extra") or {}
+    return dict(audit_failed=extra.get("audit_failed") is True,
+                awaiting_terminal=extra.get("awaiting_terminal") is True,
+                id=_text(record["job_id"], r"[a-f0-9]{8,32}"), title=title, steps=steps, delta=delta,
                 download=download_label(step.get("metrics") for step in record["steps"]),
                 partial_write=record["status"] == "failed" and has_writes, unavailable=unavailable,
                 started=_text(record["started_at"], r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),
                 status=_text(record["status"], "failed|completed|running"), seconds=float(record["elapsed_sec"]),
                 warnings=len(record["warnings"]), errors=len(record["errors"]))
+
+
+def project_job(record):
+    """Common bounded history/export projection, including partial legacy rows."""
+    try:
+        job = _job(record)
+        json.dumps(job, allow_nan=False)
+        return dict(job, partial=False)
+    except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
+        return dict(_job(dict(record, steps=[], db_delta={}, elapsed_sec=0)), partial=True)
 
 
 def _latest(api):
@@ -203,7 +236,7 @@ def _latest(api):
         return None
     report = snap.report or PipelineReport()
     return dict(**_job({**vars(snap), **asdict(report)}), progress=round(snap.progress * 100),
-                stage=_stage(snap.stage), audit_failed=bool(snap.extra.get("audit_failed")))
+                stage=_stage(snap.stage))
 
 
 def _read(api, table, query, args=()):
@@ -222,15 +255,15 @@ def _history(api, args):
     require(kind in ("", *JOB_TYPE_LABELS) and status in ("", "completed", "failed") and limit in (20, 50, 100))
     rows = _read(api, "sync_job_logs", """
         SELECT job_id,job_type,trigger_source,status,started_at,elapsed_sec,steps_json,
-               warnings_json,errors_json,db_delta_json FROM sync_job_logs
+               warnings_json,errors_json,db_delta_json,extra_json FROM sync_job_logs
         WHERE (?='' OR job_type=?) AND (?='' OR status=?)
-        ORDER BY started_at DESC,job_id DESC LIMIT ?
+        ORDER BY started_at DESC,rowid DESC LIMIT ?
     """, (kind, kind, status, status, limit))
     jobs = []
     for row in rows:
         partial = False
-        for key in ("steps", "warnings", "errors", "db_delta"):
-            expected = dict if key == "db_delta" else list
+        for key in ("steps", "warnings", "errors", "db_delta", "extra"):
+            expected = dict if key in ("db_delta", "extra") else list
             try:
                 row[key] = json.loads(row[key + "_json"])
                 if not isinstance(row[key], expected):
@@ -238,13 +271,9 @@ def _history(api, args):
             except (TypeError, ValueError, RecursionError):
                 partial = True
                 row[key] = expected()
-        try:
-            job = _job(row)
-            json.dumps(job, allow_nan=False)
-        except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
-            partial = True
-            job = _job(dict(row, steps=[], db_delta={}, elapsed_sec=0))
-        jobs.append(dict(job, partial=partial))
+        job = project_job(row)
+        job["partial"] |= partial
+        jobs.append(job)
     return jobs
 
 

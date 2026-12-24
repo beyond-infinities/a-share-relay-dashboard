@@ -19,21 +19,28 @@ type Job = {
   id:string; title:string; started:string; status:"running"|"failed"|"completed"; seconds:number;
   warnings:number; errors:number; partial?:boolean; partial_write?:boolean; delta:[string,string|number,string|number][];
   steps:{stage:string; ok:boolean; skipped:boolean; dates:string[]; warnings:number; seconds:number;
-    issue?:string; missing?:string[];transfer?:string}[];
-  unavailable?:string[]; download?:string;
+    issue?:string; missing?:string[];transfer?:string;qfq_incomplete?:boolean;index_incomplete?:boolean;mismatched_dates?:string[]}[];
+  unavailable?:string[]; download?:string; audit_failed?:boolean; awaiting_terminal?:boolean;
 };
-type Snapshot = Job & {progress:number;stage:string;audit_failed:boolean};
+type Snapshot = Job & {progress:number;stage:string};
 const statusText={running:"执行中",failed:"失败",completed:"已完成"};
 const issues:Record<string,string>={
   history_busy:"历史库被其他进程占用，待占用结束后再续跑。",
+  preflight_failed:"无法核对本地行情日期，回溯未启动。",
+  later_data:"本地行情晚于已核实的收盘日，回溯已暂停。",
+  index_incomplete:"基准指数覆盖待核，请检查指数日期和行情。",
   history_blocked:"日线未完成，本步骤未执行。",
+  f10_incomplete:"F10 同步未完成，请核对概念数据并重试失败项。",
+  concepts_blocked:"概念数据未就绪，本次未执行波段评分。",
   history_gap:"日线覆盖不足，请核对缺口后续跑。",
   history_incomplete:"部分日线未取得，请核对数据源后续跑。",
   source_unavailable:"行情连接持续中断，已停抓，恢复后可续跑。",
   eod_incomplete:"部分盘后日期未保存。",
+  qfq_incomplete:"候选前复权行情有缺项，请核对历史和截止日收盘价。",
   date_mismatch:"盘后来源返回了其他日期，已跳过对应日期。"
 };
-const resultText=(j:Job)=>j.partial_write?"未完成，部分数据已写入":statusText[j.status];
+const resultText=(j:Job)=>j.awaiting_terminal?"尚无结束回执，结果待核":j.partial_write?"未完成，部分数据已写入":
+  j.status==="completed"&&j.steps.some(s=>s.issue)?"已完成 · 有待核项":statusText[j.status];
 const modes:Record<string,string>={smart_gap:"智能增量",today_tx:"仅当日全市场",recent_n_days:"近 N 天全市场",
   active_core:"核心活跃股",trades_only:"仅交割单个股",full_market:"全市场完整回溯",none:"跳过日线"};
 const fmt=(v:string|number)=>typeof v==="number"?v.toLocaleString():v||"—";
@@ -41,13 +48,19 @@ const iso=(v:string)=>v.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
 
 function Details({job:j}:{job:Job}) {
   const steps=j.steps.map(s=>[
-    s.stage, s.skipped?"跳过":!s.ok?"失败":s.issue==="date_mismatch"?"有跳过":"完成",
+    s.stage, !s.ok&&!s.skipped?"失败":s.issue==="date_mismatch"?"有跳过":
+      s.index_incomplete||s.qfq_incomplete?"待核":s.skipped?"跳过":"完成",
     s.seconds+" 秒", s.warnings+" 条告警", s.dates.length?"已更新 "+s.dates.map(iso).join("、"):"",
-    s.transfer, issues[s.issue||""], s.missing?.length?"待核 "+s.missing.map(iso).join("、"):""
+    s.transfer, issues[s.issue||""], s.qfq_incomplete&&s.issue!=="qfq_incomplete"&&issues.qfq_incomplete,
+    s.index_incomplete&&s.issue!=="index_incomplete"&&issues.index_incomplete,
+    s.mismatched_dates?.length?"来源错日 "+s.mismatched_dates.map(iso).join("、"):"",
+    s.missing?.length?"待核 "+s.missing.map(iso).join("、"):""
   ].filter(Boolean).join(" · "));
   if(j.unavailable?.length)steps.push("未计算增减，库状态待核 · "+j.unavailable.join("、"));
   if(j.download)steps.unshift(j.download);
   if(j.partial)steps.unshift("日志不完整，缺失信息待核。");
+  if(j.awaiting_terminal)steps.unshift("仅有启动记录，请结合任务状态和库内数据核实进度。");
+  if(j.audit_failed)steps.unshift("任务日志未完整确认，请核对本地记录。");
   const changes=j.delta.map(([label,before,after])=>label+" · "+fmt(before)+" → "+fmt(after));
   function download(md:boolean){
     const content=md?["# "+j.title,j.id+" · "+j.started+" · "+resultText(j)+" · "+j.seconds+" 秒",
@@ -66,7 +79,7 @@ function Details({job:j}:{job:Job}) {
   </div>;
 }
 
-function History({info,revision}:{info:Info;revision:number}){
+function History({info,revision}:{info?:Info;revision:number}){
   const [filters,set]=useState({kind:"",status:"",limit:20});
   const [items,show]=useState<Job[]>(),[error,fail]=useState("");
   useEffect(()=>{
@@ -77,13 +90,13 @@ function History({info,revision}:{info:Info;revision:number}){
   },[revision,filters]);
   return <section className="panel"><div className="panel-head"><h2>任务历史</h2><div className="tool-row">
     <select aria-label="任务类型" value={filters.kind} onChange={e=>set({...filters,kind:e.target.value})}>
-      <option value="">全部类型</option>{Object.entries(info.kinds).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>
+      <option value="">全部类型</option>{Object.entries(info?.kinds||{}).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>
     <select aria-label="执行状态" value={filters.status} onChange={e=>set({...filters,status:e.target.value})}>
       <option value="">全部状态</option><option value="completed">已完成</option><option value="failed">失败</option></select>
     <select aria-label="记录条数" value={filters.limit} onChange={e=>set({...filters,limit:+e.target.value})}>
       {[20,50,100].map(n=><option key={n} value={n}>{n} 条</option>)}</select>
   </div></div>
-    {items?.length?items.map((j,i)=><details key={j.id||i}><summary>{j.started}　{j.title} · {resultText(j)} · {j.partial?"日志不完整":j.warnings+" 条告警"}</summary>
+    {items?.length?items.map((j,i)=><details key={j.id||i}><summary>{j.started}　{j.title} · {resultText(j)}{j.audit_failed&&" · 日志待核"} · {j.partial?"日志不完整":j.warnings+" 条告警"}</summary>
       <Details job={j}/></details>):<div className="tool-body muted">{error||(items?"暂无匹配记录。":"正在读取…")}</div>}
   </section>;
 }
@@ -124,6 +137,7 @@ function Custom({o,set}:{o:Options; set:(v:Options)=>void}){
 
 export default function SyncPage({selected=""}:{selected?:string}){
   const [info,set]=useState<Info>(),[latest,show]=useState<Snapshot|null>(),[error,fail]=useState("");
+  const [infoError,reportInfo]=useState("");
   const [pollError,warn]=useState(""),[message,say]=useState(""),[sending,busy]=useState(false);
   const [revision,refresh]=useState(0),[tick,poll]=useState(0),[task,choose]=useState("daily");
   const [o,edit]=useState<Options>(),[n,days]=useState(30),[day,date]=useState(iso(selected));
@@ -132,9 +146,9 @@ export default function SyncPage({selected=""}:{selected?:string}){
     const c=new AbortController();
     workspace<Info>("sync-info",undefined,c.signal).then(v=>{
       if(c.signal.aborted)return;
-      set(v);edit(prev=>prev||v.presets.daily);
+      set(v);reportInfo("");edit(prev=>prev||v.presets.daily);
       if(!selected) date(d=>d||iso(String(v.metrics.eod_max_date||"")));
-    }).catch(e=>{if(!c.signal.aborted)fail(failure(e))});
+    }).catch(e=>{if(!c.signal.aborted)reportInfo("同步配置和覆盖情况待核。"+failure(e))});
     return ()=>c.abort();
   },[revision,done,selected]);
   useEffect(()=>{
@@ -164,7 +178,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
     <section className="panel">
       <div className="panel-head"><h2>任务状态</h2>
         <button onClick={()=>{fail("");refresh(x=>x+1)}}>刷新状态</button></div>
-      {(error||pollError)&&<div className="notice" role="alert">{error||pollError}</div>}
+      {[error,pollError,infoError].map((text,i)=>text&&<div key={i} className="notice" role="alert">{text}</div>)}
       {message&&<div className="notice" role="status">{message}</div>}
       <div className="tool-body">
         {latest?<><div className="tool-row"><strong>{latest.title} · {resultText(latest)}</strong>
@@ -172,11 +186,11 @@ export default function SyncPage({selected=""}:{selected?:string}){
           {latest.status==="running"?<div className="tool-row"><progress value={latest.progress} max="100"/>
             {latest.stage} · {latest.progress}%</div>:<details key={latest.id} open={latest.status==="failed"}><summary>本次结果 · {latest.errors} 项错误 · {latest.warnings} 条告警</summary>
             <Details job={latest}/></details>}
-          {latest.audit_failed&&<div role="alert">任务日志保存失败，请核对实际库状态。</div>}</>:
+          {latest.audit_failed&&<div role="alert">任务日志未完整确认，请核对本地记录。</div>}</>:
           latest===null?"本服务暂无运行记录。":"正在检查任务…"}
       </div>
     </section>
-    {info&&m&&o&&<>
+    {info&&!infoError&&m&&o&&<>
       <section className="panel"><div className="panel-head"><h2>数据覆盖</h2><span>本机双库</span></div>
         <div className="tool-body"><div className="tool-chips">
           {Object.entries({eod_days:"盘后天数",eod_max_date:"最新盘后",daily_bars_bulk_days:"批量日线天数",
@@ -201,7 +215,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
             <label>同步方案<select value={task} onChange={e=>{choose(e.target.value);edit(info.presets[e.target.value]||o)}}>
               {["daily","evening","deep","custom"].map(k=><option value={k} key={k}>{info.labels[k]}</option>)}</select></label>
             {task==="custom"?<Custom o={o} set={edit}/>:<div className="muted">
-              {task==="daily"?"建议 15:35 后。智能补日线，跳过波段。":task==="evening"?"建议 17:30 后。近 30 天回溯并重算波段。":"全市场 3 年日线、全量情绪与波段，耗时较长。"}
+              {task==="daily"?"建议 15:35 后。智能补日线，跳过波段。":task==="evening"?"建议 17:30 后。近 30 天回溯并重算波段。":`全市场 ${o.history_years} 年日线、全量情绪汇总，已有波段时增量重算近 ${o.wave_incremental_days} 天。`}
               同步 {o.eod_days} 日盘后池、近 {o.concept_lookback_days} 天 F10 并刷新归因。</div>}
             {["full_market","recent_n_days"].includes(o.history_mode)?
               <div className="muted">{info.estimates?.[o.history_mode==="full_market"?250*o.history_years:o.history_lookback_days]}
@@ -231,7 +245,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
           </div>
         </section>
       </div>
-      <History info={info} revision={revision} key={done}/>
     </>}
+    <History info={info} revision={revision} key={done}/>
   </div>;
 }

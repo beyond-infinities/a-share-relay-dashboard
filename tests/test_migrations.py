@@ -55,14 +55,27 @@ def test_fresh_sqlite_and_duckdb_initialize_at_v1_without_spurious_backup(tmp_pa
     assert len(sql_st.migrations_applied) == len(SQLITE_MIGRATIONS) == 4
 
     assert duck_st.exists is True
-    assert duck_st.current_version == DUCKDB_SCHEMA_VERSION == 1
+    assert duck_st.current_version == DUCKDB_SCHEMA_VERSION == 4
     assert duck_st.is_up_to_date is True
     assert duck_st.table_count >= 15
-    assert len(duck_st.migrations_applied) == 1
+    assert len(duck_st.migrations_applied) == len(DUCKDB_MIGRATIONS)
 
     # Brand new database must not create spurious pre-upgrade backups
     backup_dir = tmp_path / "backups"
     assert not backup_dir.exists() or list(backup_dir.glob("*.db")) == []
+
+
+def test_smart_pending_additive_upgrade_from_v2(tmp_path):
+    with duckdb.connect(str(tmp_path / "upgrade.duckdb")) as conn:
+        assert run_duckdb_migrations(conn, migrations=DUCKDB_MIGRATIONS[:2]) == [1, 2]
+        conn.execute("INSERT INTO derived_refresh_state VALUES ('daily', 'source', 'result')")
+        assert run_duckdb_migrations(conn, migrations=DUCKDB_MIGRATIONS[:3]) == [3]
+        conn.execute("INSERT INTO smart_gap_pending VALUES ('20240305','20240304','000001')")
+        assert run_duckdb_migrations(conn) == [4]
+        assert conn.execute("SELECT * FROM wave_refresh_progress").fetchall() == []
+        assert run_duckdb_migrations(conn) == []
+        assert conn.execute("SELECT * FROM derived_refresh_state").fetchall() == [("daily", "source", "result")]
+        assert conn.execute("SELECT * FROM smart_gap_pending").fetchall() == [("20240305", "20240304", "000001")]
 
 
 def test_legacy_v1_0_sqlite_upgrades_safely_with_backup_and_preserves_notes(tmp_path: Path):
@@ -340,7 +353,7 @@ def test_legacy_v1_5_duckdb_upgrades_safely_and_preserves_bars_and_custom_themes
     init_history_db(duck_db)
 
     st = get_duckdb_schema_status(duck_db)
-    assert st.current_version == 1
+    assert st.current_version == DUCKDB_SCHEMA_VERSION
     assert st.is_up_to_date is True
     assert st.table_count >= 15
 
@@ -393,7 +406,7 @@ def test_migration_idempotency_backup_rotation_and_future_v3_class_a_step(tmp_pa
     init_history_db(duck_db)
 
     assert len(get_sqlite_schema_status(sql_db).migrations_applied) == len(SQLITE_MIGRATIONS)
-    assert len(get_duckdb_schema_status(duck_db).migrations_applied) == 1
+    assert len(get_duckdb_schema_status(duck_db).migrations_applied) == len(DUCKDB_MIGRATIONS)
 
     # Test backup rotation keeps only newest 3 backups
     with get_connection(sql_db) as conn:
@@ -423,8 +436,8 @@ def test_migration_idempotency_backup_rotation_and_future_v3_class_a_step(tmp_pa
     v2_duck = (
         *DUCKDB_MIGRATIONS,
         MigrationStep(
-            version=2,
-            name="test_v2_duck_add_source",
+            version=DUCKDB_SCHEMA_VERSION + 1,
+            name="test_future_duck_add_source",
             compat_class="A",
             notes="Test additive DuckDB column",
             apply_fn=lambda c: ensure_duckdb_columns(c, "daily_bars", {"data_source": "VARCHAR DEFAULT 'baostock'"}),
@@ -432,5 +445,5 @@ def test_migration_idempotency_backup_rotation_and_future_v3_class_a_step(tmp_pa
     )
     with get_history_connection(duck_db) as conn:
         applied_d = run_duckdb_migrations(conn, migrations=v2_duck)
-    assert applied_d == [2]
-    assert get_duckdb_schema_status(duck_db).current_version == 2
+    assert applied_d == [DUCKDB_SCHEMA_VERSION + 1]
+    assert get_duckdb_schema_status(duck_db).current_version == DUCKDB_SCHEMA_VERSION + 1
