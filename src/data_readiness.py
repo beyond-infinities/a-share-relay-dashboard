@@ -63,6 +63,7 @@ class DataHealthMetrics:
     daily_bars_min_date: str = ""
     daily_bars_max_date: str = ""
     rebuilt_emotion_days: int = 0
+    rebuilt_emotion_max_date: str = ""
 
     # 3. F10 modern multi-label concepts & user CUSTOM_* themes (DuckDB)
     f10_stocks: int = 0
@@ -248,15 +249,15 @@ def get_starter_packs() -> tuple[StarterPackSpec, ...]:
             badge="量化完整",
             title="🏛️ 档位 3 · 3 年完整量化回测包",
             eta_label="15–25 分钟 · 后台挂机",
-            summary="一步建齐 3 年全市场历史日线、3 年大盘情绪底座、全历史概念波段与分歧日剪枝 5 分钟 VWAP，全面解锁策略实验室。",
+            summary="同步 3 年全市场历史日线、大盘情绪和全历史概念波段。5 分钟线只用已有缓存。",
             includes=[
                 "近 20 个交易日盘后池 + 4 条监管基准指数",
                 "全市场 3 年完整历史日线 + 3 年全量情绪与行业热度重建",
                 "近 90 天活跃股 F10 多标签 + 全量 3 年主线概念波段与龙头评分",
-                "近 90 天主线分歧日剪枝 5 分钟 VWAP 承接力 K 线",
+                "5 分钟线仅使用已有缓存，本次不下载",
             ],
             unlocks_views=list(ALL_VIEW_IDS),
-            job_title="🏛️ 3年完整量化回测包（3年日线+情绪+全量波段+5m）",
+            job_title="🏛️ 3 年量化回测包（日线、情绪、全量波段）",
             options=PipelineOptions(
                 sync_eod=True,
                 eod_days=20,
@@ -271,7 +272,7 @@ def get_starter_packs() -> tuple[StarterPackSpec, ...]:
                 rebuild_waves=True,
                 wave_mode="full",
                 wave_incremental_days=30,
-                sync_5m=True,
+                sync_5m=False,
                 days_5m=90,
                 refresh_trades=True,
             ),
@@ -292,6 +293,7 @@ def _probe_sqlite_metrics(
     metrics: DataHealthMetrics,
     *,
     recent_limit: int,
+    as_of: str = "99999999",
 ) -> list[str]:
     """Probe SQLite market.db in strict read-only URI mode (never creates files or mutates WAL)."""
     if not db_path.exists():
@@ -324,8 +326,8 @@ def _probe_sqlite_metrics(
                 metrics.eod_min_date = str(agg[1] or "")
                 metrics.eod_max_date = str(agg[2] or "")
             rows = conn.execute(
-                "SELECT trade_date FROM daily_summary ORDER BY trade_date DESC LIMIT ?",
-                (max(10, int(recent_limit)),),
+                "SELECT trade_date FROM daily_summary WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?",
+                (as_of, max(10, int(recent_limit))),
             ).fetchall()
             recent_dates = sorted(str(r[0]) for r in rows if r[0] and len(str(r[0])) == 8 and str(r[0]).isdigit())
 
@@ -349,6 +351,7 @@ def _probe_duckdb_metrics(
     metrics: DataHealthMetrics,
     *,
     recent_limit: int,
+    as_of: str = "99999999",
 ) -> dict[str, Any]:
     """Probe DuckDB history.duckdb in ONE strict read-only connection (never creates files)."""
     empty_cov: dict[str, Any] = {
@@ -414,11 +417,20 @@ def _probe_duckdb_metrics(
                     bulk_dates = [td for td, cnt in clean_days if cnt >= threshold]
                     metrics.daily_bars_bulk_days = len(bulk_dates)
 
+                    as_of_stocks = metrics.daily_bar_stock_count
+                    if as_of < metrics.daily_bars_max_date:
+                        clean_days = [(td, n) for td, n in clean_days if td <= as_of]
+                        as_of_stocks = conn.execute(
+                            "SELECT COUNT(DISTINCT code) FROM daily_bars WHERE trade_date <= ?", [as_of]
+                        ).fetchone()[0]
+                        universe = max(as_of_stocks, metrics.stock_meta_count)
+                        threshold = max(1, int(universe * 0.5))
+                        bulk_dates = [td for td, cnt in clean_days if cnt >= threshold]
                     cov["stock_meta_count"] = metrics.stock_meta_count
-                    cov["daily_bar_stock_count"] = metrics.daily_bar_stock_count
+                    cov["daily_bar_stock_count"] = as_of_stocks
                     cov["bulk_threshold"] = threshold
-                    cov["duckdb_min_date"] = metrics.daily_bars_min_date
-                    cov["duckdb_max_date"] = metrics.daily_bars_max_date
+                    cov["duckdb_min_date"] = clean_days[-1][0] if clean_days else ""
+                    cov["duckdb_max_date"] = clean_days[0][0] if clean_days else ""
                     cov["bulk_min_date"] = bulk_dates[-1] if bulk_dates else ""
                     cov["bulk_max_date"] = bulk_dates[0] if bulk_dates else ""
                     cov["day_counts"] = {td: cnt for td, cnt in clean_days[:lim]}
@@ -429,8 +441,9 @@ def _probe_duckdb_metrics(
 
             if "hist_market_daily" in tables:
                 try:
-                    row = conn.execute("SELECT COUNT(*) FROM hist_market_daily").fetchone()
+                    row = conn.execute("SELECT COUNT(*), MAX(trade_date) FROM hist_market_daily").fetchone()
                     metrics.rebuilt_emotion_days = int(row[0] or 0) if row else 0
+                    metrics.rebuilt_emotion_max_date = str(row[1] or "") if row else ""
                 except duckdb.Error:
                     pass
 
@@ -555,10 +568,11 @@ def _probe_duckdb_metrics(
                         """
                         SELECT DISTINCT trade_date
                         FROM index_daily_bars
+                        WHERE trade_date <= ?
                         ORDER BY trade_date DESC
                         LIMIT ?
                         """,
-                        [lim],
+                        [as_of, lim],
                     ).fetchall()
                     cov["recent_index_dates"] = sorted(str(r[0]) for r in idx_rows if r[0])
                 except duckdb.Error:
@@ -1348,8 +1362,9 @@ def evaluate_data_readiness(
     duck_path = Path(history_db_path)
 
     metrics = DataHealthMetrics()
-    recent_market_dates = _probe_sqlite_metrics(sql_path, metrics, recent_limit=win)
-    cov = _probe_duckdb_metrics(duck_path, metrics, recent_limit=max(60, win + 15))
+    cutoff = (target_date or "99999999").replace("-", "")
+    recent_market_dates = _probe_sqlite_metrics(sql_path, metrics, recent_limit=win, as_of=cutoff)
+    cov = _probe_duckdb_metrics(duck_path, metrics, recent_limit=max(60, win + 15), as_of=cutoff)
 
     cal_union: set[str] = set()
     cal_union.update(str(d) for d in cov.get("recent_index_dates", []) if d)

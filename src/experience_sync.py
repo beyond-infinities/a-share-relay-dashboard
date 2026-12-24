@@ -10,11 +10,13 @@ import sqlite3
 from src.data_readiness import evaluate_data_readiness, get_starter_pack, get_starter_packs
 from src.experience_workspace import require
 from src.history_sync import rebuild_historical_emotion
-from src.job_logger import JOB_TYPE_LABELS, _METRIC_LABELS
+from src.job_logger import JOB_TYPE_LABELS, _METRIC_LABELS, checked_delta
 from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, VALID_HISTORY_MODES, quick_sync_options
 from src.review_report import _valid_date
+from src.storage.duckdb_core import is_history_busy
 from src.sync import sync_trade_dates
 from src.sync_jobs import _lock_stores
+from src.sync_meter import estimate_label, history_estimate, transfer_label
 from src.trade_analytics import refresh_trade_round_trips
 
 NAMES = dict(daily="每日盘后快同步", evening="晚间近 30 天回溯", deep="深度回溯 · 3 年底座", custom="自定义流水线",
@@ -25,9 +27,9 @@ PAGES = dict(overview="行情总览", ladder="连板梯队", rotation="题材轮
              trades="交割单归因", library="精选题材库", sync="数据同步与任务", settings="使用频次与设置")
 PRESETS = dict(daily=quick_sync_options(),
                evening=PipelineOptions(eod_days=3, history_mode="recent_n_days", concept_lookback_days=30,
-                                       rebuild_waves=True, sync_5m=True),
+                                       rebuild_waves=True, sync_5m=False),
                deep=PipelineOptions(eod_days=10, history_mode="full_market", concept_lookback_days=90,
-                                    rebuild_waves=True, sync_5m=True, days_5m=90))
+                                    rebuild_waves=True, sync_5m=False, days_5m=90))
 RANGES = dict(eod_days=range(1, 21), history_years=range(1, 6), history_lookback_days=(5, 7, 15, 30, 60, 90),
               concept_lookback_days=range(5, 181, 5), wave_incremental_days=range(10, 121, 10),
               days_5m=range(10, 181, 10))
@@ -50,7 +52,8 @@ def _options(values):
             require(v == default)
     o = PipelineOptions(**values)
     require(o.sync_eod or o.history_mode != "none" or o.sync_concepts or o.rebuild_waves or o.refresh_trades)
-    require(not o.sync_5m or o.rebuild_waves)
+    # Batch sync never downloads intraday bars, including from stale clients.
+    require(not o.sync_5m)
     return o
 
 
@@ -141,14 +144,43 @@ def _stage(stage):
     return stage if stage in NAMES.values() else "任务步骤"
 
 
+def _step_issue(step, metrics):
+    """Whitelist actionable diagnoses, including for logs predating structured reasons."""
+    if metrics.get("blocked_by") == "history":
+        return "history_blocked", []
+    if is_history_busy(str(step.get("summary", ""))):
+        return "history_busy", []
+    missing = [d for d in metrics.get("missing_dates", []) if _valid_date(d)]
+    if metrics.get("stopped_early") is True:
+        return "source_unavailable", missing
+    if missing:
+        return "history_gap", missing
+    mismatched = []
+    for warning in step.get("warnings", []):
+        match = re.match(r"^([0-9]{8}): 东财接口返回的是 [0-9]{8} 的数据", str(warning))
+        if match and _valid_date(match[1]):
+            mismatched.append(match[1])
+    if mismatched:
+        return "date_mismatch", sorted(set(mismatched))
+    if metrics.get("failed_dates"):
+        return "eod_incomplete", [d for d in metrics["failed_dates"] if _valid_date(d)]
+    if not step.get("ok") and metrics.get("history_mode") in ("full_market", "recent_n_days", "smart_gap"):
+        return "history_incomplete", []
+    return "", []
+
+
 def _job(record):
     # Historical records can contain third-party errors, URLs and personal details.
     # Rebuild a projection using only controlled labels, dates, counts and status.
     source = str(record.get("trigger_source", "")).removeprefix("workspace_")
     labels = {**NAMES, **{p.pack_id: p.title for p in get_starter_packs()}}
     title = labels.get(source, JOB_TYPE_LABELS.get(record["job_type"], "本地任务"))
-    changes = record["db_delta"].get("changes", {})
+    checked = checked_delta(record["db_delta"])
+    changes = checked.get("changes", {})
+    unknown = checked.get("unavailable", [])
+    unavailable = [v for k, v in _METRIC_LABELS.items() if k in unknown]
     steps, delta = [], []
+    has_writes = False
     for key, label in _METRIC_LABELS.items():
         if key in changes:
             vals = [changes[key].get(k) for k in ("before", "after")]
@@ -156,7 +188,8 @@ def _job(record):
     for step in record["steps"]:
         metrics = step.get("metrics") or {}
         dates = [d for d in metrics.get("synced_dates", []) if _text(d, r"\d{8}")]
-        writes = ("bars_written", "f10_new_stocks", "index_rows", "qfq_stocks")
+        writes = ("bars_written", "rebuilt_days", "f10_new_stocks", "index_rows", "qfq_stocks")
+        has_writes |= bool(dates) or any(type(metrics.get(k)) is int and metrics[k] > 0 for k in writes)
         skipped = (step.get("ok") is True and not dates and not any(metrics.get(k) for k in writes)
                    and bool(metrics.get("skipped_dates") or metrics.get("strategy_tier") in
                             ("skipped_intraday", "up_to_date")))
@@ -165,9 +198,15 @@ def _job(record):
                         or metrics.get("trips_refreshed") == 0
                         or not metrics and str(step.get("summary", "")).startswith((
                             "当前无交割单成交记录，已跳过", "暂无待打标股票", "DuckDB 历史底座尚未初始化，已跳过")))
-        steps.append(dict(stage=_stage(step.get("stage")), ok=step.get("ok") is True, skipped=skipped,
+        issue, missing = _step_issue(step, metrics)
+        steps.append(dict(stage=_stage(step.get("stage")), ok=step.get("ok") is True,
+                          issue=issue, missing=missing, transfer=transfer_label(metrics),
+                          skipped=skipped or issue == "history_blocked",
                           dates=dates, seconds=float(step.get("elapsed_sec", 0)), warnings=len(step.get("warnings", []))))
+    # A failed after-snapshot can produce zero counts. Never label a drop as a write.
+    has_writes |= any(type(a) is int and type(b) is int and 0 <= a < b for _, a, b in delta)
     return dict(id=_text(record["job_id"], r"[a-f0-9]{8,32}"), title=title, steps=steps, delta=delta,
+                partial_write=record["status"] == "failed" and has_writes, unavailable=unavailable,
                 started=_text(record["started_at"], r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),
                 status=_text(record["status"], "failed|completed|running"), seconds=float(record["elapsed_sec"]),
                 warnings=len(record["warnings"]), errors=len(record["errors"]))
@@ -280,7 +319,12 @@ def sync(api, action, args):
     if action == "sync-current":
         return dict(latest=_latest(api))
     r = _ready(api)
+    stocks = r.metrics.stock_meta_count
+    windows = [*RANGES["history_lookback_days"], *(y * 250 for y in RANGES["history_years"])]
     return dict(metrics=asdict(r.metrics), gap=asdict(r.gap_status), direct=api.config.bypass_proxy,
-                packs=[dict(key=p.pack_id, title=p.title, eta=p.eta_label, includes=p.includes)
+                estimates={str(days): estimate_label(stocks, days) for days in windows},
+                packs=[dict(key=p.pack_id, title=p.title, eta=p.eta_label, includes=p.includes,
+                            estimate=history_estimate(stocks, p.options.history_mode, p.options.history_lookback_days,
+                                                      p.options.history_years))
                        for p in get_starter_packs()], cold=r.is_cold_start, recommended=r.recommended_pack_id,
                 presets={k: asdict(v) for k, v in PRESETS.items()}, labels=NAMES, kinds=JOB_TYPE_LABELS)

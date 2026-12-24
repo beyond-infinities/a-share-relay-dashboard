@@ -12,9 +12,10 @@ from src.config import load_local_config
 from src.data_readiness import DataReadinessReport, get_starter_packs
 from src.db import clear_usage_events, load_usage_summary
 from src.history_sync import rebuild_historical_emotion
-from src.job_logger import JOB_TYPE_LABELS, load_persisted_job_logs
+from src.job_logger import JOB_TYPE_LABELS, load_persisted_job_logs, unavailable_label
 from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult
 from src.sync import sync_trade_dates
+from src.sync_meter import history_estimate, transfer_label
 from src.trade_analytics import refresh_trade_round_trips
 from ui.common import (
     CYAN,
@@ -62,7 +63,7 @@ _SYNC_PRESETS: dict[str, dict] = {
     },
     "evening_full": {
         "label": "🌙 晚间近N天回溯同步 (17:30后 · 断点续传)",
-        "desc": "Baostock 收盘日线就绪后，补齐近3天盘后池、全市场近30天断点回溯+增量情绪(<1s)、近30天 F10 多标签、近30天波段增量+剪枝5m 与交割单归因。",
+        "desc": "近 3 天盘后池、全市场近 30 天日线断点回溯、增量情绪、F10、波段与归因。5 分钟线仅使用缓存。",
         "sync_eod": True,
         "eod_days": 3,
         "eod_force": False,
@@ -76,13 +77,13 @@ _SYNC_PRESETS: dict[str, dict] = {
         "rebuild_waves": True,
         "wave_mode": "incremental",
         "wave_incremental_days": 30,
-        "sync_5m": True,
+        "sync_5m": False,
         "days_5m": 30,
         "refresh_trades": True,
     },
     "backfill_deep": {
-        "label": "📥 深度回溯 / 3年完整底座 (全市场1-3年 + 90天5m)",
-        "desc": "回溯近10天盘后池、全市场1–3年完整历史日线与全量情绪重建、近90天活跃股 F10 多标签、近30天波段增量与近90天分歧日剪枝5分钟VWAP。",
+        "label": "📥 深度回溯 / 全市场 1–3 年",
+        "desc": "近 10 天盘后池、全市场 1–3 年日线与全量情绪重建、近 90 天活跃股 F10、近 30 天波段。5 分钟线仅使用缓存。",
         "sync_eod": True,
         "eod_days": 10,
         "eod_force": False,
@@ -96,7 +97,7 @@ _SYNC_PRESETS: dict[str, dict] = {
         "rebuild_waves": True,
         "wave_mode": "incremental",
         "wave_incremental_days": 30,
-        "sync_5m": True,
+        "sync_5m": False,
         "days_5m": 90,
         "refresh_trades": True,
     },
@@ -149,13 +150,17 @@ def _render_live_job_history() -> None:
             )
             if latest.updates_summary:
                 st.caption(f"📌 **本次更新摘要**：{latest.updates_summary}")
+            if label := unavailable_label(latest.db_delta):
+                st.caption(label)
             if latest.status == "running":
                 st.progress(latest.progress, text=f"{latest.stage} — {latest.detail}")
             if latest.report and latest.report.steps:
                 for step in latest.report.steps:
-                    icon = "✅" if step.ok else "❌"
+                    icon = "⏸️" if step.metrics.get("blocked_by") else ("✅" if step.ok else "❌")
                     t_tag = f" ({step.elapsed_sec:.1f}s)" if step.elapsed_sec > 0 else ""
                     st.markdown(f"- {icon} **{step.stage}**{t_tag}：{step.summary}")
+                    if transfer := transfer_label(step.metrics):
+                        st.caption(transfer)
                 if latest.report.warnings:
                     with st.expander(f"⚠️ 警告明细 ({len(latest.report.warnings)} 条)", expanded=False):
                         for w in latest.report.warnings[:15]:
@@ -220,6 +225,8 @@ def _render_live_job_history() -> None:
     sel_rec = rec_map[sel_jid]
     with st.expander(f"🔎 任务详情与变更明细：{sel_rec.title} (`{sel_rec.job_id}`)", expanded=False):
         changes = sel_rec.db_delta.get("changes") if isinstance(sel_rec.db_delta, dict) else {}
+        if label := unavailable_label(sel_rec.db_delta):
+            st.caption(label)
         if changes:
             st.markdown("**📊 本次数据更新变更明细 (Before → After)**")
             diff_rows = [
@@ -238,9 +245,11 @@ def _render_live_job_history() -> None:
         if sel_rec.steps:
             st.markdown("**🧩 分步执行结果**")
             for s in sel_rec.steps:
-                ico = "✅" if s.get("ok", True) else "❌"
+                ico = "⏸️" if (s.get("metrics") or {}).get("blocked_by") else ("✅" if s.get("ok", True) else "❌")
                 t_s = f" ({float(s.get('elapsed_sec', 0)):.1f}s)" if s.get("elapsed_sec") else ""
                 st.markdown(f"- {ico} **{s.get('stage', '')}**{t_s}：{s.get('summary', '')}")
+                if transfer := transfer_label(s.get("metrics") or {}):
+                    st.caption(transfer)
 
         if sel_rec.logs:
             st.markdown("**📜 原始执行日志**")
@@ -310,10 +319,13 @@ def _render_cold_start_wizard(
                     else:
                         st.caption(f"{pack.badge} · 预计耗时：`{pack.eta_label}`")
                     st.markdown(pack.summary)
+                    if estimate := history_estimate(m.stock_meta_count, pack.options.history_mode,
+                                                    pack.options.history_lookback_days, pack.options.history_years):
+                        st.caption(estimate)
                     st.markdown("\n".join(f"- {item}" for item in pack.includes))
 
                     if len(pack.unlocks_views) >= readiness.total_view_count:
-                        unlock_txt = "全部 11 个子视图（含 3 年策略回测与 5m VWAP）"
+                        unlock_txt = "全部 11 个子视图（5 分钟数据取决于已有缓存）"
                     else:
                         unlock_txt = "、".join(VIEW_LABELS.get(v, v) for v in pack.unlocks_views)
                     st.caption(f"🔓 解锁视图：{unlock_txt}")
@@ -385,7 +397,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     m3.metric(
         "大盘情绪历史",
         f"{m.rebuilt_emotion_days} 天",
-        delta=f"至 {fmt_date(m.daily_bars_max_date)}" if m.daily_bars_max_date else "-",
+        delta=f"至 {fmt_date(m.rebuilt_emotion_max_date)}" if m.rebuilt_emotion_max_date else "-",
         delta_color="off",
     )
     m4.metric(
@@ -410,8 +422,9 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
     if gap_status.daily_bar_stock_count > 0:
         if gap_status.gap_trading_days == 0:
             st.caption(
-                f"✅ 日线全市场覆盖已最新：至 `{fmt_date(gap_status.bulk_max_date)}`"
-                f"（最新日覆盖 **{gap_status.latest_day_coverage:,}** / {gap_status.stock_meta_count or gap_status.daily_bar_stock_count:,} 股，快同步 0 冗余调用）。"
+                f"日线达到批量覆盖门槛，至 `{fmt_date(gap_status.bulk_max_date)}`"
+                f"（最新日覆盖 **{gap_status.latest_day_coverage:,}** / {gap_status.stock_meta_count or gap_status.daily_bar_stock_count:,} 股）。"
+                "全市场回溯时再逐日逐股核实。"
             )
         elif m.daily_bars_bulk_days < 30 and gap_status.today_covered:
             st.caption(
@@ -498,9 +511,9 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                     key="sc_history_lookback_days",
                 )
                 history_repair_gaps = st.checkbox(
-                    "强力修补窗口内缺口 (忽略断点)",
+                    "强制重拉整个窗口（增加流量）",
                     key="sc_history_repair_gaps",
-                    help="默认断点续传跳过已最新股票；仅在需要修补中间断层或向更早扩展历史深度时勾选。",
+                    help="全市场回溯默认按交易日补缺，勾选会重新下载已有记录。",
                 )
                 history_years = int(st.session_state.get("sc_history_years", 3))
             elif history_mode in ("trades_only", "full_market"):
@@ -513,7 +526,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                 )
                 if history_mode == "full_market":
                     history_repair_gaps = st.checkbox(
-                        "强力修补全窗口缺口 (忽略断点)",
+                        "强制重拉整个窗口（增加流量）",
                         key="sc_history_repair_gaps",
                         help="默认断点续传跳过已最新股票；勾选后将强制重拉窗口内全部股票。",
                     )
@@ -525,7 +538,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                 history_lookback_days = int(st.session_state.get("sc_history_lookback_days", 30))
                 history_repair_gaps = bool(st.session_state.get("sc_history_repair_gaps", False))
                 if history_mode == "smart_gap":
-                    st.caption("gap=0 零调用 · gap=1 腾讯批量(~10s) · 2–7天核心股快补+全市场快照 · >7天仅补当日并顶部黄条提醒。")
+                    st.caption("根据覆盖缺口补当日或核心股。历史缺口请使用全市场回溯核对。")
                 elif history_mode == "today_tx":
                     st.caption("仅走 qt.gtimg.cn 批量拉取当日收盘日K（15:00前自动拒写，停牌股自动防零价，增量重算情绪 <1s）。")
 
@@ -551,14 +564,14 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
         with st.container(border=True):
             w_l, w_r = st.columns(2)
             rebuild_waves = w_l.checkbox("④-A 重算概念波段与 Top-3 龙头评分", key="sc_rebuild_waves")
-            sync_5m = w_r.checkbox("④-B 剪枝拉取分歧日 5 分钟 VWAP", key="sc_sync_5m")
+            w_r.caption("5 分钟线已暂停随批次下载，仅使用已有缓存。")
             wm_l, wm_r = st.columns(2)
             wave_mode = wm_l.selectbox(
                 "波段重算模式",
                 options=["incremental", "full"],
                 format_func=lambda m: "近 N 天活跃窗口增量 (快)" if m == "incremental" else "全量 3 年完整重建 (慢)",
                 key="sc_wave_mode",
-                disabled=not (rebuild_waves or sync_5m),
+                disabled=not rebuild_waves,
             )
             wave_inc_days = wm_r.number_input(
                 "增量窗口天数",
@@ -566,15 +579,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
                 max_value=120,
                 step=10,
                 key="sc_wave_incremental_days",
-                disabled=(not (rebuild_waves or sync_5m)) or (wave_mode != "incremental"),
-            )
-            days_5m = st.slider(
-                "剪枝 5 分钟分歧日回溯窗口 (交易日)",
-                min_value=10,
-                max_value=180,
-                step=10,
-                key="sc_days_5m",
-                disabled=not sync_5m,
+                disabled=not rebuild_waves or (wave_mode != "incremental"),
             )
 
     with r2_c2:
@@ -582,8 +587,10 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
             refresh_trades = st.checkbox("⑤ 刷新交割单大盘情绪/板块/K线归因", key="sc_refresh_trades")
             st.caption("结合最新盘后池与 DuckDB 历史日线，自动更新交割单买入日情绪分、板块排名、B/S 诊断与卖后 3 日走势。")
 
+    if estimate := history_estimate(m.stock_meta_count, history_mode, history_lookback_days, history_years):
+        st.caption(estimate)
     any_selected = bool(
-        sync_eod or (history_mode != "none") or sync_concepts or rebuild_waves or sync_5m or refresh_trades
+        sync_eod or (history_mode != "none") or sync_concepts or rebuild_waves or refresh_trades
     )
     if st.button(
         "🚀 后台异步执行勾选的同步流程" if not is_busy else "⏳ 后台已有同步任务运行中...",
@@ -606,8 +613,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
             rebuild_waves=bool(rebuild_waves),
             wave_mode=str(wave_mode),
             wave_incremental_days=int(wave_inc_days),
-            sync_5m=bool(sync_5m),
-            days_5m=int(days_5m),
+            sync_5m=False,
             refresh_trades=bool(refresh_trades),
         )
         title = _SYNC_PRESETS[preset_key]["label"].split(" (")[0]
@@ -712,10 +718,14 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
             def _run_refresh_day(cb):
                 cb("刷新单日收盘", 0.3, f"重新拉取 {fmt_date(td_target)} ...")
                 res = sync_trade_dates([td_target], force=True, bypass_proxy=bypass_proxy)
-                summary = f"已刷新 {fmt_date(td_target)}" if res.synced_dates else "未能更新该日期"
+                saved = td_target in res.synced_dates
+                summary = f"已刷新 {fmt_date(td_target)}" if saved else "未能更新该日期"
                 return PipelineReport(
-                    steps=[PipelineStepResult("刷新当前复盘日", True, summary, list(res.warnings))],
+                    steps=[PipelineStepResult("刷新当前复盘日", saved, summary, list(res.warnings),
+                                              metrics={"synced_dates": list(res.synced_dates),
+                                                       "failed_dates": [] if saved else [td_target]})],
                     warnings=list(res.warnings),
+                    errors=[] if saved else [summary],
                 )
 
             ok, info = mgr.submit_task(

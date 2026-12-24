@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable
 
 from src.anomaly_monitor import sync_anomaly_candidates_qfq, sync_benchmark_indices
+from src.common.baostock_client import SourceUnavailable
 from src.common.stock_codes import is_a_share_equity_code as _is_equity_code
 from src.concept_sync import rebuild_concept_daily, sync_f10_incremental_concepts
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, load_trade_executions
@@ -20,6 +21,7 @@ from src.history_sync import (
     sync_recent_gap_smart,
 )
 from src.sync import sync_latest_n_days, sync_trade_dates
+from src.sync_meter import measure_history
 from src.sync_target import check_target_date, read_target_evidence
 from src.theme_engine import build_theme_waves_and_dragons, sync_pruned_5m_bars
 from src.trade_analytics import refresh_trade_round_trips
@@ -201,6 +203,7 @@ def run_unified_sync_pipeline(
         return (stage_idx + max(0.0, min(1.0, local_frac))) / total_stages
 
     # --- Stage 1: EOD post-close pools & index ---
+    requested_dates: list[str] = []
     if options.sync_eod:
         stage_name = "1. 盘后涨跌停池与大盘指数"
         t_st = time.perf_counter()
@@ -220,6 +223,11 @@ def run_unified_sync_pipeline(
                 res = sync_latest_n_days(days=max(1, int(options.eod_days)), **eod_args)
             else:
                 res = sync_trade_dates(dates=[target_date], **eod_args)
+            requested_dates = [*res.synced_dates, *res.skipped_dates]
+            failed_dates = list(res.skipped_dates if options.eod_force else getattr(res, "failed_dates", []))
+            if target_date and target_date not in res.synced_dates and target_date not in failed_dates:
+                failed_dates.append(target_date)
+            eod_ok = bool(requested_dates) and not failed_dates
             idx_warns: list[str] = []
             idx_rows = 0
             qfq_stocks = 0
@@ -247,6 +255,9 @@ def run_unified_sync_pipeline(
                 if res.synced_dates
                 else f"跳过 {len(res.skipped_dates)} 天（暂无新日更新）"
             )
+            if not eod_ok:
+                summary = f"盘后更新 {len(res.synced_dates)} 天，部分日期未取得或未保存"
+                report.errors.append(summary)
             if idx_rows > 0:
                 summary += f" | 基准指数 {idx_rows} 条"
             if qfq_stocks > 0:
@@ -254,12 +265,13 @@ def run_unified_sync_pipeline(
             step_metrics = {
                 "synced_dates": list(res.synced_dates),
                 "skipped_dates": list(res.skipped_dates),
+                "failed_dates": failed_dates,
                 "index_rows": int(idx_rows),
                 "qfq_stocks": int(qfq_stocks),
                 "updated_tables": ["daily_summary", "zt_pool", "prev_zt_pool", "zb_pool", "dt_pool", "tier_promotions", "index_daily_bars", "recent_qfq_bars"],
             }
             report.steps.append(
-                PipelineStepResult(stage_name, True, summary, all_w, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
+                PipelineStepResult(stage_name, eod_ok, summary, all_w, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
             )
             report.warnings.extend(all_w)
         except Exception as exc:
@@ -276,11 +288,29 @@ def run_unified_sync_pipeline(
         def _hist_cb(i: int, tot: int, msg: str) -> None:
             _emit(stage_name, _stage_pct(i / max(tot, 1)), f"{msg} ({i}/{tot})")
 
+        observed = {}
+
+        def _history_call(fn, **kwargs):
+            observed["history_mode"] = mode
+            with measure_history() as traffic:
+                try:
+                    result = fn(**kwargs)
+                    for key in ("fetched_rows", "overlap_rows", "stopped_early"):
+                        if hasattr(result, key):
+                            observed[key] = getattr(result, key)
+                    return result
+                except SourceUnavailable:
+                    observed["stopped_early"] = True
+                    raise
+                finally:
+                    if traffic.measured:
+                        observed["traffic"] = traffic.metrics()
+
         if mode == "smart_gap":
             stage_name = "2. 当日全市场增量日K与智能断档补齐"
             _emit(stage_name, _stage_pct(0.02), "检测 DuckDB 日线覆盖缺口并选择最少接口策略...")
             try:
-                rep = sync_recent_gap_smart(
+                rep = _history_call(sync_recent_gap_smart,
                     target_date=target_date,
                     recent_trade_dates=calendar,
                     max_auto_gap_days=max(1, int(options.history_max_auto_gap_days)),
@@ -324,18 +354,16 @@ def run_unified_sync_pipeline(
                 if rep.rebuilt_days > 0:
                     updated_tables.extend(["hist_market_daily", "hist_industry_daily"])
 
-                step_ok = True
-                if (
-                    rep.strategy_tier not in ("up_to_date", "skipped_intraday")
-                    and total_bars == 0
-                    and rep.errors
-                ):
-                    step_ok = False
-                    report.errors.append(f"{stage_name}失败: {rep.errors[0]}")
+                target_missing = rep.strategy_tier != "skipped_intraday" and rep.target_date in rep.missing_dates_after
+                step_ok = not (rep.errors or target_missing)
+                if not step_ok:
+                    reason = rep.errors[0] if rep.errors else "目标日日线覆盖不足"
+                    report.errors.append(f"{stage_name}失败: {reason}")
 
                 step_metrics = {
                     "history_mode": mode,
                     "history_target_date": rep.target_date,
+                    "missing_dates": [rep.target_date] if target_missing else [],
                     "strategy_tier": rep.strategy_tier,
                     "gap_before": int(rep.gap_before),
                     "gap_after": int(rep.gap_after),
@@ -376,16 +404,13 @@ def run_unified_sync_pipeline(
                 )
                 warns = list(rep.errors[:5])
                 step_ok = True
-                if rep.skipped_reason.startswith("intraday"):
-                    msg = f"当前尚未收盘（{rep.skipped_reason}），已拒绝写入未收盘日K"
-                    warns.insert(0, msg)
-                    summary = msg
-                elif rep.skipped_reason == "partial_batch_failure" or (rep.bars_written == 0 and rep.errors):
+                if rep.failed:
                     step_ok = False
-                    summary = f"当日全市场快照批量失败（{rep.skipped_reason or rep.errors[0]}），已中止写入防脏数据"
+                    reason = rep.skipped_reason or (rep.errors[0] if rep.errors else "无可核报价")
+                    summary = f"当日快照未完成（{reason}），写入 {rep.bars_written:,} 条，已暂停重算"
                     report.errors.append(f"{stage_name}: {summary}")
-                elif rep.skipped_reason:
-                    msg = f"当日快照已跳过：{rep.skipped_reason}"
+                elif rep.skipped_reason.startswith("intraday"):
+                    msg = f"当前尚未收盘（{rep.skipped_reason}），已拒绝写入未收盘日K"
                     warns.insert(0, msg)
                     summary = msg
                 else:
@@ -438,16 +463,17 @@ def run_unified_sync_pipeline(
             _emit(stage_name, _stage_pct(0.02), f"连接 Baostock 按近 {lb} 个交易日窗口增量同步...")
             try:
                 should_rebuild = scope == "full_market"
-                rep = sync_baostock_history(
+                rep = _history_call(sync_baostock_history,
                     lookback_days=lb,
                     scope=scope,
                     repair_gaps=bool(options.history_repair_gaps),
                     db_path=history_db_path,
                     market_db_path=db_path,
                     rebuild=should_rebuild,
+                    requested_dates=requested_dates,
                     progress_cb=_hist_cb,
                 )
-                step_ok = not (rep.synced_stocks == 0 and rep.bars_written == 0 and bool(rep.errors))
+                step_ok = not rep.errors
                 if not step_ok:
                     summary = f"{stage_name}失败: {rep.errors[0]}"
                     report.errors.append(summary)
@@ -470,6 +496,7 @@ def run_unified_sync_pipeline(
                     "scope": scope,
                     "lookback_days": lb,
                     "repair_gaps": bool(options.history_repair_gaps),
+                    "missing_dates": rep.missing_dates,
                     "synced_stocks": int(rep.synced_stocks),
                     "skipped_stocks": int(rep.skipped_stocks),
                     "bars_written": int(rep.bars_written),
@@ -509,16 +536,17 @@ def run_unified_sync_pipeline(
                 if skip_reason:
                     report.steps.append(PipelineStepResult(stage_name, True, skip_reason, elapsed_sec=round(time.perf_counter() - t_st, 2)))
                 else:
-                    rep = sync_baostock_history(
+                    rep = _history_call(sync_baostock_history,
                         years=max(1, int(options.history_years)),
                         codes=target_codes,
                         repair_gaps=bool(options.history_repair_gaps),
                         db_path=history_db_path,
                         market_db_path=db_path,
                         rebuild=is_full,
+                        requested_dates=requested_dates,
                         progress_cb=_hist_cb,
                     )
-                    step_ok = not (rep.synced_stocks == 0 and rep.bars_written == 0 and bool(rep.errors))
+                    step_ok = not rep.errors
                     if not step_ok:
                         summary = f"{stage_name}失败: {rep.errors[0]}"
                         report.errors.append(summary)
@@ -536,6 +564,7 @@ def run_unified_sync_pipeline(
                         updated_tables_hist.extend(["hist_market_daily", "hist_industry_daily"])
                     step_metrics = {
                         "history_mode": mode,
+                        "missing_dates": rep.missing_dates,
                         "synced_stocks": int(rep.synced_stocks),
                         "skipped_stocks": int(rep.skipped_stocks),
                         "bars_written": int(rep.bars_written),
@@ -564,11 +593,26 @@ def run_unified_sync_pipeline(
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
 
+        report.steps[-1].metrics.update(observed)
         stage_idx += 1
+
+    # F10 also rebuilds concept_daily. Keep the fixed quick-sync report shape
+    # even when the history stage fails and its dependants cannot run.
+    history_failed = options.history_mode != "none" and not report.steps[-1].ok
+    if history_failed:
+        for enabled, name in (
+            (options.sync_concepts, "3. F10 现代概念多标签增量打标"),
+            (options.rebuild_waves or options.sync_5m, "4. 题材波段与龙头"),
+            (options.refresh_trades, "5. 刷新交割单大盘情绪与板块归因"),
+        ):
+            if enabled:
+                report.steps.append(PipelineStepResult(
+                    name, False, "日线未完成，未执行此步骤。", metrics={"blocked_by": "history"},
+                ))
 
     # --- Stage 3: Eastmoney F10 incremental modern multi-label concept tagging ---
     concept_daily_rebuilt = False
-    if options.sync_concepts:
+    if options.sync_concepts and not history_failed:
         stage_name = "3. F10 现代概念多标签增量打标"
         t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.05), "扫描近期涨停股、交割单股与自定义题材股票...")
@@ -619,7 +663,7 @@ def run_unified_sync_pipeline(
         stage_idx += 1
 
     # --- Stage 4: Theme wave rebuild & optional pruned 5m VWAP sync ---
-    if options.rebuild_waves or options.sync_5m:
+    if not history_failed and (options.rebuild_waves or options.sync_5m):
         is_full_wave = options.wave_mode == "full"
         inc_days = None if is_full_wave else max(5, int(options.wave_incremental_days))
         mode_lbl = "全量3年" if is_full_wave else f"近{inc_days}天增量"
@@ -684,7 +728,7 @@ def run_unified_sync_pipeline(
         stage_idx += 1
 
     # --- Stage 5: Refresh trade round-trip attribution ---
-    if options.refresh_trades:
+    if options.refresh_trades and not history_failed:
         stage_name = "5. 刷新交割单大盘情绪与板块归因"
         t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.3), "重新撮合交割单并回填大盘情绪/板块热度/K线诊断...")
@@ -713,5 +757,8 @@ def run_unified_sync_pipeline(
         history.metrics["target_history"] = evidence["history"]
         concepts.metrics["target_concepts"] = evidence["concepts"]
 
-    _emit("完成", 1.0, "所有勾选同步步骤已执行完毕")
+    if report.all_ok:
+        _emit("完成", 1.0, "所有勾选同步步骤已执行完毕")
+    else:
+        _emit("未完成", _stage_pct(0.0), "日线未完成，依赖步骤已暂停。" if history_failed else "部分步骤未完成，请查看任务详情。")
     return report

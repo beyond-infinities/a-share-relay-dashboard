@@ -1,0 +1,18 @@
+.defense{border:1px solid #dbe4ee;border-radius:12px;padding:14px;margin:14px 0;background:#f7faff;overflow-wrap:anywhere}
+.defense fieldset{min-width:0;border:0;padding:0;margin:12px 0 0}
+.defense .tool-row{justify-content:space-between;flex-wrap:wrap}
+.defense select{max-width:100%}
+.defense-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:18px;padding:12px 0}
+.defense-grid aside{background:white;padding:14px;border-radius:9px;min-width:0}
+.defense-grid h4{margin:8px 0}
+.defense-grid textarea,.defense-grid input:not([type=checkbox]){box-sizing:border-box;width:100%;margin:8px 0;border:1px solid #cbd7e5;border-radius:6px;padding:9px;font:inherit}
+.defense-grid textarea{resize:vertical;min-height:54px}
+.defense-q{margin-bottom:9px}
+.defense-rule{border-bottom:1px solid #e2e8f0;padding:10px 0}
+.defense-rule label,.defense-rule small{display:block;margin-bottom:6px}
+.defense-rule input{margin-right:6px}
+.defense details{margin-top:10px}
+.defense summary{cursor:pointer;color:#245695}
+.defense p{white-space:pre-wrap}
+.defense [role=alert]{color:#a63b23}
+@media(max-width:800px){.defense-grid{grid-template-columns:1fr}.defense{padding:10px}}

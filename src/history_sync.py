@@ -20,7 +20,9 @@ from src.common.price_limits import limit_prices
 from src.common.baostock_client import (
     baostock_session,
     fetch_bs_table as _fetch_bs_table,
-    reconnect_baostock,
+    LoginFailed,
+    SourceUnavailable,
+    read_with_retry,
 )
 from src.common.stock_codes import (
     classify_board_and_limit,
@@ -31,6 +33,7 @@ from src.common.stock_codes import (
 from src.common.tx_quotes import fetch_tx_spot_bars_batch
 from src.config import get_default_bypass_proxy
 from src.db import DEFAULT_DB_PATH
+from src.daily_coverage import DailyWindow, trading_window, validate_bars
 from src.fetcher import get_recent_trade_dates
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
@@ -40,7 +43,6 @@ from src.history_store import (
     load_prev_lianban_map,
     load_stock_meta_codes,
     load_sync_checkpoints,
-    update_sync_checkpoints,
     upsert_daily_bars,
     upsert_stock_meta,
 )
@@ -58,6 +60,10 @@ class HistorySyncReport:
     bars_written: int = 0
     rebuilt_days: int = 0
     errors: list[str] = field(default_factory=list)
+    missing_dates: list[str] = field(default_factory=list)
+    fetched_rows: int = 0
+    overlap_rows: int = 0
+    stopped_early: bool = False
 
 
 @dataclass
@@ -92,6 +98,14 @@ class DailyTxSyncReport:
     rebuilt_days: int = 0
     errors: list[str] = field(default_factory=list)
 
+    @property
+    def failed(self) -> bool:
+        if self.errors:
+            return True
+        if self.skipped_reason:
+            return not self.skipped_reason.startswith("intraday")
+        return not self.bars_written
+
 
 @dataclass
 class SmartGapSyncReport:
@@ -109,6 +123,7 @@ class SmartGapSyncReport:
     suggested_backfill_days: int = 30
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    stopped_early: bool = False
 
 
 def _norm_ymd(date_str: str | None) -> str:
@@ -211,16 +226,37 @@ def annotate_bars_limit_and_lianban(
     return out
 
 
+_BAR_LABELS = ["is_zt", "is_dt", "touched_zt", "lianban_count"]
+
+
+def _label_corrections(conn, start: str) -> pd.DataFrame:
+    """Recompute only derived labels, seeding streaks just before the repair window."""
+    source = conn.execute(
+        "SELECT * FROM daily_bars WHERE trade_date >= ? ORDER BY code, trade_date", [start]
+    ).df()
+    if source.empty:
+        raise ValueError("判板修复窗口为空")
+    seeds = dict(conn.execute(
+        "SELECT code, arg_max(lianban_count, trade_date) FROM daily_bars WHERE trade_date < ? GROUP BY code",
+        [start],
+    ).fetchall())
+    correct = annotate_bars_limit_and_lianban(source, prev_lianban_map=seeds)
+    changed = source[_BAR_LABELS].ne(correct[_BAR_LABELS]).any(axis=1)
+    return correct.loc[changed, ["code", "trade_date", *_BAR_LABELS]]
+
+
 def rebuild_historical_emotion(
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
     *,
     incremental_days: int | None = None,
+    reconcile_from: str | None = None,
 ) -> int:
     """Reconstruct hist_market_daily and hist_industry_daily from stored daily_bars in DuckDB.
 
     When `incremental_days` is provided (and existing `hist_market_daily` is non-empty with more history
     than `incremental_days`), only loads the recent `incremental_days + warmup` window and atomically
-    replaces `trade_date >= target_start_td` so incremental syncs finish in < 1 second with identical values.
+    replaces `trade_date >= target_start_td`. Explicit maintenance can reconcile stored daily labels
+    and both rollups in the same transaction. Normal refreshes do not rewrite historical labels.
     """
     init_history_db(db_path)
 
@@ -245,24 +281,20 @@ def rebuild_historical_emotion(
                 recent_tds = sorted(str(r[0]) for r in td_rows if r[0])
                 if len(recent_tds) > inc_n:
                     cand_target = recent_tds[-inc_n]
-                    bars_prior_cnt = int(
-                        conn.execute(
-                            "SELECT COUNT(DISTINCT trade_date) FROM daily_bars WHERE tradestatus = 1 AND trade_date < ?",
-                            [cand_target],
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    hist_prior_cnt = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM hist_market_daily WHERE trade_date < ?",
-                            [cand_target],
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    # Only take incremental shortcut if hist_market_daily already covers all prior bar dates
-                    if hist_prior_cnt >= bars_prior_cnt:
+                    missing = conn.execute("""
+                        SELECT trade_date FROM daily_bars WHERE tradestatus = 1 AND trade_date < ?
+                        EXCEPT SELECT trade_date FROM hist_market_daily LIMIT 1
+                    """, [cand_target]).fetchone()
+                    if not missing:
                         target_start_td = cand_target
                         load_start_td = recent_tds[0]
+
+        corrections = pd.DataFrame()
+        if reconcile_from is not None:
+            start = datetime.strptime(reconcile_from, "%Y%m%d").strftime("%Y%m%d")
+            if target_start_td and start < target_start_td:
+                raise ValueError("判板修复范围超出汇总窗口")
+            corrections = _label_corrections(conn, start)
 
         if load_start_td is not None:
             bars = conn.execute(
@@ -292,6 +324,14 @@ def rebuild_historical_emotion(
 
     if bars.empty:
         return 0
+
+    if not corrections.empty:
+        keys = ["code", "trade_date"]
+        bars = bars.set_index(keys)
+        labels = corrections.set_index(keys)
+        changed = bars.index.intersection(labels.index)
+        bars.loc[changed, _BAR_LABELS] = labels.loc[changed, _BAR_LABELS].to_numpy(dtype=np.int32)
+        bars = bars.reset_index()
 
     bars["prev_is_zt"] = bars.groupby("code")["is_zt"].shift(1).fillna(0).astype(int)
     bars["prev_lianban"] = bars.groupby("code")["lianban_count"].shift(1).fillna(0).astype(int)
@@ -428,6 +468,14 @@ def rebuild_historical_emotion(
     with get_history_connection(db_path) as conn:
         conn.execute("BEGIN TRANSACTION")
         try:
+            if not corrections.empty:
+                conn.register("tmp_labels", corrections)
+                conn.execute("""
+                    UPDATE daily_bars AS b SET is_zt=t.is_zt, is_dt=t.is_dt,
+                        touched_zt=t.touched_zt, lianban_count=t.lianban_count
+                    FROM tmp_labels AS t WHERE b.code=t.code AND b.trade_date=t.trade_date
+                """)
+                conn.unregister("tmp_labels")
             if target_start_td is not None:
                 conn.execute("DELETE FROM hist_market_daily WHERE trade_date >= ?", [target_start_td])
             else:
@@ -475,7 +523,9 @@ def sync_stock_meta(
         target_end_dt = target_end_dt - timedelta(days=1)
 
     def _run_with_bs(bs: Any) -> pd.DataFrame:
-        ind_df = _fetch_bs_table(bs.query_stock_industry())
+        ind_df = read_with_retry(bs, bs.query_stock_industry)
+        if ind_df.empty or not {"code", "industry"} <= set(ind_df):
+            raise ValueError("行业数据不完整，保留原有元数据。")
         ind_map: dict[str, tuple[str, str]] = {}
         if not ind_df.empty:
             for _, r in ind_df.iterrows():
@@ -493,14 +543,17 @@ def sync_stock_meta(
                     {"code": short_c, "bs_code": bc, "name": nm, "industry": ind, "board": board, "limit_pct": lim}
                 )
         else:
-            all_df = pd.DataFrame()
-            for back in range(0, 10):
-                probe_day = (target_end_dt - timedelta(days=back)).strftime("%Y-%m-%d")
-                all_df = _fetch_bs_table(bs.query_all_stock(day=probe_day))
-                if not all_df.empty:
-                    break
-            if all_df.empty:
-                raise RuntimeError("Baostock 无法获取全市场股票列表（请稍后重试）")
+            probe_day = target_end_dt.strftime("%Y-%m-%d")
+
+            def roster_query():
+                result = bs.query_all_stock(day=probe_day)
+                if result.error_code == "0" and getattr(result, "day", probe_day) != probe_day:
+                    raise ValueError("股票名单日期与目标交易日不符。")
+                return result
+
+            all_df = read_with_retry(bs, roster_query)
+            if all_df.empty or "code" not in all_df or all_df["code"].duplicated().any():
+                raise ValueError("目标交易日股票名单为空或有重复，保留原有元数据。")
 
             for _, r in all_df.iterrows():
                 bc = str(r.get("code", ""))
@@ -517,6 +570,8 @@ def sync_stock_meta(
         if not meta_rows:
             return pd.DataFrame(columns=["code", "bs_code", "name", "industry", "board", "limit_pct"])
         meta_df = pd.DataFrame(meta_rows).drop_duplicates(subset=["code"]).reset_index(drop=True)
+        if not codes:
+            meta_df.attrs["market_date"] = probe_day.replace("-", "")
         upsert_stock_meta(meta_df, db_path=db_path)
         return meta_df
 
@@ -607,6 +662,7 @@ def _load_local_trade_dates_union(
     *,
     market_db_path: Path | str = DEFAULT_DB_PATH,
     lookback_window: int = 40,
+    as_of: str | None = None,
 ) -> list[str]:
     dates: set[str] = set()
     dates.update(str(d) for d in cov.get("recent_index_dates", []) if d)
@@ -615,8 +671,8 @@ def _load_local_trade_dates_union(
         try:
             with _connect_sqlite_readonly(market_db_path) as conn:
                 rows = conn.execute(
-                    "SELECT trade_date FROM daily_summary ORDER BY trade_date DESC LIMIT ?",
-                    [max(10, int(lookback_window))],
+                    "SELECT trade_date FROM daily_summary WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?",
+                    [as_of or "99991231", max(10, int(lookback_window))],
                 ).fetchall()
                 dates.update(str(r["trade_date"]) for r in rows if r["trade_date"])
         except sqlite3.Error:
@@ -733,8 +789,8 @@ def detect_daily_bars_gap(
     a market-wide gap, and detects both trailing gaps and interior gaps left after a TX-only snapshot.
     """
     win = max(10, int(lookback_window))
-    cov = load_daily_bars_coverage_summary(recent_limit=max(60, win + 15), db_path=db_path)
     target_ymd = _norm_ymd(target_date)
+    cov = load_daily_bars_coverage_summary(recent_limit=max(60, win + 15), db_path=db_path, as_of=target_ymd)
 
     cal_dates: list[str] = []
     if recent_trade_dates is not None:
@@ -751,6 +807,7 @@ def detect_daily_bars_gap(
                 cov,
                 market_db_path=market_db_path,
                 lookback_window=win,
+                as_of=target_ymd,
             )
 
     return compute_daily_bars_gap_from_coverage(
@@ -902,12 +959,13 @@ def sync_daily_bars_today_tx(
         report.skipped_reason = "no_valid_bars_after_guard"
         return report
 
-    # Guard against partial transient batch failures poisoning daily market totals & emotion scores
-    if report.errors and len(clean_rows) < max(1, int(report.total_universe * 0.5)):
+    # Apply the coverage guard to distinct requested stocks before any write.
+    bars_df = pd.DataFrame(clean_rows).drop_duplicates(subset=["code"], keep="last")
+    bars_df = bars_df.loc[bars_df["code"].isin(universe_codes)]
+    if len(bars_df) < max(1, int(report.total_universe * 0.5)):
         report.skipped_reason = "partial_batch_failure"
         return report
 
-    bars_df = pd.DataFrame(clean_rows).drop_duplicates(subset=["code"], keep="last")
     report.active_written = int((bars_df["tradestatus"] == 1).sum())
     report.suspended_written = int((bars_df["tradestatus"] == 0).sum())
 
@@ -919,7 +977,6 @@ def sync_daily_bars_today_tx(
         db_path=db_path,
     )
     annotated = annotate_bars_limit_and_lianban(bars_df, prev_lianban_map=prev_lb_map)
-    report.bars_written = upsert_daily_bars(annotated, db_path=db_path)
 
     # 8. Gap-aware checkpoint advancement (NEVER advance checkpoint across an unfilled multi-day gap)
     existing_cps = load_sync_checkpoints(db_path=db_path)
@@ -939,12 +996,11 @@ def sync_daily_bars_today_tx(
             else:
                 report.checkpoints_held_due_to_gap += 1
 
-    if cps_to_advance:
-        update_sync_checkpoints(cps_to_advance, db_path=db_path)
-        report.checkpoints_advanced = len(cps_to_advance)
+    report.bars_written = upsert_daily_bars(annotated, db_path=db_path, checkpoints=cps_to_advance)
+    report.checkpoints_advanced = len(cps_to_advance)
 
     # 9. Fast incremental emotion rebuild
-    if rebuild_emotion and report.bars_written > 0:
+    if rebuild_emotion and report.bars_written > 0 and not report.errors:
         report.rebuilt_days = rebuild_historical_emotion(db_path=db_path, incremental_days=5)
 
     return report
@@ -966,6 +1022,7 @@ def _flush_baostock_batch(
     batch_bounds: list[tuple[str, str, str]],
     batch_cps: list[tuple[str, str, int]],
     *,
+    report: HistorySyncReport,
     end_ymd: str,
     db_path: Path | str,
 ) -> int:
@@ -973,12 +1030,9 @@ def _flush_baostock_batch(
 
     Runs in ONE DuckDB read connection per batch (never per stock):
     1. Seeds each stock's streak from its immediate prior bar strictly `< first_td` (prevents overlap resets).
-    2. Re-attaches any existing tail bars strictly `> max_td` (e.g., today's TX bar before 17:30) so their
-       `lianban_count` updates seamlessly after backfilling earlier gap days.
+    2. Re-attach cached rows between holes and after the last gap to carry forward streaks.
     """
     if not batch_raw:
-        if batch_cps:
-            update_sync_checkpoints(batch_cps, db_path=db_path)
         return 0
 
     merged_raw = pd.concat(batch_raw, ignore_index=True)
@@ -986,7 +1040,6 @@ def _flush_baostock_batch(
         subset=["code"], keep="last"
     )
     first_map = {str(r["code"]): str(r["first_td"]) for _, r in bounds_df.iterrows()}
-    max_map = {str(r["code"]): str(r["max_td"]) for _, r in bounds_df.iterrows()}
 
     prev_lb_map: dict[str, int] = {}
     tail_df = pd.DataFrame()
@@ -1004,9 +1057,10 @@ def _flush_baostock_batch(
             tail_df = conn.execute(
                 """
                 SELECT b.trade_date, b.code, b.open, b.high, b.low, b.close, b.preclose,
-                       b.volume, b.amount, b.turnover, b.pct_chg, b.is_st, b.tradestatus
+                       b.volume, b.amount, b.turnover, b.pct_chg, b.is_st, b.tradestatus,
+                       b.is_zt, b.is_dt, b.touched_zt, b.lianban_count
                 FROM daily_bars b
-                INNER JOIN tmp_bounds t ON b.code = t.code AND b.trade_date > t.max_td AND b.trade_date <= ?
+                INNER JOIN tmp_bounds t ON b.code = t.code AND b.trade_date >= t.first_td AND b.trade_date <= ?
                 ORDER BY b.code ASC, b.trade_date ASC
                 """,
                 [end_ymd],
@@ -1026,30 +1080,21 @@ def _flush_baostock_batch(
             if 0 < gap_cal <= 12:
                 prev_lb_map[c] = lb_val
 
+    keys = ["code", "trade_date"]
+    remote = pd.MultiIndex.from_frame(merged_raw[keys])
     if not tail_df.empty:
-        # Only re-annotate contiguous tail bars (e.g., today's TX snapshot right after Baostock's max_td)
-        valid_tail_codes: set[str] = set()
-        for c, grp in tail_df.groupby("code"):
-            c_str = str(c).zfill(6)
-            m_td = max_map.get(c_str, "")
-            first_tail = str(grp["trade_date"].min())
-            try:
-                tail_gap = (datetime.strptime(first_tail, "%Y%m%d") - datetime.strptime(m_td, "%Y%m%d")).days
-            except ValueError:
-                tail_gap = 999
-            if 0 < tail_gap <= 12:
-                valid_tail_codes.add(c_str)
-        if valid_tail_codes:
-            tail_keep = tail_df[tail_df["code"].astype(str).str.zfill(6).isin(valid_tail_codes)]
-            merged_raw = pd.concat([merged_raw, tail_keep], ignore_index=True).drop_duplicates(
-                subset=["code", "trade_date"], keep="first"
-            )
+        report.overlap_rows += len(merged_raw[keys].merge(tail_df[keys], on=keys))
+        merged_raw = pd.concat([merged_raw, tail_df], ignore_index=True).drop_duplicates(
+            subset=keys, keep="first",
+        ).reset_index(drop=True)
 
     annotated = annotate_bars_limit_and_lianban(merged_raw, prev_lianban_map=prev_lb_map or None)
-    written = upsert_daily_bars(annotated, db_path=db_path)
-    if batch_cps:
-        update_sync_checkpoints(batch_cps, db_path=db_path)
-    return written
+    # Only rewrite a cached tail row if the new predecessor changed its labels.
+    if len(merged_raw) > len(remote):
+        cached = tail_df.set_index(keys)[_BAR_LABELS].reindex(annotated.set_index(keys).index)
+        changed = annotated[_BAR_LABELS].ne(cached.reset_index(drop=True)).any(axis=1)
+        annotated = annotated.loc[changed | cached.index.isin(remote)]
+    return upsert_daily_bars(annotated, db_path=db_path, checkpoints=batch_cps)
 
 
 def sync_baostock_history(
@@ -1066,6 +1111,7 @@ def sync_baostock_history(
     market_db_path: Path | str = DEFAULT_DB_PATH,
     rebuild: bool = True,
     incremental_rebuild_days: int | None = None,
+    requested_dates: list[str] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> HistorySyncReport:
     """Download/incrementally sync A-share daily OHLCV history from Baostock into DuckDB.
@@ -1141,7 +1187,8 @@ def sync_baostock_history(
             return report
 
     min_written_td = ""
-
+    window = None
+    holes = {}
     with baostock_session(timeout=20.0) as bs:
         if resolved_codes is not None:
             existing_meta = _load_existing_meta_subset(resolved_codes, db_path)
@@ -1158,66 +1205,85 @@ def sync_baostock_history(
                 meta_df = existing_meta
             meta_df = meta_df.sort_values("code").reset_index(drop=True)
         else:
+            days = trading_window(
+                bs, (fetch_start_dt if lookback_days and not start_date else window_start_dt).strftime("%Y%m%d"),
+                end_ymd, max(1, lookback_days) if lookback_days and not start_date else None,
+                requested_dates or [],
+            )
+            end_ymd = days[-1]
+            end_dash = datetime.strptime(end_ymd, "%Y%m%d").strftime("%Y-%m-%d")
             meta_df = sync_stock_meta(codes=None, end_date=end_ymd, db_path=db_path, bs_client=bs)
+            if not meta_df.empty:
+                window = DailyWindow.prepare(bs, db_path, meta_df, days)
+                holes = window.gaps(db_path)
 
         report.total_stocks = len(meta_df)
         if meta_df.empty:
+            if resolved_codes is None:
+                report.errors.append("全市场股票名单为空，未能核对日线。")
             return report
+        failures = 0
 
         fields = "date,code,open,high,low,close,preclose,volume,amount,turn,pctChg,isST,tradestatus"
         batch_raw: list[pd.DataFrame] = []
         batch_bounds: list[tuple[str, str, str]] = []
         batch_cps: list[tuple[str, str, int]] = []
 
-        def _query_one_stock(bs_code: str, start_d: str) -> pd.DataFrame:
-            rs = bs.query_history_k_data_plus(
-                bs_code,
-                fields,
-                start_date=start_d,
-                end_date=end_dash,
-                frequency="d",
-                adjustflag="3",  # unadjusted prices needed for exact limit-up/down checks
-            )
-            if rs.error_code != "0":
-                raise RuntimeError(f"error_code={rs.error_code}: {rs.error_msg}")
-            df_out = _fetch_bs_table(rs)
-            if rs.error_code != "0":
-                raise RuntimeError(f"error_code={rs.error_code}: {rs.error_msg}")
-            return df_out
+        def _query_one_stock(bs_code: str, start_d: str, end_d: str) -> pd.DataFrame:
+            return read_with_retry(bs, lambda: bs.query_history_k_data_plus(
+                bs_code, fields, start_date=start_d, end_date=end_d, frequency="d", adjustflag="3",
+            ), reader=_fetch_bs_table)
 
         for idx, row in enumerate(meta_df.itertuples(index=False), start=1):
             short_c = str(row.code)
             bc = str(row.bs_code)
             last_done = checkpoints.get(short_c, "")
-            if (not repair_gaps) and (last_done >= end_ymd):
+            complete = short_c not in holes if window else last_done >= end_ymd
+            if not repair_gaps and complete:
                 report.skipped_stocks += 1
                 if progress_cb and (idx % 100 == 0 or idx == report.total_stocks):
                     progress_cb(idx, report.total_stocks, f"跳过已最新 {short_c}")
                 continue
 
-            # Fetch with 20-day overlap so lianban streaks stay continuous across incremental syncs
-            if repair_gaps:
-                inc_start = fetch_start_dash
-            elif last_done:
-                cp_start = (datetime.strptime(last_done, "%Y%m%d") - timedelta(days=20)).strftime("%Y-%m-%d")
-                inc_start = max(cp_start, fetch_start_dash) if is_windowed else cp_start
+            if window:
+                spans = [(window.starts[short_c], end_ymd)] if repair_gaps else holes[short_c]
+                ranges = [(pd.Timestamp(a).strftime("%Y-%m-%d"), pd.Timestamp(b).strftime("%Y-%m-%d")) for a, b in spans]
             else:
                 inc_start = fetch_start_dash
+                if last_done and not repair_gaps:
+                    cp_start = (datetime.strptime(last_done, "%Y%m%d") - timedelta(days=20)).strftime("%Y-%m-%d")
+                    inc_start = max(cp_start, fetch_start_dash) if is_windowed else cp_start
+                ranges = [(inc_start, end_dash)]
 
             if progress_cb and (idx % 10 == 0 or idx == 1 or idx == report.total_stocks):
                 progress_cb(idx, report.total_stocks, f"拉取 {short_c} {row.name}")
 
             try:
-                raw = _query_one_stock(bc, inc_start)
-            except Exception as exc:
-                try:
-                    reconnect_baostock(bs)
-                    raw = _query_one_stock(bc, inc_start)
-                except Exception as exc2:
-                    report.errors.append(f"{bc}: {exc2 or exc}")
-                    continue
+                parts = []
+                for a, b in ranges:
+                    frame = _query_one_stock(bc, a, b)
+                    failures = 0
+                    first, last = a.replace("-", ""), b.replace("-", "")
+                    if not frame.empty:
+                        report.fetched_rows += len(frame)
+                        validate_bars(frame, bc, first, last, window.days if window else None)
+                        parts.append(frame)
+                    if window and repair_gaps and len(frame) != sum(first <= d <= last for d in window.days):
+                        report.errors.append(f"{bc}: 强制回溯未返回窗口内全部交易日。")
+                raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+            except SourceUnavailable as exc:
+                failures += 1
+                report.errors.append(f"{bc}: {exc}")
+                if isinstance(exc, LoginFailed) or failures >= 3:
+                    report.stopped_early = True
+                    report.errors.append("行情连接持续不可用，已停止请求并保留已提交批次。")
+                    break
+                continue
+            except (ValueError, KeyError) as exc:
+                failures = 0
+                report.errors.append(f"{bc}: {exc}")
+                continue
 
-            # CRITICAL: never advance sync_checkpoint when Baostock returns empty (e.g., before 17:30)
             if raw.empty:
                 continue
 
@@ -1256,6 +1322,7 @@ def sync_baostock_history(
                     batch_raw,
                     batch_bounds,
                     batch_cps,
+                    report=report,
                     end_ymd=end_ymd,
                     db_path=db_path,
                 )
@@ -1268,13 +1335,26 @@ def sync_baostock_history(
                 batch_raw,
                 batch_bounds,
                 batch_cps,
+                report=report,
                 end_ymd=end_ymd,
                 db_path=db_path,
             )
 
-    if rebuild and (not is_windowed or report.bars_written > 0):
+    if window:
+        if report.synced_stocks + report.skipped_stocks < report.total_stocks and not report.errors:
+            report.errors.append("部分股票未返回日线，已保留断点。")
+        report.missing_dates = window.missing_days(db_path)
+        if report.missing_dates:
+            report.errors.append(f"全市场日线覆盖待核，缺少或不完整的交易日共 {len(report.missing_dates)} 天。")
+        if report.errors:
+            return report
+        if is_windowed:
+            # Previously committed batches may predate every row fetched on this attempt.
+            min_written_td = window.days[0]
+
+    if rebuild and (not is_windowed or report.bars_written > 0 or resolved_codes is None):
         inc_days = incremental_rebuild_days
-        if inc_days is None and is_windowed and min_written_td:
+        if is_windowed and min_written_td and (window or inc_days is None or not report.bars_written):
             with get_history_connection(db_path, read_only=True) as conn:
                 affected_tds = int(
                     conn.execute(
@@ -1283,10 +1363,38 @@ def sync_baostock_history(
                     ).fetchone()[0]
                     or 0
                 )
-            inc_days = max(5, affected_tds + 1) if affected_tds > 0 else None
+            if not report.bars_written:
+                inc_days = max(int(lookback_days or 1), affected_tds + 1, inc_days or 0)
+            else:
+                inc_days = max(5, affected_tds + 1, inc_days or 0) if affected_tds > 0 else None
         report.rebuilt_days = rebuild_historical_emotion(db_path=db_path, incremental_days=inc_days)
 
     return report
+
+
+def _target_needs_aggregation(db_path: Path | str, target: str) -> bool:
+    """The bulk threshold alone can be met before a snapshot or its rollups finish."""
+    with get_history_connection(db_path, read_only=True) as conn:
+        actual, market, industry = conn.execute(
+            """SELECT
+               (SELECT round(fsum(coalesce(amount, 0)), 2) FROM daily_bars
+                WHERE trade_date = ? AND tradestatus = 1),
+               (SELECT total_amount FROM hist_market_daily WHERE trade_date = ?),
+               (SELECT round(fsum(total_amount), 2) FROM hist_industry_daily WHERE trade_date = ?)""",
+            [target, target, target],
+        ).fetchone()
+    return actual is None or market != actual or industry != actual
+
+
+def _pending_target_codes(db_path: Path | str, target: str) -> list[str] | None:
+    """Skip both prior committed batches and today's active-core rows."""
+    meta_codes = load_stock_meta_codes(db_path=db_path)
+    if not meta_codes:
+        return None
+    with get_history_connection(db_path, read_only=True) as conn:
+        rows = conn.execute("SELECT code FROM daily_bars WHERE trade_date = ?", [target]).fetchall()
+    present = {str(r[0]).zfill(6) for r in rows if r[0]}
+    return [c for c in meta_codes if c not in present and is_a_share_equity(to_bs_code(c))]
 
 
 def sync_recent_gap_smart(
@@ -1306,7 +1414,7 @@ def sync_recent_gap_smart(
 ) -> SmartGapSyncReport:
     """Layered minimum-API daily K-line incremental sync for post-close fast sync.
 
-    - `gap == 0`: 0 network calls.
+    - `gap == 0` with current rollups: 0 quote calls.
     - `gap == 1`: batched `qt.gtimg.cn` whole-market snapshot (~70 HTTP calls, 0 Baostock calls).
     - `2 <= gap <= 7`: Baostock gap backfill on `active_core` (~200-550 stocks) + whole-market TX snapshot
       (with lianban continuation and gap-held checkpoints for untouched cold stocks).
@@ -1366,8 +1474,10 @@ def sync_recent_gap_smart(
         suggested_backfill_days=status_before.suggested_backfill_days,
     )
 
-    # Tier 0: Already fully up to date
-    if status_before.gap_trading_days == 0:
+    # An interrupted sync may have committed enough active names to meet the
+    # bulk threshold without completing the snapshot or rebuilding either table.
+    recover = rebuild_emotion and status_before.today_covered and _target_needs_aggregation(db_path, target_ymd)
+    if status_before.gap_trading_days == 0 and not recover:
         report.strategy_tier = "up_to_date"
         return report
 
@@ -1377,27 +1487,10 @@ def sync_recent_gap_smart(
         report.warnings.append(f"当前时间 {now.strftime('%H:%M')} 尚未收盘（15:00 后开放写入日K），已跳过当日日K同步。")
         return report
 
+    # All tiers defer aggregation until the target date has been verified.
     # Tier 1: Exact 1-day trailing gap -> TX batch only (0 Baostock calls)
-    if status_before.gap_trading_days == 1 and not status_before.today_covered:
+    if status_before.gap_trading_days <= 1 and (not status_before.today_covered or recover):
         report.strategy_tier = "tx_only"
-        tx_rep = sync_daily_bars_today_tx(
-            target_date=target_ymd,
-            prev_trade_date=prev_trade_date,
-            bypass_proxy=bp,
-            db_path=db_path,
-            rebuild_emotion=rebuild_emotion,
-            now_dt=now,
-            force_intraday=force_intraday,
-            progress_cb=progress_cb,
-        )
-        report.tx_bars_written = tx_rep.bars_written
-        report.rebuilt_days = tx_rep.rebuilt_days
-        report.errors.extend(tx_rep.errors)
-        if tx_rep.skipped_reason.startswith("intraday"):
-            report.strategy_tier = "skipped_intraday"
-            report.warnings.append(f"行情时间戳尚未收盘（{tx_rep.skipped_reason}），已拒绝写入当日日K。")
-        elif tx_rep.skipped_reason:
-            report.warnings.append(f"当日腾讯快照跳过: {tx_rep.skipped_reason}")
 
     # Tier 2: Short gap (2..7 trading days) -> Active-core Baostock FIRST (preserves 15:35 lianban) + TX today
     elif status_before.gap_trading_days <= int(max_auto_gap_days):
@@ -1409,7 +1502,7 @@ def sync_recent_gap_smart(
         existing_cps = load_sync_checkpoints(db_path=db_path)
         pending_active = [c for c in active_codes if existing_cps.get(c, "") < target_ymd]
 
-        if status_before.today_covered and not pending_active:
+        if status_before.today_covered and not pending_active and not recover:
             report.strategy_tier = "up_to_date"
             return report
 
@@ -1428,73 +1521,40 @@ def sync_recent_gap_smart(
             )
             report.bs_active_stocks_synced = bs_rep.synced_stocks
             report.bs_bars_written = bs_rep.bars_written
+            report.stopped_early = bs_rep.stopped_early
             report.errors.extend(bs_rep.errors)
-
-        if not status_before.today_covered:
-            # Skip codes that Baostock already populated for target_ymd (e.g., post-17:30 runs)
-            with get_history_connection(db_path, read_only=True) as conn:
-                already_rows = conn.execute(
-                    "SELECT code FROM daily_bars WHERE trade_date = ?",
-                    [target_ymd],
-                ).fetchall()
-            already_on_target = {str(r[0]).zfill(6) for r in already_rows if r[0]}
-            meta_codes = load_stock_meta_codes(db_path=db_path)
-            tx_codes: list[str] | None = (
-                [c for c in meta_codes if is_a_share_equity(to_bs_code(c)) and c not in already_on_target]
-                if meta_codes
-                else None
-            )
-            if tx_codes is None or len(tx_codes) > 0:
-                tx_rep = sync_daily_bars_today_tx(
-                    target_date=target_ymd,
-                    prev_trade_date=prev_trade_date,
-                    codes=tx_codes,
-                    bypass_proxy=bp,
-                    db_path=db_path,
-                    rebuild_emotion=False,
-                    now_dt=now,
-                    force_intraday=force_intraday,
-                    progress_cb=progress_cb,
-                )
-                report.tx_bars_written = tx_rep.bars_written
-                report.errors.extend(tx_rep.errors)
-                if tx_rep.skipped_reason.startswith("intraday"):
-                    report.strategy_tier = "skipped_intraday"
-                    report.warnings.append(f"行情时间戳尚未收盘（{tx_rep.skipped_reason}），已拒绝写入当日日K。")
-                elif tx_rep.skipped_reason:
-                    report.warnings.append(f"当日腾讯快照跳过: {tx_rep.skipped_reason}")
-
-        if rebuild_emotion and (report.bs_bars_written > 0 or report.tx_bars_written > 0):
-            report.rebuilt_days = rebuild_historical_emotion(
-                db_path=db_path,
-                incremental_days=max(10, status_before.gap_trading_days + 5),
-            )
 
     # Tier 3: Long gap (> 7 trading days) or empty cold start -> TX today only + manual backfill warning
     else:
         report.strategy_tier = (
             "empty_init" if status_before.strategy_tier == "empty_init" else "tx_only_warn_backfill"
         )
-        if not status_before.today_covered:
-            tx_rep = sync_daily_bars_today_tx(
-                target_date=target_ymd,
-                prev_trade_date=prev_trade_date,
-                bypass_proxy=bp,
-                db_path=db_path,
-                rebuild_emotion=rebuild_emotion,
-                now_dt=now,
-                force_intraday=force_intraday,
-                progress_cb=progress_cb,
-            )
-            report.tx_bars_written = tx_rep.bars_written
-            report.rebuilt_days = tx_rep.rebuilt_days
-            report.errors.extend(tx_rep.errors)
-            if tx_rep.skipped_reason.startswith("intraday"):
-                report.strategy_tier = "skipped_intraday"
-                report.warnings.append(f"行情时间戳尚未收盘（{tx_rep.skipped_reason}），已拒绝写入当日日K。")
-                return report
-            if tx_rep.skipped_reason:
-                report.warnings.append(f"当日腾讯快照跳过: {tx_rep.skipped_reason}")
+
+    tx_codes: list[str] | None = []
+    if recover:
+        tx_codes = _pending_target_codes(db_path, target_ymd) or []
+    elif not status_before.today_covered:
+        tx_codes = _pending_target_codes(db_path, target_ymd) if report.strategy_tier == "tx_plus_active_bs" else None
+    if tx_codes is None or tx_codes:
+        tx_rep = sync_daily_bars_today_tx(
+            target_date=target_ymd,
+            prev_trade_date=prev_trade_date,
+            codes=tx_codes,
+            bypass_proxy=bp,
+            db_path=db_path,
+            rebuild_emotion=False,
+            now_dt=now,
+            force_intraday=force_intraday,
+            progress_cb=progress_cb,
+        )
+        report.tx_bars_written = tx_rep.bars_written
+        report.errors.extend(tx_rep.errors)
+        if tx_rep.skipped_reason.startswith("intraday"):
+            report.strategy_tier = "skipped_intraday"
+            report.warnings.append(f"行情时间戳尚未收盘（{tx_rep.skipped_reason}），已拒绝写入当日日K。")
+            return report
+        if tx_rep.skipped_reason:
+            report.errors.append(f"当日腾讯快照跳过: {tx_rep.skipped_reason}")
 
     # Recompute post-sync coverage status
     status_after = detect_daily_bars_gap(
@@ -1510,6 +1570,25 @@ def sync_recent_gap_smart(
     report.missing_dates_after = list(status_after.missing_dates)
     report.needs_manual_backfill = status_after.needs_manual_backfill
     report.suggested_backfill_days = status_after.suggested_backfill_days
+    if not status_after.today_covered or target_ymd in report.missing_dates_after:
+        report.errors.append(f"目标日 {target_ymd} 日线覆盖不足。")
+    if report.errors:
+        return report
+    if rebuild_emotion and (report.bs_bars_written or report.tx_bars_written or recover):
+        depth = max(10, report.gap_before + 5) if report.strategy_tier == "tx_plus_active_bs" else 5
+        if recover:
+            with get_history_connection(db_path, read_only=True) as conn:
+                days = conn.execute(
+                    "SELECT COUNT(DISTINCT trade_date) FROM daily_bars WHERE tradestatus = 1 AND trade_date >= ?",
+                    [target_ymd],
+                ).fetchone()[0]
+            depth = max(depth, days + int(max_auto_gap_days))
+        report.rebuilt_days = rebuild_historical_emotion(db_path=db_path, incremental_days=depth)
+        if recover and _target_needs_aggregation(db_path, target_ymd):
+            report.errors.append(f"目标日 {target_ymd} 情绪或行业汇总未完成。")
+            return report
+        if recover and not (report.bs_bars_written or report.tx_bars_written) and report.gap_after == 0:
+            report.strategy_tier = "up_to_date"
     if report.needs_manual_backfill:
         report.warnings.append(
             f"历史日线底座存在 {report.gap_after} 个交易日断档（已快速补齐当日快照），"
@@ -1529,7 +1608,7 @@ def main() -> None:
         choices=["full_market", "active_core", "trades_only"],
         help="同步范围（默认 full_market）",
     )
-    parser.add_argument("--repair-gaps", action="store_true", help="忽略旧断点强制补齐窗口内缺失日线")
+    parser.add_argument("--repair-gaps", action="store_true", help="强制重拉整个窗口，包括已有日线")
     parser.add_argument("--today-tx", action="store_true", help="仅用腾讯批量接口快速同步当日全市场日K")
     parser.add_argument("--smart-gap", action="store_true", help="执行智能分层日K快同步（gap=0/1/2..7/>7）")
     parser.add_argument("--codes", type=str, default="", help="仅同步指定股票代码（逗号分隔，如 000158,000766）")
@@ -1554,6 +1633,9 @@ def main() -> None:
             f"保留断档断点 {rep_tx.checkpoints_held_due_to_gap} | 重建情绪 {rep_tx.rebuilt_days} 天 | "
             f"跳过原因={rep_tx.skipped_reason or '无'} | 错误 {len(rep_tx.errors)}"
         )
+        if rep_tx.failed:
+            print("快照未完成，已暂停依赖步骤。")
+            raise SystemExit(1)
         return
 
     if args.smart_gap:
@@ -1566,6 +1648,9 @@ def main() -> None:
         )
         if rep_smart.warnings:
             print("提示:", " ; ".join(rep_smart.warnings))
+        if rep_smart.errors:
+            print(f"智能同步未完成，共 {len(rep_smart.errors)} 条错误。", *rep_smart.errors[:5])
+            raise SystemExit(1)
         return
 
     code_list: list[str] | None = None
@@ -1584,12 +1669,14 @@ def main() -> None:
         rebuild=(code_list is None and scope == "full_market"),
         progress_cb=_cb,
     )
+    status = "同步未完成" if rep.errors else "同步完成"
     print(
-        f"同步完成: 总计 {rep.total_stocks} 只 | 新增/更新 {rep.synced_stocks} 只 | 跳过 {rep.skipped_stocks} 只 | "
+        f"{status}，总计 {rep.total_stocks} 只 | 新增/更新 {rep.synced_stocks} 只 | 跳过 {rep.skipped_stocks} 只 | "
         f"写入日线 {rep.bars_written} 条 | 重建市场情绪 {rep.rebuilt_days} 天 | 错误 {len(rep.errors)}"
     )
     if rep.errors:
         print("前 5 条错误:", rep.errors[:5])
+        raise SystemExit(1)
 
     from src.trade_analytics import refresh_trade_round_trips
 

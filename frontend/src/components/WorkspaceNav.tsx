@@ -2,6 +2,7 @@ import { lazy } from "react";
 
 const research = {
   "#handbook": { title: "交易守则", Page: lazy(() => import("./HandbookPage")) },
+  "#events": { title: "事件日历", Page: lazy(() => import("./EventCalendar")) },
   "#library": { title: "精选题材库", Page: lazy(() => import("./ThemeLibrary")) },
   "#trades": { title: "交割单归因", Page: lazy(() => import("./TradesPage")) },
   "#strategy": { title: "策略实验室", Page: lazy(() => import("./StrategyPage")) },

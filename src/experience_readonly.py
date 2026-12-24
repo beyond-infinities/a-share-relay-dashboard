@@ -9,6 +9,7 @@ existing write paths in the Streamlit application.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
@@ -566,7 +567,8 @@ def load_concept_tags_readonly(
     try:
         import duckdb
 
-        with duckdb.connect(str(path), read_only=True) as conn:
+        from src.history_store import get_history_connection
+        with get_history_connection(path, read_only=True) as conn:
             return concept_tags_for_codes(conn, clean)
     except (duckdb.Error, OSError):
         return {}
@@ -693,8 +695,9 @@ def load_theme_observations_readonly(
     if not trade_date or not path.is_file():
         return base | {"status": "missing", "reason": "history_snapshot_missing"}
     try:
-        import duckdb
-        conn = duckdb.connect(str(path), read_only=True)
+        from src.history_store import get_history_connection
+        resources = ExitStack()
+        conn = resources.enter_context(get_history_connection(path, read_only=True))
     except Exception:
         return base | {"status": "missing", "reason": "history_snapshot_unavailable"}
     try:
@@ -725,7 +728,7 @@ def load_theme_observations_readonly(
     except Exception:
         return base | {"status": "missing", "reason": "history_snapshot_unavailable"}
     finally:
-        conn.close()
+        resources.close()
     rows = build_theme_observation_rows(concept, waves, trade_date)
     return base | {"status": "ready" if rows else "missing", "reason": "" if rows else "concept_sample_missing", "rows": rows}
 
@@ -934,8 +937,9 @@ def load_cycle_observation_readonly(
         result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
         return result | {"status": "missing", "reason": "history_snapshot_missing"}
     try:
-        import duckdb
-        conn = duckdb.connect(str(path), read_only=True)
+        from src.history_store import get_history_connection
+        resources = ExitStack()
+        conn = resources.enter_context(get_history_connection(path, read_only=True))
     except Exception:
         result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
         return result | {"status": "missing", "reason": "history_snapshot_unavailable"}
@@ -965,7 +969,7 @@ def load_cycle_observation_readonly(
         result = build_cycle_observation([], trade_date, theme_rows=theme_rows)
         return result | {"status": "missing", "reason": "cycle_snapshot_unavailable"}
     finally:
-        conn.close()
+        resources.close()
     return _observed(market_rows, trade_date, theme_rows, path, "hist_market_daily")
 
 
@@ -1067,11 +1071,13 @@ def load_anomaly_space_readonly(
     try:
         import duckdb
         from src.anomaly_projection import project_space
+        from src.history_store import get_history_connection
     except ImportError:
         return build_anomaly_space_rows(_pending_anomaly_candidates(candidate_rows, "依赖缺失"), trade_date)
     try:
-        conn = duckdb.connect(str(path), read_only=True)
-    except duckdb.Error:
+        resources = ExitStack()
+        conn = resources.enter_context(get_history_connection(path, read_only=True))
+    except (duckdb.Error, OSError):
         rows = _pending_anomaly_candidates(candidate_rows, "history_snapshot_unavailable")
         return build_anomaly_space_rows(rows, trade_date) | {"reason": "history_snapshot_unavailable"}
     measured: list[dict[str, Any]] = []
@@ -1128,7 +1134,7 @@ def load_anomaly_space_readonly(
         rows = _pending_anomaly_candidates(candidate_rows, "anomaly_snapshot_unavailable")
         return build_anomaly_space_rows(rows, trade_date) | {"reason": "anomaly_snapshot_unavailable"}
     finally:
-        conn.close()
+        resources.close()
     for candidate, code in zip(candidate_rows, codes):
         rule = get_benchmark_for_code(code) or ("", "缺适用基准", None)
         bars = by_code.get(code, [])

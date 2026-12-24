@@ -1126,9 +1126,11 @@ def test_empty_states_readonly_sqlite_and_invalid_scope_guard(tmp_path: Path):
     assert sig_after == sig_before
 
 
-def test_windowed_sync_skips_emotion_rebuild_when_zero_bars_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Windowed lookback_days sync with 0 bars written must NOT fall back to full 3Y emotion rebuild."""
+def test_windowed_sync_rechecks_orphan_checkpoint_without_rebuilding_on_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An orphaned checkpoint must not hide absent bars or trigger an empty rebuild."""
     duck_db = tmp_path / "noop_window.duckdb"
+    monkeypatch.setattr("src.history_sync.trading_window", lambda *a: ["20261210"])
+    monkeypatch.setattr("src.daily_coverage._listing_dates", lambda *a: {})
     _seed_meta(duck_db, ["000001"])
     update_sync_checkpoints([("000001", "20261210", 1)], db_path=duck_db)
 
@@ -1152,7 +1154,7 @@ def test_windowed_sync_skips_emotion_rebuild_when_zero_bars_written(tmp_path: Pa
             db_path=duck_db,
             rebuild=True,
         )
-    assert rep.skipped_stocks == 1
+    assert rep.skipped_stocks == 0 and rep.missing_dates == ["20261210"] and rep.errors
     assert rep.bars_written == 0
     assert rep.rebuilt_days == 0
 

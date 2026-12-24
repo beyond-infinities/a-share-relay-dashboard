@@ -2,6 +2,13 @@
 
 记录本项目已复现的问题、根因与验证过的解法。
 
+### 日线续跑的四个边界
+
+- BaoStock 的下一页空响应可能保留上一整页和成功码。核对状态、页号、页长和末页后再采用结果。超时、断线和空字节立即关闭失效连接，避免注销时再等一轮。
+- 只用本地交易日和最大断点无法发现整日消失或中段缺股。全市场回溯按独立日历与末日名单核对，左端考虑上市日，保留明确停牌。单次请求只覆盖一个连续缺口。
+- 恢复批次可能早于本轮最早下载日，汇总从请求窗口开始重算。检查历史日期集合，同样的行数可能对应不同日期。
+- 读取库失败曾产生虚假的清空或增长。保留每个可核值，未取得的计数标待核。回归见 `tests/test_sync_integrity.py`。
+
 ---
 
 ## 一、数据源与反爬限流坑
@@ -26,7 +33,7 @@
 
 ### 5. Baostock 5 分钟线 TCP 永久挂起
 - **现象**：拉取数百只股票 5m K 线时偶发卡死数十分钟不返回。
-- **解法**：在 `src/theme_engine.py` 和 `src/anomaly_monitor.py` 调用 Baostock 前显式设置 `socket.setdefaulttimeout(15.0 ~ 20.0)`，异常时自动 `logout/login` 重连并恢复原 timeout。
+- **解法**　通过 `baostock_session` 串行使用 SDK，只给 SDK 新建的连接设置 15 至 20 秒超时。超时后立即关闭失效连接，保持其他线程使用的进程默认超时不变。
 
 ---
 
@@ -35,6 +42,8 @@
 ### 6. Windows 下 DuckDB 混合只读/读写连接冲突 & 多进程写锁
 - **现象**：后台同步线程打开 `read_only=False` 时，前台 UI 打开 `read_only=True` 报错 `Can't open a connection to same database file with a different configuration`；跨进程同时读写直接报 Windows 文件占用 `IO Error`。
 - **解法**：采用**同进程单队列后台线程 (`SyncJobManager`)**；在 `src/history_store.py` 为每个库文件路径维护 `threading.RLock` 串行化短连接，并按 `(path, st_ctime_ns)` 缓存 `init_history_db()` 避免只读路径反复触发写锁；SQLite 在 `src/db.py` 启用 `WAL` + `timeout=30.0` + `busy_timeout=15000`。
+
+**后台回溯可能在两批之间被其他进程的只读连接打断。** 进程内锁无法约束外部读者。统一连接要检查实际同步锁，对开库占用有限等待。批内日线与断点同事务，失败后暂停依赖步骤。用两个进程和临时库覆盖读先到、同步先到、占用超时和断点续跑。已有锁文件不代表任务仍在运行。
 
 ### 7. 在 `ThreadPoolExecutor` 中修改 `os.environ` 绕过代理导致线程竞态
 - **现象**：多线程中反复进入/退出修改全局 `os.environ["HTTP_PROXY"]` 的上下文管理器，线程退出恢复代理时把正在发请求的兄弟线程搞超时。

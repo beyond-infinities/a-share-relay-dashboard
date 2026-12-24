@@ -277,6 +277,8 @@ def test_real_dual_db_e2e_pipeline_preserves_user_assets_and_feeds_downstream_vi
 
     with (
         patch("src.sync.get_recent_trade_dates", return_value=["20261208", "20261210"]),
+        patch("src.history_sync.trading_window", return_value=trade_dates),
+        patch("src.daily_coverage._listing_dates", return_value={}),
         patch("src.sync.fetch_day_pools", side_effect=_fake_fetch_pools),
         patch("src.sync.refresh_trade_round_trips", return_value=0),
         patch(

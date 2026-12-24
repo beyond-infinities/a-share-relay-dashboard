@@ -21,6 +21,7 @@ class SyncResult:
     synced_dates: list[str] = field(default_factory=list)
     skipped_dates: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    failed_dates: list[str] = field(default_factory=list)
 
 
 def sync_trade_dates(
@@ -60,6 +61,7 @@ def sync_trade_dates(
 
         if has_failure:
             result.warnings.append(f"{td}: 部分接口拉取异常，为防止写入残缺统计（如跌停数归零），已跳过保存")
+            result.failed_dates.append(td)
             result.skipped_dates.append(td)
             continue
 
@@ -70,6 +72,7 @@ def sync_trade_dates(
 
         if td not in index_map and zt_df.empty and prev_zt_df.empty:
             result.warnings.append(f"{td}: 暂无收盘数据（可能尚未收盘或非交易日），已跳过")
+            result.failed_dates.append(td)
             result.skipped_dates.append(td)
             continue
 

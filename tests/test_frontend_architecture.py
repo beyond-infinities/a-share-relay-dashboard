@@ -181,3 +181,23 @@ def test_selected_day_relay_comparison_is_shared_and_read_only():
     assert "fetch(" not in panel and "controller.abort()" in panel and "data?.trade_date === date" in panel
     assert '"/api/v1/relay-comparison?' in api and "data.trade_date !== date" in api and "data.read_only !== true" in api
     assert "共同样本" in panel and "全市场可核复牌" in panel and "不参与评分" in panel
+
+
+def test_defense_is_explicit_private_and_distinguishes_recall():
+    ui = ROOT / "frontend/src/components"
+    assert "<TradeDefense id={trip.id}" in (ui / "TradesPage.tsx").read_text(encoding="utf-8")
+    panel = (ui / "TradeDefense.tsx").read_text(encoding="utf-8")
+    assert all(s in panel for s in ("同期记录", "事后回忆", "记不清", "仅作今天对照", "引用有变",
+                                    "trade-defense-save", "stamp:view.stamp", "c.abort()", "last.answers"))
+    assert "fetch(" not in panel and "localStorage" not in panel and "dangerouslySetInnerHTML" not in panel
+    assert "切换到其他成交" in panel and "ledger.execution.state===" in panel
+
+
+def test_calendar_has_only_an_explicit_remote_action():
+    folder = ROOT / "frontend/src/components"
+    page = (folder / "EventCalendar.tsx").read_text(encoding="utf-8")
+    assert '"#events"' in (folder / "WorkspaceNav.tsx").read_text(encoding="utf-8")
+    assert 'next !== "#events"' in (folder.parent / "App.tsx").read_text(encoding="utf-8")
+    assert page.count('"calendar-fed"') == 1 and '"calendar-fed",{fetch:true}' in page
+    assert "onClick={refresh}" in page and "提前天数" in page and "美国东部日期" in page
+    assert not any(s in page for s in ["dangerouslySetInnerHTML", "setInterval", "localStorage", "fetch("])

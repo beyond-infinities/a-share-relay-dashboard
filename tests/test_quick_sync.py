@@ -22,7 +22,7 @@ from src.db import (
 from src.history_store import (
     get_history_connection, init_history_db, load_custom_themes, save_custom_theme, upsert_stock_meta,
 )
-from src.history_sync import SmartGapSyncReport
+from src.history_sync import SmartGapSyncReport, rebuild_historical_emotion
 from src.job_logger import load_persisted_job_logs
 from src.pipeline import PipelineOptions, PipelineReport, quick_sync_options
 from src.sync_jobs import SyncJobManager
@@ -112,12 +112,16 @@ def offline(monkeypatch):
 
 def test_skill_and_sidebar_match_stages_preset_and_audit(cfg, offline, capsys):
     _seed(cfg)
+    # Both entry points must start with the same rollups. Otherwise the first
+    # call repairs the missing summaries and the second sees an up-to-date DB.
+    assert rebuild_historical_emotion(db_path=cfg.history_db_path) == 1
     assert quick_sync_options() == PipelineOptions(eod_force=True, history_mode="smart_gap")
     manager = _manager(cfg)
     ok, _ = quick_sync.submit_quick_sync(manager, bypass_proxy=False)
     assert ok
     sidebar = _wait(manager)
     assert sidebar.status == "completed"
+    assert sidebar.report.steps[1].metrics["rebuilt_days"] == 0
     code, result = _invoke(capsys)
     assert code == 0 and result["missing"] == result["warnings"] == []
     assert result["job_id"] != sidebar.job_id and not result["imported_trades"]

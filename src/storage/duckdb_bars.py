@@ -27,15 +27,20 @@ def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB
         conn.execute(
             """
             INSERT OR REPLACE INTO stock_meta (code, bs_code, name, industry, board, limit_pct, updated_at)
-            SELECT code, bs_code, name, industry, board, limit_pct, updated_at FROM tmp_meta
+            SELECT t.code, t.bs_code, coalesce(nullif(t.name,''), m.name, ''),
+                   coalesce(nullif(t.industry,''), m.industry, ''), t.board, t.limit_pct, t.updated_at
+            FROM tmp_meta t LEFT JOIN stock_meta m ON m.code=t.code
             """
         )
         conn.unregister("tmp_meta")
     return len(payload)
 
 
-def upsert_daily_bars(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> int:
-    """Upsert normalized daily OHLCV bars into DuckDB."""
+def upsert_daily_bars(
+    df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB_PATH, *,
+    checkpoints: list[tuple[str, str, int]] | None = None,
+) -> int:
+    """Commit a daily batch and its optional resume positions together."""
     duckdb_core.init_history_db(db_path)
     if df.empty:
         return 0
@@ -65,13 +70,17 @@ def upsert_daily_bars(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB
     payload = payload[cols].drop_duplicates(subset=["trade_date", "code"], keep="last")
     with duckdb_core.get_history_connection(db_path) as conn:
         conn.register("tmp_bars", payload)
+        conn.execute("BEGIN TRANSACTION")
+        # Closing the connection rolls back an uncommitted batch on any failure.
         conn.execute(
             f"""
             INSERT OR REPLACE INTO daily_bars ({", ".join(cols)})
             SELECT {", ".join(cols)} FROM tmp_bars
             """
         )
-        conn.unregister("tmp_bars")
+        if checkpoints:
+            _write_checkpoints(conn, checkpoints)
+        conn.execute("COMMIT")
     return len(payload)
 
 
@@ -83,20 +92,23 @@ def update_sync_checkpoints(
     if not checkpoints:
         return
     duckdb_core.init_history_db(db_path)
+    with duckdb_core.get_history_connection(db_path) as conn:
+        _write_checkpoints(conn, checkpoints)
+
+
+def _write_checkpoints(conn, checkpoints: list[tuple[str, str, int]]) -> None:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cp_df = pd.DataFrame(
         [(code, last_date, int(cnt), now_str) for code, last_date, cnt in checkpoints],
         columns=["code", "last_synced_date", "row_count", "updated_at"],
     )
-    with duckdb_core.get_history_connection(db_path) as conn:
-        conn.register("tmp_cp", cp_df)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO sync_checkpoint (code, last_synced_date, row_count, updated_at)
-            SELECT code, last_synced_date, row_count, updated_at FROM tmp_cp
-            """
-        )
-        conn.unregister("tmp_cp")
+    conn.register("tmp_cp", cp_df)
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO sync_checkpoint (code, last_synced_date, row_count, updated_at)
+        SELECT code, last_synced_date, row_count, updated_at FROM tmp_cp
+        """
+    )
 
 
 def load_sync_checkpoints(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> dict[str, str]:
@@ -426,6 +438,7 @@ def load_daily_bars_coverage_summary(
     *,
     recent_limit: int = 60,
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+    as_of: str | None = None,
 ) -> dict[str, Any]:
     """Single-connection DuckDB coverage summary for gap detection and readiness checks.
 
@@ -447,25 +460,31 @@ def load_daily_bars_coverage_summary(
         return empty
     duckdb_core.init_history_db(db_path)
     lim = max(10, int(recent_limit))
+    cutoff = as_of or "99991231"
     with duckdb_core.get_history_connection(db_path, read_only=True) as conn:
         meta_row = conn.execute("SELECT COUNT(*) FROM stock_meta").fetchone()
-        bar_stock_row = conn.execute("SELECT COUNT(DISTINCT code) FROM daily_bars").fetchone()
+        bar_stock_row = conn.execute(
+            "SELECT COUNT(DISTINCT code) FROM daily_bars WHERE trade_date <= ?", [cutoff]
+        ).fetchone()
         all_day_rows = conn.execute(
             """
             SELECT trade_date, COUNT(*) AS cnt
             FROM daily_bars
+            WHERE trade_date <= ?
             GROUP BY trade_date
             ORDER BY trade_date DESC
-            """
+            """,
+            [cutoff],
         ).fetchall()
         idx_rows = conn.execute(
             """
             SELECT DISTINCT trade_date
             FROM index_daily_bars
+            WHERE trade_date <= ?
             ORDER BY trade_date DESC
             LIMIT ?
             """,
-            [lim],
+            [cutoff, lim],
         ).fetchall()
 
     meta_cnt = int(meta_row[0] or 0) if meta_row else 0

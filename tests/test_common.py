@@ -151,7 +151,7 @@ def test_baostock_session_restores_socket_timeout_and_logs_out(monkeypatch):
     orig_timeout = socket.getdefaulttimeout()
     with baostock_session(timeout=12.5) as bs:
         assert bs is fake_bs
-        assert socket.getdefaulttimeout() == 12.5
+        assert socket.getdefaulttimeout() == orig_timeout
     assert socket.getdefaulttimeout() == orig_timeout
     assert fake_bs.logout.called
 

@@ -69,6 +69,11 @@ def test_presets_and_strict_inputs(api, monkeypatch):
     for task in ["daily", "evening", "deep", *(p["key"] for p in info["packs"])]:
         api.request("sync-launch", dict(task=task, direct=False))
     assert calls[0][0] == sync.quick_sync_options() and not calls[0][1]["bypass_proxy"]
+    assert all(not options.sync_5m for options, _ in calls)
+    assert all(not preset["sync_5m"] for preset in info["presets"].values())
+    with pytest.raises(WorkspaceError):
+        api.request("sync-launch", dict(task="custom", direct=True,
+                                       options={**daily, "rebuild_waves": True, "sync_5m": True}))
     assert calls[2][0].days_5m == 90 and calls[1][0].wave_incremental_days == 30
     for patch in [{"sync_eod": 1}, {"eod_days": 21}, {"concept_workers": 10}, {"history_mode": "other"},
                   {"sync_eod": False, "sync_concepts": False, "refresh_trades": False, "history_mode": "none"}]:
@@ -107,7 +112,8 @@ def test_concurrency_and_failed_day(api, monkeypatch):
     finally:
         event.set()
     result = finished(api)
-    assert result["id"] == launched["job"] and result["status"] == "failed" and result["warnings"] == 1
+    assert result["id"] == launched["job"] and result["status"] == "failed" and result["warnings"] == 2
+    assert "历史日线条数" in result["unavailable"] and not result["delta"]
     logs = api.request("sync-history", dict(FILTER, status="failed"))["data"]
     assert logs[0]["errors"] == 1 and "private" not in json.dumps([logs, result])
 
@@ -133,6 +139,38 @@ def test_historical_export_does_not_expose_free_text(api):
     assert api.request("sync-current", {})["data"]["latest"] is None
 
 
+def test_sync_history_sanitizes_busy_partial_and_skipped_sources(api):
+    rec = JobLogRecord(
+        "aaaabbbbcc", "private", "failed", "2026-01-01 11:12:13", trigger_source="workspace_evening",
+        steps=[
+            dict(stage="1. 行情", ok=True, warnings=["20261217: 东财接口返回的是 20261221 的数据 private"]),
+            dict(stage="2. 日线", ok=False, summary='Cannot open file "private" File is already open in private'),
+            dict(stage="3. 概念", ok=False, metrics={"blocked_by": "history"}),
+        ],
+        db_delta={"changes": {"daily_bars_count": {"before": 10, "after": 12}}},
+    )
+    persist_job_log(rec, db_path=api.market, log_dir=api.config.log_dir)
+    job = api.request("sync-history", FILTER)["data"][0]
+    assert job["partial_write"] and job["status"] == "failed"
+    assert "private" not in json.dumps(job)
+    assert [s["issue"] for s in job["steps"]] == ["date_mismatch", "history_busy", "history_blocked"]
+    assert job["steps"][0]["missing"] == ["20261217"]
+    assert job["steps"][2]["skipped"] and not job["steps"][2]["ok"]
+    rec.steps[1]["summary"] = "private"
+    rec.steps[1]["metrics"] = {"missing_dates": ["20261218", "private", "20260231"]}
+    assert sync._job(vars(rec))["steps"][1]["missing"] == ["20261218"]
+
+
+def test_restoring_summaries_without_quotes_is_work_not_a_skip():
+    rec = JobLogRecord("abcdef1234", "title", "completed", "2026-01-01 11:12:13",
+                       steps=[dict(stage="2. 日线", ok=True, metrics={
+                           "strategy_tier": "up_to_date", "bars_written": 0, "rebuilt_days": 2,
+                       })])
+    assert not sync._job(vars(rec))["steps"][0]["skipped"]
+    rec.steps[0]["metrics"]["rebuilt_days"] = 0
+    assert sync._job(vars(rec))["steps"][0]["skipped"]
+
+
 def test_partial_refresh_retains_market_receipt(api, monkeypatch):
     monkeypatch.setattr(sync, "sync_trade_dates", lambda dates, **kw:
                         SimpleNamespace(synced_dates=dates, warnings=["private"]))
@@ -140,7 +178,8 @@ def test_partial_refresh_retains_market_receipt(api, monkeypatch):
     api.request("sync-launch", dict(task="day", date="20261012", direct=True))
     current = finished(api)
     for j in (current, api.request("sync-history", FILTER)["data"][0]):
-        assert j["status"] == "failed" and j["warnings"] == 1
+        assert j["status"] == "failed" and j["warnings"] == 2
+        assert "历史日线条数" in j["unavailable"] and not j["delta"]
         assert j["steps"][0]["ok"] and j["steps"][0]["dates"] == ["20261012"]
         assert not j["steps"][1]["ok"]
 

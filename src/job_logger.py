@@ -8,9 +8,11 @@ forward extensibility.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
+import sqlite3
 from pathlib import Path
 import threading
 from typing import Any
@@ -18,7 +20,8 @@ import uuid
 
 from src.config import get_default_log_dir
 from src.db import DEFAULT_DB_PATH, get_connection, init_db
-from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection, init_history_db
+from src.history_store import DEFAULT_HISTORY_DB_PATH, get_history_connection
+from src.sync_meter import transfer_label
 
 LOG_SCHEMA_VERSION = 1
 
@@ -50,6 +53,27 @@ _METRIC_LABELS: dict[str, str] = {
 
 _SENSITIVE_KEY_TOKENS = ("webhook", "token", "secret", "password", "passwd", "apikey", "api_key", "proxy")
 _JSONL_WRITE_LOCK = threading.Lock()
+
+
+def checked_delta(delta: dict) -> dict:
+    """Project old, ambiguous zero counters as unknown without modifying the saved log."""
+    if not isinstance(delta, dict):
+        return {}
+    changes = delta.get("changes") or {}
+    if not isinstance(changes, dict):
+        return {"changes": {}, "unavailable": list(_METRIC_LABELS)}
+    unknown = {k for k in _METRIC_LABELS if k in (delta.get("unavailable") or [])}
+    unknown.update(k for k, item in changes.items() if not isinstance(item, dict))
+    if delta.get("verified_changes") is not True:
+        unknown.update(k for k, item in changes.items() if isinstance(item, dict)
+                       and any(item.get(side) in (0, "", None) for side in ("before", "after")))
+    return dict(delta, changes={k: item for k, item in changes.items() if k not in unknown},
+                unavailable=[k for k in _METRIC_LABELS if k in unknown])
+
+
+def unavailable_label(delta: dict) -> str:
+    labels = [label for k, label in _METRIC_LABELS.items() if k in delta.get("unavailable", [])]
+    return "未计算增减，库状态待核 · " + "、".join(labels) if labels else ""
 
 
 def sanitize_log_payload(obj: Any) -> Any:
@@ -133,7 +157,10 @@ class JobLogRecord:
             f"- **时间**: `{self.started_at}` → `{self.finished_at or '-'}`",
             f"- **本次数据更新摘要**: {self.updates_summary or '无显式变更'}",
         ]
-        changes = self.db_delta.get("changes") if isinstance(self.db_delta, dict) else None
+        delta = checked_delta(self.db_delta)
+        if label := unavailable_label(delta):
+            lines.append(label)
+        changes = delta.get("changes")
         if changes:
             lines.extend(["", "## 数据变更明细 (Before → After)", "", "| 指标 | 执行前 | 执行后 | 变化 |", "| :--- | :---: | :---: | :---: |"])
             for k, item in changes.items():
@@ -150,6 +177,8 @@ class JobLogRecord:
                 t_sec = st_item.get("elapsed_sec")
                 t_tag = f" ({float(t_sec):.1f}s)" if t_sec is not None else ""
                 lines.append(f"- {icon} **{st_item.get('stage', '')}**{t_tag}：{st_item.get('summary', '')}")
+                if transfer := transfer_label(st_item.get("metrics") or {}):
+                    lines.append(transfer)
         if self.warnings:
             lines.extend(["", f"## 警告 ({len(self.warnings)} 条)", ""])
             for w in self.warnings[:20]:
@@ -166,72 +195,44 @@ def capture_db_state_snapshot(
     history_db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
 ) -> dict[str, Any]:
     """Capture lightweight (~40ms) pre/post counters and latest dates across SQLite + DuckDB."""
-    snap: dict[str, Any] = {
-        "market_days": 0,
-        "market_max_date": "",
-        "trade_executions_count": 0,
-        "round_trips_count": 0,
-        "daily_bars_count": 0,
-        "daily_bars_max_date": "",
-        "f10_stocks": 0,
-        "custom_themes": 0,
-        "theme_waves_count": 0,
-        "dragon_candidates_count": 0,
-        "bars_5m_pairs": 0,
-        "index_bars_count": 0,
-        "index_max_date": "",
-        "qfq_candidates_count": 0,
-        "qfq_max_date": "",
-    }
+    snap: dict[str, Any] = dict.fromkeys(_METRIC_LABELS)
+
+    def probe(conn, queries):
+        for keys, sql in queries:
+            try:
+                snap.update(zip(keys, conn.execute(sql).fetchone(), strict=True))
+            except Exception:
+                # One missing table must not hide other independently verified counts.
+                continue
+
+    counts = "SELECT COUNT(*), COALESCE(MAX(trade_date), '') FROM "
     try:
-        if Path(db_path).exists():
-            init_db(db_path)
-            with get_connection(db_path) as conn:
-                r = conn.execute("SELECT COUNT(*), COALESCE(MAX(trade_date), '') FROM daily_summary").fetchone()
-                snap["market_days"] = int(r[0] or 0)
-                snap["market_max_date"] = str(r[1] or "")
-                snap["trade_executions_count"] = int(
-                    conn.execute("SELECT COUNT(*) FROM trade_executions").fetchone()[0] or 0
-                )
-                snap["round_trips_count"] = int(
-                    conn.execute("SELECT COUNT(*) FROM trade_round_trips").fetchone()[0] or 0
-                )
-    except Exception:
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+            probe(conn, [
+                (("market_days", "market_max_date"), counts + "daily_summary"),
+                (("trade_executions_count",), "SELECT COUNT(*) FROM trade_executions"),
+                (("round_trips_count",), "SELECT COUNT(*) FROM trade_round_trips"),
+            ])
+    except (OSError, sqlite3.Error):
         pass
 
     try:
-        if Path(history_db_path).exists():
-            init_history_db(history_db_path)
+        if Path(history_db_path).is_file():
             with get_history_connection(history_db_path, read_only=True) as conn:
-                r_b = conn.execute("SELECT COUNT(*), COALESCE(MAX(trade_date), '') FROM daily_bars").fetchone()
-                snap["daily_bars_count"] = int(r_b[0] or 0)
-                snap["daily_bars_max_date"] = str(r_b[1] or "")
-                snap["f10_stocks"] = int(
-                    conn.execute("SELECT COUNT(*) FROM stock_f10_checkpoint").fetchone()[0] or 0
-                )
-                snap["custom_themes"] = int(
-                    conn.execute("SELECT COUNT(*) FROM concept_meta WHERE concept_code LIKE 'CUSTOM_%'").fetchone()[0]
-                    or 0
-                )
-                snap["theme_waves_count"] = int(
-                    conn.execute("SELECT COUNT(*) FROM theme_waves").fetchone()[0] or 0
-                )
-                snap["dragon_candidates_count"] = int(
-                    conn.execute("SELECT COUNT(*) FROM dragon_candidates").fetchone()[0] or 0
-                )
-                snap["bars_5m_pairs"] = int(
-                    conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT trade_date, code FROM bars_5m)").fetchone()[0]
-                    or 0
-                )
-                r_i = conn.execute("SELECT COUNT(*), COALESCE(MAX(trade_date), '') FROM index_daily_bars").fetchone()
-                snap["index_bars_count"] = int(r_i[0] or 0)
-                snap["index_max_date"] = str(r_i[1] or "")
-                r_q = conn.execute("SELECT COUNT(*), COALESCE(MAX(trade_date), '') FROM recent_qfq_bars").fetchone()
-                snap["qfq_candidates_count"] = int(r_q[0] or 0)
-                snap["qfq_max_date"] = str(r_q[1] or "")
+                probe(conn, [
+                    (("daily_bars_count", "daily_bars_max_date"), counts + "daily_bars"),
+                    (("f10_stocks",), "SELECT COUNT(*) FROM stock_f10_checkpoint"),
+                    (("custom_themes",), "SELECT COUNT(*) FROM concept_meta WHERE starts_with(concept_code, 'CUSTOM_')"),
+                    (("theme_waves_count",), "SELECT COUNT(*) FROM theme_waves"),
+                    (("dragon_candidates_count",), "SELECT COUNT(*) FROM dragon_candidates"),
+                    (("bars_5m_pairs",), "SELECT COUNT(*) FROM (SELECT DISTINCT trade_date, code FROM bars_5m)"),
+                    (("index_bars_count", "index_max_date"), counts + "index_daily_bars"),
+                    (("qfq_candidates_count", "qfq_max_date"), counts + "recent_qfq_bars"),
+                ])
     except Exception:
+        # An unavailable store is not an empty store.
         pass
-
     return snap
 
 
@@ -243,10 +244,15 @@ def compute_db_delta(
     """Compute structured before->after diff dict and a concise human-readable update summary."""
     changes: dict[str, dict[str, Any]] = {}
     summary_parts: list[str] = []
+    unavailable = []
 
     for key, label in _METRIC_LABELS.items():
         b_val = before.get(key)
         a_val = after.get(key)
+        if b_val is None or a_val is None:
+            if key in before or key in after:
+                unavailable.append(key)
+            continue
         if b_val == a_val:
             continue
         entry: dict[str, Any] = {"label": label, "before": b_val, "after": a_val}
@@ -270,9 +276,13 @@ def compute_db_delta(
         if "updated_codes" in updated_entities:
             summary_parts.append(f"更新标的 {', '.join(str(x) for x in updated_entities['updated_codes'][:5])}")
 
-    summary_text = " | ".join(summary_parts[:6]) if summary_parts else "库体量无变化（数据已最新或覆盖刷新）"
+    if unavailable:
+        summary_parts.insert(0, f"{len(unavailable)} 项库状态待核")
+    summary_text = " | ".join(summary_parts[:6]) if summary_parts else "可核计数无变化"
     delta_payload = {
         "changes": changes,
+        "verified_changes": True,
+        "unavailable": unavailable,
         "updated_entities": updated_entities,
         "step_metrics": metrics_clean,
     }
@@ -343,7 +353,8 @@ def _safe_json_load(raw: str | None, default: Any) -> Any:
     if not raw:
         return default
     try:
-        return json.loads(raw)
+        value = json.loads(raw)
+        return value if isinstance(value, type(default)) else default
     except Exception:
         return default
 
@@ -387,6 +398,10 @@ def load_persisted_job_logs(
 
     records: list[JobLogRecord] = []
     for r in rows:
+        delta = checked_delta(_safe_json_load(r["db_delta_json"], {}))
+        summary = str(r["updates_summary"] or "")
+        if delta.get("unavailable") and not delta.get("verified_changes"):
+            summary = "旧日志的部分库状态待核"
         records.append(
             JobLogRecord(
                 job_id=str(r["job_id"]),
@@ -400,8 +415,8 @@ def load_persisted_job_logs(
                 elapsed_sec=float(r["elapsed_sec"] or 0.0),
                 params=_safe_json_load(r["params_json"], {}),
                 steps=_safe_json_load(r["steps_json"], []),
-                updates_summary=str(r["updates_summary"] or ""),
-                db_delta=_safe_json_load(r["db_delta_json"], {}),
+                updates_summary=summary,
+                db_delta=delta,
                 logs=_safe_json_load(r["logs_json"], []),
                 warnings=_safe_json_load(r["warnings_json"], []),
                 errors=_safe_json_load(r["errors_json"], []),

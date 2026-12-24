@@ -271,6 +271,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
     server_version = "RelayExperience/1.2"
     journal: Journal
     workspace: Workspace
+    asset_root: Path | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -293,7 +294,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         self._send(payload_json(payload).encode("utf-8"), "application/json; charset=utf-8", status)
 
     def _send_frontend_asset(self, path: str) -> bool:
-        root = FRONTEND_DIST.resolve()
+        root = (self.asset_root or FRONTEND_DIST).resolve()
         candidate = (root / path.lstrip("/")).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             return False
@@ -365,7 +366,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         if parsed.path in (JOURNAL, JOURNAL + "/review", JOURNAL + "/plans") and not parsed.params:
             self._private_request(parsed.path.rsplit("/", 1)[1], parsed.query)
             return
-        if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in Workspace.reads and not parsed.params:
+        if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in self.workspace.reads and not parsed.params:
             self._private_request(parsed.path[len(WORKSPACE):], parsed.query, workspace=True)
             return
         if parsed.path in {"/", "/experience/", "/index.html"}:
@@ -381,7 +382,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                     "read_only": False,
                     "kind": "home_relay_readonly",
                     "write_paths": ["/api/attribution-corrections", *JOURNAL_WRITES,
-                                    *(WORKSPACE + key for key in sorted(Workspace.writes))],
+                                    *(WORKSPACE + key for key in sorted(self.workspace.writes))],
                 }
             )
             return
@@ -481,7 +482,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         if parsed.path in JOURNAL_WRITES and not parsed.params:
             self._private_request(JOURNAL_WRITES[parsed.path], parsed.query)
             return
-        if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in Workspace.posts and not parsed.params:
+        if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in self.workspace.posts and not parsed.params:
             self._private_request(parsed.path[len(WORKSPACE):], parsed.query, workspace=True)
             return
         if parsed.path != "/api/attribution-corrections":
@@ -524,8 +525,11 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
 def make_handler(
     db_path: Path | str | None = None,
     history_db_path: Path | str | None = None,
+    *,
+    workspace_type: type[Workspace] = Workspace,
+    asset_root: Path | None = None,
 ) -> type[ExperienceRequestHandler]:
-    """Bind an explicit database path for a local server or an isolated test."""
+    """Bind the service and its build at startup. Never discover plugins from requests."""
     class BoundExperienceRequestHandler(ExperienceRequestHandler):
         pass
 
@@ -535,7 +539,8 @@ def make_handler(
     )
     paths = (BoundExperienceRequestHandler.db_path, BoundExperienceRequestHandler.history_db_path, load_local_config())
     BoundExperienceRequestHandler.journal = Journal(*paths)
-    BoundExperienceRequestHandler.workspace = Workspace(*paths)
+    BoundExperienceRequestHandler.workspace = workspace_type(*paths)
+    BoundExperienceRequestHandler.asset_root = asset_root.resolve(strict=True) if asset_root else None
     return BoundExperienceRequestHandler
 
 

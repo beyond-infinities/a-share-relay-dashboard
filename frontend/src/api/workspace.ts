@@ -1,4 +1,9 @@
 const messages: Record<string, string> = {
+  calendar_invalid: "日历存档无法核对，已保留原件。",
+  calendar_unverified: "本机日历结果未确认，请重读记录。",
+  calendar_duplicate: "相同事件已在日历中。",
+  defense_invalid: "答辩存档未通过校验，已保留原件，请核对。",
+  defense_unverified: "答辩结果未确认，请重新读取后核对，避免重复提交。",
   busy: "任务未入队，本机可能已有写入任务。请先核对进度。",
   no_sample: "所选区间或日期缺少可核样本，原记录保留。",
   tag_conflict: "此次改动可能改变已打标回合的归属，已回滚。请先核对原回合与心得。",

@@ -1,5 +1,11 @@
 # Developer & AI Handoff Context
 
+### Daily history recovery
+
+The full-market planner in `src/daily_coverage.py` checks the calendar, listing windows and missing stock sessions on both sides of a run. It uses the end-date roster. Scope historical studies separately for stocks that have already delisted. Only explicit maintenance reconciles cached price-limit labels. The normal incremental path restores rollups from the beginning of the requested window, including earlier batches committed before an interruption.
+
+BaoStock stores its session at module scope. Serialize access in `src/common/baostock_client.py` and use the SDK-scoped socket adapter in `src/sync_meter.py`. Keep the process default timeout unchanged. Consult the data contracts for transfer scope, snapshot availability and rollback tests.
+
 > Purpose: Complete technical context (PRD, architecture, database schema, external API quirks, verified versions, and roadmap) so any developer or future AI session can immediately understand, maintain, and extend this project without re-discovering constraints.
 
 ---
@@ -241,6 +247,13 @@ Phase cutoffs:
 | `v1.16.0-dev` | 2026-12-19 | D16d adds a read-only dual-layer cycle observation. Market evidence from `hist_market_daily` is separated into a four-stage large-cycle candidate and a small-cycle state with support, counter-evidence, unmet conditions, missing fields, confirmation status and evidence date. Theme rows remain split between old-cycle observations and new-cycle candidates, with no automatic large-cycle switch. | `src/experience_readonly.py`, `scripts/experience_frontend.py`, `frontend/src/components/CycleObservationPanel.tsx`, `frontend/src/App.tsx`, `tests/test_experience_readonly.py`, `tests/test_experience_frontend.py`, `docs/DATA_CONTRACTS.md`, `STATUS.md`, `DECISIONS.md` |
 | `v1.16.0-dev` | 2026-12-19 | D04 adds a display-only yesterday-consecutive-board sample status. Empty or unverifiable `yesterday_lianban >= 2` samples are marked missing or pending across the relay KPI, emotion trend/table and daily brief. Existing valid values remain unchanged, and stored scores, stop/resume matching and persistence are untouched. | `src/analytics.py`, `src/experience_readonly.py`, `ui/tab_relay.py`, `ui/tab_emotion.py`, `app.py`, `tests/test_analytics.py`, `tests/test_experience_readonly.py`, `docs/DATA_CONTRACTS.md`, `STATUS.md` |
 | `v1.16.0-dev` | 2026-12-19 | The local sequence harness now separates active fail-closed bindings from completed historical diagnostics. Explicit rebind preserves the existing order and delivery journal, while explicit sequence start archives a completed record before accepting a new user-confirmed order. | `scripts/agent_coordination.py`, `tests/test_agent_coordination.py`, `docs/PITFALLS.md`, `docs/DATA_CONTRACTS.md` |
+| `v1.16.0-dev` | 2026-12-20 | 逐笔答辩按本机成交留痕，可查守则和更早同标签的已平仓案例。 | `src/trade_defense.py`, `TradeDefense.tsx`, `tests/test_trade_defense.py` |
+| `v1.16.0-dev` | 2026-12-20 | 标准工作台可独立构建。服务与静态资源按实例绑定，不从请求加载本地模块。 | `scripts/experience_frontend.py`, `WorkbenchExtension.tsx`, `tests/test_workbench_extension.py` |
+| `v1.16.0-dev` | 2026-12-20 | 完成事件仅限本机服务实例。未配置时不执行额外步骤。 | `src/sync_jobs.py`, `tests/test_workspace_sync_event.py` |
+| `v1.16.0-dev` | 2026-12-24 | 全市场日线逐股补缺，断线限次恢复，缺证指标显示待核。修复命令行失败状态与回溯汇总。 | `src/daily_coverage.py`, `src/history_sync.py`, `src/sync_meter.py`, `src/job_logger.py`, `tests/test_sync_integrity.py` |
+| `v1.16.0-dev` | 2026-12-23 | 协调跨进程历史库访问，日线失败暂停依赖步骤，批量同步暂停下载 5 分钟线。 | `src/storage/store_locks.py`, `src/history_sync.py`, `src/pipeline.py`, `SyncPage.tsx`, `tests/test_sync_recovery.py` |
+| `v1.16.0-dev` | 2026-12-20 | 事件日历按本机关键词提示关联方向，手动读取美联储会议和公告。 | `src/event_calendar.py`, `src/fed_events.py`, `EventCalendar.tsx` |
+| `v1.16.0-dev` | 2026-12-20 | 本机复盘会话可按交易日和股票接续答辩，主动核对守则出处、案例和失效条件。 | `src/trade_coach.py`, `tests/test_trade_coach.py`, `relay-discussion` |
 | `v1.16.0-dev` | 2026-12-20 | D19 交易守则按类别展开阅读，分列采纳和证据状态。独立工作区只取已核对的本机摘要。 | `src/experience_handbook.py`, `frontend/src/components/HandbookPage.tsx`, `tests/test_experience_handbook.py` |
 | `v1.16.0-dev` | 2026-12-20 | D16d 在快照与日线重建之间核对方向、分项贡献、存量标记和成员。主评分继续使用原公式及舍入顺序。 | `src/cycle_comparison.py`, `src/analytics.py`, `frontend/src/components/CycleComparison.tsx`, `tests/test_cycle_comparison.py` |
 | `v1.16.0-dev` | 2026-12-20 | Harness 按差异和反向依赖选测，复用同版选测证据，关键改动和发版完整回归。 | `scripts/harness_test_plan.py`, `scripts/harness_test_evidence.py`, `scripts/harness_validation.py`, `tests/test_harness_test_plan.py` |

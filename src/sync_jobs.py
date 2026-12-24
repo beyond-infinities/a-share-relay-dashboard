@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-import os
 from pathlib import Path
 import threading
 import time
@@ -14,8 +13,10 @@ from typing import Any, Callable
 
 from src.db import DEFAULT_DB_PATH
 from src.history_store import DEFAULT_HISTORY_DB_PATH
+from src.storage.store_locks import reserve_stores as _lock_stores
 from src.job_logger import (
     JobLogRecord,
+    _METRIC_LABELS,
     capture_db_state_snapshot,
     compute_db_delta,
     load_persisted_job_logs,
@@ -27,24 +28,6 @@ from src.pipeline import (
     PipelineStepResult,
     run_unified_sync_pipeline,
 )
-
-
-def _lock_stores(*paths: Path | str) -> ExitStack:
-    """Reserve each store before launching a worker. Closing the handles releases the locks."""
-    with ExitStack() as locks:
-        for path in sorted({Path(p).resolve() for p in paths}):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            lock = locks.enter_context(path.with_name(path.name + ".sync.lock").open("a+b"))
-            lock.seek(0)
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return locks.pop_all()
 
 
 @dataclass
@@ -159,6 +142,8 @@ class SyncJobManager:
         self._log_dir = log_dir
         self._active_job: SyncJobSnapshot | None = None
         self._active_start_ts: float = 0.0
+        # Bound only by a trusted local launcher. Never accept callbacks from a job request.
+        self.on_success: Callable[[], None] | None = None
         self._history: list[SyncJobSnapshot] = []
         # Only a live completion can publish a notification. Restored logs are audit history.
         self._pending_notification: SyncJobSnapshot | None = None
@@ -268,6 +253,8 @@ class SyncJobManager:
             else ({"changes": {}, "updated_entities": {}, "step_metrics": step_metrics}, "")
         )
 
+        if report is not None and db_delta.get("unavailable"):
+            report.warnings.append("部分库状态采集失败或尚未建库，缺证项未计算增减。")
         record_to_persist: JobLogRecord | None = None
         with self._lock:
             if self._active_job is None or self._active_job.job_id != job_id:
@@ -335,11 +322,20 @@ class SyncJobManager:
 
         # Release only after audit persistence, before advertising a terminal snapshot.
         locks.close()
+        observer_failed = False
+        if status == "completed" and self.on_success is not None:
+            try:
+                self.on_success()
+            except BaseException:
+                # Even a launcher calling sys.exit() in this worker must not strand a running job.
+                observer_failed = True
         with self._lock:
             if self._active_job is None or self._active_job.job_id != job_id:
                 return
             if audit_failed:
                 self._active_job.extra["audit_failed"] = True
+            if observer_failed:
+                self._active_job.extra["observer_failed"] = True
             self._active_job.status = status
             cloned = self._clone(self._active_job)
             self._history.insert(0, cloned)
@@ -405,9 +401,13 @@ class SyncJobManager:
                 except Exception as exc:
                     rep = PipelineReport(steps=[PipelineStepResult(title, False, str(exc))], errors=[str(exc)])
                 if self._persist:
+                    if not before_snap:
+                        before_snap = dict.fromkeys(_METRIC_LABELS)
+                        rep.warnings.append("未能采集任务开始时的库状态。")
                     try:
                         after_snap = capture_db_state_snapshot(snap_db, snap_hist)
                     except Exception:
+                        after_snap = dict.fromkeys(_METRIC_LABELS)
                         rep.warnings.append("未能采集任务结束时的库状态。")
                 self._finalize(
                     job_id,

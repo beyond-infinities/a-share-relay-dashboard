@@ -607,7 +607,7 @@ def test_starter_packs_contract_and_mocked_pipeline_execution(tmp_path: Path):
     assert p2.options.sync_concepts is True and p2.options.rebuild_waves is True and p2.options.wave_mode == "incremental"
     assert p3.options.eod_days == 20 and p3.options.history_mode == "full_market" and p3.options.history_years == 3
     assert p3.options.history_repair_gaps is True
-    assert p3.options.rebuild_waves is True and p3.options.wave_mode == "full" and p3.options.sync_5m is True
+    assert p3.options.rebuild_waves is True and p3.options.wave_mode == "full" and p3.options.sync_5m is False
 
     for p in (p1, p2, p3):
         assert p.options.history_mode in VALID_HISTORY_MODES

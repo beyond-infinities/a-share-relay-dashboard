@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import WorkbenchExtension from "./WorkbenchExtension";
 import { workspace, failure } from "../api/workspace";
 import { StockChartDialog } from "./StockChartDialog";
 import Chart from "./Chart";
@@ -67,6 +68,7 @@ export default function StrategyPage(){
     });
   }
   return <div className="tools">
+    <WorkbenchExtension/>
     {error && <div className="notice" role="alert">{error}{!data && <button onClick={()=>setRetry(n=>n+1)}>重试</button>}</div>}
     {(busy||message||(!data&&!error)) && <div className="notice" role="status">{busy||!data?"正在处理本地请求…":message}</div>}
     {data && model && <>

@@ -12,26 +12,44 @@ type Info = {
   direct:boolean; metrics:Record<string,number|string>; labels:Record<string,string>; kinds:Record<string,string>;
   cold:boolean; recommended:string; presets:Record<string,Options>;
   gap:{missing_dates:string[];needs_manual_backfill:boolean;suggested_backfill_days:number};
-  packs:{key:string;title:string;eta:string;includes:string[]}[];
+  estimates?:Record<string,string>;
+  packs:{key:string;title:string;eta:string;includes:string[];estimate?:string}[];
 };
 type Job = {
   id:string; title:string; started:string; status:"running"|"failed"|"completed"; seconds:number;
-  warnings:number; errors:number; partial?:boolean; delta:[string,string|number,string|number][];
-  steps:{stage:string; ok:boolean; skipped:boolean; dates:string[]; warnings:number;seconds:number}[];
+  warnings:number; errors:number; partial?:boolean; partial_write?:boolean; delta:[string,string|number,string|number][];
+  steps:{stage:string; ok:boolean; skipped:boolean; dates:string[]; warnings:number; seconds:number;
+    issue?:string; missing?:string[];transfer?:string}[];
+  unavailable?:string[];
 };
 type Snapshot = Job & {progress:number;stage:string;audit_failed:boolean};
 const statusText={running:"执行中",failed:"失败",completed:"已完成"};
+const issues:Record<string,string>={
+  history_busy:"历史库被其他进程占用，待占用结束后再续跑。",
+  history_blocked:"日线未完成，本步骤未执行。",
+  history_gap:"日线覆盖不足，请核对缺口后续跑。",
+  history_incomplete:"部分日线未取得，请核对数据源后续跑。",
+  source_unavailable:"行情连接持续中断，已停抓，恢复后可续跑。",
+  eod_incomplete:"部分盘后日期未保存。",
+  date_mismatch:"盘后来源返回了其他日期，已跳过对应日期。"
+};
+const resultText=(j:Job)=>j.partial_write?"未完成，部分数据已写入":statusText[j.status];
 const modes:Record<string,string>={smart_gap:"智能增量",today_tx:"仅当日全市场",recent_n_days:"近 N 天全市场",
   active_core:"核心活跃股",trades_only:"仅交割单个股",full_market:"全市场完整回溯",none:"跳过日线"};
 const fmt=(v:string|number)=>typeof v==="number"?v.toLocaleString():v||"—";
 const iso=(v:string)=>v.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
 
 function Details({job:j}:{job:Job}) {
-  const steps=j.steps.map(s=>s.stage+" · "+(!s.ok?"失败":s.skipped?"跳过":"完成")+" · "+s.seconds+" 秒 · "+s.warnings+" 条告警 "+s.dates.join("、"));
+  const steps=j.steps.map(s=>[
+    s.stage, s.skipped?"跳过":!s.ok?"失败":s.issue==="date_mismatch"?"有跳过":"完成",
+    s.seconds+" 秒", s.warnings+" 条告警", s.dates.length?"已更新 "+s.dates.map(iso).join("、"):"",
+    s.transfer, issues[s.issue||""], s.missing?.length?"待核 "+s.missing.map(iso).join("、"):""
+  ].filter(Boolean).join(" · "));
+  if(j.unavailable?.length)steps.push("未计算增减，库状态待核 · "+j.unavailable.join("、"));
   if(j.partial)steps.unshift("日志不完整，缺失信息待核。");
   const changes=j.delta.map(([label,before,after])=>label+" · "+fmt(before)+" → "+fmt(after));
   function download(md:boolean){
-    const content=md?["# "+j.title,j.id+" · "+j.started+" · "+statusText[j.status]+" · "+j.seconds+" 秒",
+    const content=md?["# "+j.title,j.id+" · "+j.started+" · "+resultText(j)+" · "+j.seconds+" 秒",
       j.warnings+" 条告警 · "+j.errors+" 项错误",...steps,...changes].join("\n\n"):JSON.stringify(j,null,2);
     const a=document.createElement("a");
     a.href=URL.createObjectURL(new Blob([content],{type:"text/plain;charset=utf-8"}));
@@ -64,7 +82,7 @@ function History({info,revision}:{info:Info;revision:number}){
     <select aria-label="记录条数" value={filters.limit} onChange={e=>set({...filters,limit:+e.target.value})}>
       {[20,50,100].map(n=><option key={n} value={n}>{n} 条</option>)}</select>
   </div></div>
-    {items?.length?items.map((j,i)=><details key={j.id||i}><summary>{j.started}　{j.title} · {statusText[j.status]} · {j.partial?"日志不完整":j.warnings+" 条告警"}</summary>
+    {items?.length?items.map((j,i)=><details key={j.id||i}><summary>{j.started}　{j.title} · {resultText(j)} · {j.partial?"日志不完整":j.warnings+" 条告警"}</summary>
       <Details job={j}/></details>):<div className="tool-body muted">{error||(items?"暂无匹配记录。":"正在读取…")}</div>}
   </section>;
 }
@@ -72,8 +90,7 @@ function History({info,revision}:{info:Info;revision:number}){
 function Custom({o,set}:{o:Options; set:(v:Options)=>void}){
   function toggle(k:keyof Options,title:string){
     return <label><span><input type="checkbox" checked={!!o[k]} onChange={e=>{
-      const patch=k==="rebuild_waves"&&!e.target.checked?{sync_5m:false}:{};
-      set({...o,...patch,[k]:e.target.checked});
+      set({...o,[k]:e.target.checked});
     }}/> {title}</span></label>;
   }
   function number(k:keyof Options,title:string,min:number,max:number,step=1){
@@ -90,7 +107,7 @@ function Custom({o,set}:{o:Options; set:(v:Options)=>void}){
       {["recent_n_days","active_core"].includes(o.history_mode)&&<label>回溯天数<select value={o.history_lookback_days}
         onChange={e=>set({...o,history_lookback_days:+e.target.value})}>{[5,7,15,30,60,90].map(n=><option key={n}>{n}</option>)}</select></label>}
       {["full_market","trades_only"].includes(o.history_mode)&&number("history_years","回溯年数",1,5)}
-      {["recent_n_days","full_market","trades_only","active_core"].includes(o.history_mode)&&toggle("history_repair_gaps","修复断档")}
+      {["recent_n_days","full_market","trades_only","active_core"].includes(o.history_mode)&&toggle("history_repair_gaps","强制重拉整个窗口（增加流量）")}
     </div>
     <div className="tool-fields">{toggle("sync_concepts","F10 概念")}
       {o.sync_concepts&&<>{number("concept_lookback_days","活跃回溯天数",5,180,5)}{toggle("concept_force","强制打标")}</>}</div>
@@ -99,7 +116,7 @@ function Custom({o,set}:{o:Options; set:(v:Options)=>void}){
         <label>方式<select value={o.wave_mode} onChange={e=>set({...o,wave_mode:e.target.value})}>
           <option value="incremental">增量</option><option value="full">全量</option></select></label>
         {o.wave_mode==="incremental"&&number("wave_incremental_days","波段天数",10,120,10)}
-        {toggle("sync_5m","剪枝 5 分钟")}{o.sync_5m&&number("days_5m","分时天数",10,180,10)}</>}</div>
+      </>}</div>
     {toggle("refresh_trades","刷新交割单归因")}
   </>;
 }
@@ -134,7 +151,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
   const locked=sending||latest===undefined||latest?.status==="running"||!!pollError;
   async function submit(key:string) {
     if(locked||!info)return;
-    const extra=key==="custom"?{options:o}:key==="minutes"?{days:n}:key==="day"?{date:day.replace(/-/g,"")}:{};
+    const extra=key==="custom"?{options:{...o,sync_5m:false}}:key==="minutes"?{days:n}:key==="day"?{date:day.replace(/-/g,"")}:{};
     busy(true);fail("");say("");
     try{
       const r=await workspace<{job:string}>("sync-launch",{task:key,direct:network(info.direct),...extra});
@@ -149,10 +166,10 @@ export default function SyncPage({selected=""}:{selected?:string}){
       {(error||pollError)&&<div className="notice" role="alert">{error||pollError}</div>}
       {message&&<div className="notice" role="status">{message}</div>}
       <div className="tool-body">
-        {latest?<><div className="tool-row"><strong>{latest.title} · {statusText[latest.status]}</strong>
+        {latest?<><div className="tool-row"><strong>{latest.title} · {resultText(latest)}</strong>
           {latest.started} · {latest.id}</div>
           {latest.status==="running"?<div className="tool-row"><progress value={latest.progress} max="100"/>
-            {latest.stage} · {latest.progress}%</div>:<details><summary>本次结果 · {latest.errors} 项错误 · {latest.warnings} 条告警</summary>
+            {latest.stage} · {latest.progress}%</div>:<details key={latest.id} open={latest.status==="failed"}><summary>本次结果 · {latest.errors} 项错误 · {latest.warnings} 条告警</summary>
             <Details job={latest}/></details>}
           {latest.audit_failed&&<div role="alert">任务日志保存失败，请核对实际库状态。</div>}</>:
           latest===null?"本服务暂无运行记录。":"正在检查任务…"}
@@ -162,7 +179,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
       <section className="panel"><div className="panel-head"><h2>数据覆盖</h2><span>本机双库</span></div>
         <div className="tool-body"><div className="tool-chips">
           {Object.entries({eod_days:"盘后天数",eod_max_date:"最新盘后",daily_bars_bulk_days:"批量日线天数",
-            daily_bars_max_date:"最新日线",rebuilt_emotion_days:"情绪天数",f10_stocks:"F10 个股",
+            daily_bars_max_date:"最新日线",rebuilt_emotion_days:"情绪天数",rebuilt_emotion_max_date:"最新情绪",f10_stocks:"F10 个股",
             active_concepts:"有效概念",theme_waves_count:"波段",bars_5m_pairs:"5 分钟缓存",
             index_max_date:"最新指数",round_trips_count:"交易回合"}).map(([k,label])=><span key={k}>{label} {fmt(m[k])}</span>)}
         </div>
@@ -173,6 +190,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
           <div className="tool-body packs">{info.packs.map(p=><div key={p.key}>
             <h3>{p.title} {p.key===info.recommended&&"· 推荐"}</h3>
             {p.includes.map(v=><p className="muted" key={v}>{v}</p>)}
+            {p.estimate&&<p className="muted">{p.estimate}</p>}
             <button disabled={locked} onClick={()=>submit(p.key)}>启动 · 约 {p.eta}</button>
           </div>)}</div></details>
       </section>
@@ -182,8 +200,14 @@ export default function SyncPage({selected=""}:{selected?:string}){
             <label>同步方案<select value={task} onChange={e=>{choose(e.target.value);edit(info.presets[e.target.value]||o)}}>
               {["daily","evening","deep","custom"].map(k=><option value={k} key={k}>{info.labels[k]}</option>)}</select></label>
             {task==="custom"?<Custom o={o} set={edit}/>:<div className="muted">
-              {task==="daily"?"建议 15:35 后。智能补日线，跳过波段与分钟线。":task==="evening"?"建议 17:30 后。近 30 天回溯并重算波段。":"全市场 3 年日线、全量情绪、波段和近 90 天剪枝分钟线，耗时较长。"}
+              {task==="daily"?"建议 15:35 后。智能补日线，跳过波段。":task==="evening"?"建议 17:30 后。近 30 天回溯并重算波段。":"全市场 3 年日线、全量情绪与波段，耗时较长。"}
               同步 {o.eod_days} 日盘后池、近 {o.concept_lookback_days} 天 F10 并刷新归因。</div>}
+            {["full_market","recent_n_days"].includes(o.history_mode)?
+              <div className="muted">{info.estimates?.[o.history_mode==="full_market"?250*o.history_years:o.history_lookback_days]}
+                {!o.history_repair_gaps&&" 默认只拉缺失或残缺的日线。"}</div>:
+              ["smart_gap","active_core","trades_only"].includes(o.history_mode)&&
+                <div className="muted">按缺口或选股范围请求，标的数未确定，流量待核。</div>}
+            <div className="muted">批量同步已暂停下载 5 分钟线，已有缓存仍可用。</div>
             <button className="primary" disabled={locked||!(o.sync_eod||o.history_mode!=="none"||o.sync_concepts||o.rebuild_waves||o.refresh_trades)}>启动同步</button>
           </form>
         </section>

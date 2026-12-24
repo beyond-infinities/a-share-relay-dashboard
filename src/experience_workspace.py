@@ -68,15 +68,19 @@ def _preview(conn, rows, args):
 
 
 class Workspace:
-    reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current", "handbook"}
+    reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current", "handbook", "calendar"}
     posts = {"correction-read", "correction-save", "theme-preview", "theme-save", "theme-delete", "trade-add", "trade-import", "trade-delete",
              "trade-tags", "trade-clear", "trade-filter", "trade-chart", "trade-review", "trade-position", "trade-position-evidence",
+             "trade-defense", "trade-defense-save",
+             "calendar-save", "calendar-fed",
              "strategy-backtest", "strategy-probe", "strategy-save", "strategy-send",
              "sync-launch", "sync-history", "usage", "usage-view", "usage-clear"}
     writes = posts - {"correction-read", "trade-chart", "trade-review", "trade-filter", "trade-position", "trade-position-evidence",
-                      "theme-preview", "sync-history", "usage"}
+                      "theme-preview", "sync-history", "usage", "trade-defense", "calendar-fed"}
 
     def __init__(self, market: Path, history: Path, config: LocalConfig):
+        # Local launchers may register actions on their instance only.
+        self.reads, self.posts, self.writes = set(self.reads), set(self.posts), set(self.writes)
         self.market, self.history = market.resolve(), history.resolve()
         self.config = config
         self._startup = load_local_config()
@@ -105,6 +109,9 @@ class Workspace:
     def request(self, action, args):
         require(isinstance(args, dict))
         require(action in self.reads | self.posts)
+        if action in ("calendar", "calendar-save", "calendar-fed"):
+            from src.event_calendar import calendar
+            return dict(schema_version=1, kind=action, data=calendar(self, action, args))
         if action == "handbook":
             from src.experience_handbook import read_handbook
             require(not args)
@@ -119,6 +126,9 @@ class Workspace:
         elif action.startswith("strateg"):
             from src.experience_strategy import strategy
             result = strategy(self, action, args)
+        elif action in ("trade-defense", "trade-defense-save"):
+            from src.trade_defense import defense
+            return dict(schema_version=1, kind=action, data=defense(self, args, save=action.endswith("-save")))
         elif action == "trade-position-evidence":
             from src.position_evidence import read_evidence
             result = read_evidence(args)

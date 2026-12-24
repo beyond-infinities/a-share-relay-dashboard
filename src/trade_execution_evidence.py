@@ -55,6 +55,11 @@ def _execution(row):
 
 def build_execution_evidence(executions: pd.DataFrame, trips: pd.DataFrame, trip_id: int) -> dict:
     """Expose only FIFO members when the entire stock's saved trips still agree."""
+    return matched_execution_rows(executions, trips, trip_id, [])
+
+
+def matched_execution_rows(executions, trips, trip_id, member_ids):
+    """Keep internal identifiers separate from the public evidence rows."""
     unknown = {"state": "unknown", "rows": []}
     if not isinstance(trip_id, Integral) or isinstance(trip_id, bool) or trip_id <= 0:
         return unknown
@@ -96,6 +101,7 @@ def build_execution_evidence(executions: pd.DataFrame, trips: pd.DataFrame, trip
                 if matched < row["quantity"]:
                     state = "partial"
             rows.append(dict(row, matchedQuantity=matched))
+        member_ids.extend(ids)
         return {"state": state, "rows": rows}
     except (KeyError, TypeError, ValueError, OverflowError):
         return unknown

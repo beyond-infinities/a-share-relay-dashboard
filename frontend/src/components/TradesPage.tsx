@@ -5,6 +5,7 @@ import Chart from "./Chart";
 import StockChart, { type TradePoint } from "./StockChart";
 import { TradeEntry, Executions, type Execution, type Write } from "./TradeEditor";
 import TripEvidence from "./TripEvidence";
+import TradeDefense from "./TradeDefense";
 import { PositionReview } from "./PositionReview";
 
 type Trip = { id: number; code: string; name: string; tags: string[]; status: string; entry_date: string; exit_date: string;
@@ -44,6 +45,7 @@ function Review({trip, revision, write, busy}:{trip:Trip;revision:string;write:W
     <div className="panel-head"><h2>{trip.name} {trip.code} · 回合复盘</h2><small>{trip.entry_date} — {trip.exit_date || "持仓中"}</small></div>
     <div className="tool-body">
       <TripEvidence id={trip.id} code={trip.code} revision={revision} />
+      <TradeDefense id={trip.id} revision={revision} />
       {chart?.bars.length ? <>
         <small>前复权买卖点 · 同股全部成交（含其他回合） · B 买入 / S 卖出 · 日线截至 {chart.bars[chart.bars.length-1].trade_date}{" "}
           {chart.truncated && "仅展示连续复权区间。"}{chart.missing > 0 && chart.missing + " 笔缺同日日线，未标点。"}</small>
