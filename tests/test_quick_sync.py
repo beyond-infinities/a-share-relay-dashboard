@@ -177,7 +177,14 @@ def test_skipped_eod_and_wrong_day_cannot_be_reported_as_success(cfg, offline, c
     assert result["steps"][0]["metrics"]["target_eod"]["snapshot"] == (existing == DAY)
     if existing != DAY:
         assert {"daily_summary", "daily_bars", "benchmarks", "concept_daily"} <= set(result["missing"])
-    offline["sync.fetch_day_pools"].assert_called_once_with(DAY, bypass_proxy=False)
+    call = offline["sync.fetch_day_pools"]
+    call.assert_called_once()
+    assert call.call_args.args == (DAY,) and call.call_args.kwargs["bypass_proxy"] is False
+    backfill = call.call_args.kwargs.get("backfill")
+    if existing == DAY:
+        assert backfill is None
+    else:
+        assert backfill.day == DAY and backfill.history == cfg.history_db_path
 
 
 @pytest.mark.parametrize("calendar", [[OTHER], RuntimeError("private")])
@@ -203,7 +210,8 @@ def test_wrong_quote_date_never_fills_the_target(cfg, offline, capsys):
         assert conn.execute("SELECT trade_date FROM daily_bars").fetchall() == [("20241209",)]
 
 
-@pytest.mark.parametrize("case", ["expired", "no_qdate", "timeout", "wrong_qdate", "bad_zb", "empty_dt"])
+@pytest.mark.parametrize("case", ["expired", "no_qdate", "timeout", "wrong_qdate", "bad_zb", "empty_dt",
+                                  "nonempty_dt_failure", "unobserved_dt_failure"])
 def test_pool_verification_before_forced_replacement(cfg, offline, capsys, monkeypatch, case):
     _seed(cfg)
     with get_connection(cfg.market_db_path) as conn:
@@ -218,7 +226,7 @@ def test_pool_verification_before_forced_replacement(cfg, offline, capsys, monke
         data.pop("qdate")
     response.json.return_value = {"data": data}
     get = Mock(return_value=response, side_effect=TimeoutError() if case == "timeout" else None)
-    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("requests.Session.get", get)
     monkeypatch.setattr(fetcher, "time", Mock())
     api = Mock()
     monkeypatch.setattr(fetcher, "ak", api)
@@ -230,8 +238,16 @@ def test_pool_verification_before_forced_replacement(cfg, offline, capsys, monke
         api.stock_zt_pool_dtgc_em.side_effect = ValueError("过期")
     if case == "bad_zb":
         api.stock_zt_pool_zbgc_em.side_effect = TypeError("NoneType")
-    if case == "empty_dt":
+    if case in ("empty_dt", "nonempty_dt_failure", "unobserved_dt_failure"):
         api.stock_zt_pool_dtgc_em.side_effect = TypeError("NoneType")
+
+        def observe_dt(fn, *, observe, **kw):
+            if fn is api.stock_zt_pool_dtgc_em and case != "unobserved_dt_failure":
+                data = None if case == "empty_dt" else {"tc": 1, "qdate": DAY, "pool": [{"c": "600001"}]}
+                observe({"rc": 0, "data": data})
+            return fn()
+
+        monkeypatch.setattr(fetcher, "read_ak", observe_dt)
     code, result = _invoke(capsys)
     metrics = result["steps"][0]["metrics"]
     if case == "empty_dt":

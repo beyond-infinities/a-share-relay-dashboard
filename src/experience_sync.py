@@ -11,12 +11,11 @@ from src.data_readiness import evaluate_data_readiness, get_starter_pack, get_st
 from src.experience_workspace import require
 from src.history_sync import rebuild_historical_emotion
 from src.job_logger import JOB_TYPE_LABELS, _METRIC_LABELS, checked_delta
-from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, VALID_HISTORY_MODES, quick_sync_options
+from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, VALID_HISTORY_MODES, quick_sync_options, run_single_day_refresh
 from src.review_report import _valid_date
 from src.storage.duckdb_core import is_history_busy
-from src.sync import sync_trade_dates
 from src.sync_jobs import _lock_stores
-from src.sync_meter import estimate_label, history_estimate, transfer_label
+from src.sync_meter import download_label, estimate_label, history_estimate, transfer_label
 from src.trade_analytics import refresh_trade_round_trips
 
 NAMES = dict(daily="每日盘后快同步", evening="晚间近 30 天回溯", deep="深度回溯 · 3 年底座", custom="自定义流水线",
@@ -65,23 +64,8 @@ def _maintain(api, key, date, direct, cb):
     cb(NAMES[key], 0.3, "")
     warnings, metrics, ok = [], {}, True
     if key == "day":
-        result = sync_trade_dates([date], db_path=api.market, force=True, bypass_proxy=direct, refresh_trades=False)
-        ok = date in result.synced_dates
-        warnings = list(result.warnings)
-        metrics["synced_dates"] = list(result.synced_dates)
-        summary = f"已刷新 {date}" if ok else "目标日未更新"
-        report = PipelineReport([PipelineStepResult("1. 盘后行情", ok, summary, warnings, metrics)], warnings,
-                                [] if ok else [summary])
-        if ok:
-            try:
-                count = refresh_trade_round_trips(db_path=api.market, history_db_path=api.history)
-                step = PipelineStepResult(NAMES["attribution"], True, f"刷新 {count} 笔交易回合")
-            except Exception:
-                step = PipelineStepResult(NAMES["attribution"], False, "归因未完成")
-                report.errors.append(step.summary)
-            report.steps.append(step)
-        return report
-    elif key == "emotion":
+        return run_single_day_refresh(date, db_path=api.market, history_db_path=api.history, bypass_proxy=direct)
+    if key == "emotion":
         count = rebuild_historical_emotion(db_path=api.history)
         ok = count > 0
         summary = f"重算 {count} 个交易日"
@@ -141,7 +125,7 @@ def _stage(stage):
     match = re.match(r"([1-5])\.", str(stage))
     if match:
         return STAGES[int(match[1]) - 1]
-    return stage if stage in NAMES.values() else "任务步骤"
+    return stage if stage in NAMES.values() or stage == "交易日历" else "任务步骤"
 
 
 def _step_issue(step, metrics):
@@ -206,6 +190,7 @@ def _job(record):
     # A failed after-snapshot can produce zero counts. Never label a drop as a write.
     has_writes |= any(type(a) is int and type(b) is int and 0 <= a < b for _, a, b in delta)
     return dict(id=_text(record["job_id"], r"[a-f0-9]{8,32}"), title=title, steps=steps, delta=delta,
+                download=download_label(step.get("metrics") for step in record["steps"]),
                 partial_write=record["status"] == "failed" and has_writes, unavailable=unavailable,
                 started=_text(record["started_at"], r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),
                 status=_text(record["status"], "failed|completed|running"), seconds=float(record["elapsed_sec"]),

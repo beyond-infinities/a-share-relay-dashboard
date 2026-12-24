@@ -251,6 +251,7 @@ Phase cutoffs:
 | `v1.16.0-dev` | 2026-12-20 | 标准工作台可独立构建。服务与静态资源按实例绑定，不从请求加载本地模块。 | `scripts/experience_frontend.py`, `WorkbenchExtension.tsx`, `tests/test_workbench_extension.py` |
 | `v1.16.0-dev` | 2026-12-20 | 完成事件仅限本机服务实例。未配置时不执行额外步骤。 | `src/sync_jobs.py`, `tests/test_workspace_sync_event.py` |
 | `v1.16.0-dev` | 2026-12-24 | 全市场日线逐股补缺，断线限次恢复，缺证指标显示待核。修复命令行失败状态与回溯汇总。 | `src/daily_coverage.py`, `src/history_sync.py`, `src/sync_meter.py`, `src/job_logger.py`, `tests/test_sync_integrity.py` |
+| `v1.16.0-dev` | 2026-12-24 | 历史盘后池补缺验证明细、交易日和独立来源。按阶段计量下载，单列无法核实的解码量。 | `src/historical_pools.py`, `src/fetcher.py`, `src/sync_meter.py`, `src/common/http_client.py`, `src/pipeline.py` |
 | `v1.16.0-dev` | 2026-12-23 | 协调跨进程历史库访问，日线失败暂停依赖步骤，批量同步暂停下载 5 分钟线。 | `src/storage/store_locks.py`, `src/history_sync.py`, `src/pipeline.py`, `SyncPage.tsx`, `tests/test_sync_recovery.py` |
 | `v1.16.0-dev` | 2026-12-20 | 事件日历按本机关键词提示关联方向，手动读取美联储会议和公告。 | `src/event_calendar.py`, `src/fed_events.py`, `EventCalendar.tsx` |
 | `v1.16.0-dev` | 2026-12-20 | 本机复盘会话可按交易日和股票接续答辩，主动核对守则出处、案例和失效条件。 | `src/trade_coach.py`, `tests/test_trade_coach.py`, `relay-discussion` |

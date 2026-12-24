@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import datetime, timedelta
 import time
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from typing import Callable
 import akshare as ak
 import pandas as pd
 
-from src.common.http_client import DEFAULT_BROWSER_HEADERS, http_session
+from src.common.http_client import DEFAULT_BROWSER_HEADERS, http_session, request_failure
 from src.common.stock_codes import to_em_secucode as _to_em_secucode
 from src.config import get_default_bypass_proxy
 from src.fetcher import _proxy_context
@@ -443,7 +444,8 @@ def _fetch_one_stock_f10_concepts(code: str, bypass_proxy: bool = True) -> tuple
             try:
                 resp = sess.get(url, params={"code": em_code}, timeout=10)
                 if resp.status_code != 200:
-                    raise RuntimeError(f"HTTP {resp.status_code}")
+                    resp.raise_for_status()
+                    raise RuntimeError("F10 回执异常")
                 payload = resp.json()
                 boards: list[tuple[str, str]] = []
                 for item in payload.get("ssbk") or []:
@@ -459,7 +461,7 @@ def _fetch_one_stock_f10_concepts(code: str, bypass_proxy: bool = True) -> tuple
             except Exception as exc:
                 last_err = exc
                 time.sleep(0.5 * (attempt + 1))
-    return str(code).zfill(6), [], f"{em_code}: {last_err}"
+    return str(code).zfill(6), [], f"{em_code}: {request_failure(last_err)}"
 
 
 def sync_f10_incremental_concepts(
@@ -504,7 +506,7 @@ def sync_f10_incremental_concepts(
     done_cnt = 0
     if pending:
         with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
-            futs = {pool.submit(_fetch_one_stock_f10_concepts, c, bypass_proxy): c for c in pending}
+            futs = {pool.submit(copy_context().run, _fetch_one_stock_f10_concepts, c, bypass_proxy): c for c in pending}
             for fut in as_completed(futs):
                 code, boards, err = fut.result()
                 done_cnt += 1

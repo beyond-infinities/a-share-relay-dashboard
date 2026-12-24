@@ -439,7 +439,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | `SyncResult` | `src/sync.py` | `synced_dates`, `skipped_dates`, `warnings`, `failed_dates`（抓取或保存前检查失败的日期，属于跳过日期的子集。已有记录的正常跳过不在此列） |
 | `HistorySyncReport` | `src/history_sync.py` | `total_stocks`, `synced_stocks`, `skipped_stocks`, `bars_written`, `rebuilt_days`, `errors`, `missing_dates`（全市场逐日缺口），`fetched_rows`, `overlap_rows`, `stopped_early` |
 | `DailyWindow` | `src/daily_coverage.py` | `days` 是有序开市日，`starts` 为末日名单内每只股票的应核起日。 |
-| `HistoryTraffic` | `src/sync_meter.py` | 日线阶段的 `received`、`sent`、`requests`、`connections`、`timeouts`、`measured`、`incomplete`，仅保存数值和计量状态。 |
+| `HistoryTraffic` | `src/sync_meter.py` | 阶段内的 BaoStock `received`、`sent`、`requests`、`connections`、`timeouts`、`measured`、`incomplete` 和 HTTP 计数器 `http`。仅持久化数值和计量状态。 |
 | `DailyBarsGapStatus` | `src/history_sync.py` | `target_date`, `duckdb_max_date`, `bulk_max_date`, `gap_trading_days`, `missing_dates`, `stock_meta_count`, `daily_bar_stock_count`, `latest_day_coverage`, `today_covered`, `needs_manual_backfill`, `suggested_backfill_days`, `strategy_tier`（离线优先日K断档诊断） |
 | `DailyTxSyncReport` | `src/history_sync.py` | `target_date`, `quote_date`, `skipped_reason`, `total_universe`, `fetched_quotes`, `active_written`, `suspended_written`, `bars_written`, `checkpoints_advanced`, `checkpoints_held_due_to_gap`, `meta_bootstrapped`, `rebuilt_days`, `errors`。`failed` 对批次错误、空快照及非盘中跳过返回真。 |
 | `SmartGapSyncReport` | `src/history_sync.py` | `target_date`, `strategy_tier`, `gap_before`, `gap_after`, `missing_dates_before`, `missing_dates_after`, `tx_bars_written`, `bs_active_stocks_synced`, `bs_bars_written`, `rebuilt_days`, `needs_manual_backfill`, `suggested_backfill_days`, `warnings`, `errors`, `stopped_early` |
@@ -475,7 +475,8 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | 用途 | 接口 / 端点 | 消费模块 | 限流与防御约束 |
 | :--- | :--- | :--- | :--- |
 | 交易日历 | `ak.calendar_trade_date_hist_sina()` | `src/fetcher.py` | 需截断 `d <= today` 且 `09:30` 前不含当日 |
-| 涨停/昨涨/炸板/跌停池 | `ak.stock_zt_pool*_em(date)` (东财 `push2ex`) | `src/fetcher.py` | `_verify_eastmoney_qdate()` 要求明确同日。日期缺失、错日、校验异常、子池失败或超出 `zb`/`dt` 近 30 天查询窗口的 `ValueError` 均令 `fetch_day_pools` 第三项为真，整日跳过保存。仅跌停池启用 `allow_empty_dt=True` 兼容合法空池的 `NoneType` 异常。 |
+| 涨停/昨涨/炸板/跌停池 | `ak.stock_zt_pool*_em(date)` (东财 `push2ex`) | `src/fetcher.py` | `_verify_eastmoney_qdate()` 要求明确同日，另核明细日期、总数和唯一代码。校验异常、子池失败、超出炸板和跌停池近 30 天窗口均跳过整日。常规同日跌停池仅在成功回执明确返回空池或显式空数据时兼容解析器的空值异常。非空明细解析失败仍拦截写入。历史缺日仅允许按下述独立证据恢复。 |
+| 北交所不复权日线佐证 | 腾讯 `proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get` | `src/historical_pools.py` | 仅为缺少本地日线的北交所池内代码串行读取 `day`，限目标日前后各 30 个自然日且不晚于查询日。要求同代码、唯一日期、正收盘和正成交量。不采用前复权价格，不推断停牌，不回写日线。 |
 | 大盘与 4 条监管基准指数 | 主源 `ak.index_zh_daily_tx` / 兜底 `ak.index_zh_daily_sina` | `src/fetcher.py`, `src/anomaly_monitor.py` | 禁用 `push2his`；对标 `sh000002`/`sz399107`/`sz399102`/`sh000688` |
 | 历史日线 / 前复权 / 5m 线 | Baostock `query_history_k_data_plus` (`adjustflag='3'/'2'`, `frequency='d'/'5'`) | `src/history_sync.py`, `src/theme_engine.py`, `src/anomaly_monitor.py`, `src/kline_engine.py` | 通过 `baostock_session` 仅对 SDK 连接设置 15 至 20 秒超时，保持进程默认值不变，退出时注销并关闭连接。 |
 | 盘后复盘按需 1 分钟线 | 新浪 `quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData`，`scale=1` | `src/review_intraday.py` | 近期滚动窗口，按目标日过滤。仅传行情代码和行情参数，独立 Session 遵循代理配置，有限超时。详见 [§3.4](#review-intraday)。 |
@@ -516,7 +517,10 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 - `upsert_daily_bars(..., *, checkpoints=None)` 随日线在同一事务中提交断点。断点只推进到实际返回日。`sync_baostock_history(..., requested_dates=None)` 在全市场模式用 BaoStock 逐自然日历核交易日，与窗口内盘后请求日期交叉核对。取末个交易日沪深股票名单，左端无历史记录的股票另查上市日。边界为末日仍在名单内的股票，无法证明此前退市股票的历史覆盖。日历、行业或名单分页失败、未确认尾页或日期冲突即停止。网络类失败从第一页重读一次，重登失败或连续三只股票读失败时停止。已完成批次保留。
 - `src.daily_coverage.DailyWindow` 将窗口内交易日和各股上市区间与本地日线逐项比对。停牌按显式交易状态保留，正常交易要求开高低收、成交量和成交额有效。普通全市场续跑仅拉取相邻的缺口，按已缓存前后行接续连板。勾选 `history_repair_gaps` 会强制重拉，缺行时不能用旧行证明成功。复核后才从窗口首日恢复市场与行业汇总。活跃股和成交股仍按限定股票的断点处理。
 - `load_daily_bars_coverage_summary(..., as_of=None)` 和就绪检查先按截止日过滤再截取近期日期。批量覆盖门槛仅用于快速诊断。情绪最新日 `rebuilt_emotion_max_date` 取自 `hist_market_daily`。仅显式维护 `rebuild_historical_emotion(..., reconcile_from=YYYYMMDD)` 会从指定日期至库尾校正四个判板派生字段，与两份汇总同事务提交。增量范围必须覆盖修复起日。普通重算仍沿用已有标记。
-- 历史日线阶段 `metrics.traffic` 可选，包含 BaoStock 套接字实际 `received_bytes`、`sent_bytes`、`request_count`、`connections`、`timeouts` 和 `partial_measurement`。只计该阶段应用层字节，不含网络协议开销及其他行情源。按十进制 MB 展示。预估用无缓存股票数、日数、每行 40 至 160 字节与请求和目录开销，年窗口按每年 250 日估算。预估不作为硬上限。
+- `sync_trade_dates`、`sync_latest_n_days` 可指定 `history_db_path`。只为默认行情库自动配对默认历史库。指定日上证收盘有效、历史库存在且本地缺少快照时，`fetch_day_pools(..., backfill=HistoricalPools(...))` 可核对近 30 个自然日内的已过日期。仅当探针和四池的 `qdate` 都是上海查询当日才进入这一例外。四池非空、`tc` 与去重明细及解析结果一致，所有代码和价格须在邻近日线中逐池唯一匹配目标日。前一日以本次上证日线中目标日前一条的日期（`fetch_index_series` 的 `previous_trade_date`）为准，缺失或与本地日线前一日不符时拒绝补录。有前一交易日涨停名单时核对昨日池衔接，只有明确停牌能解释缺席。独立盘后页的发布日期、链接、完整涨停名单及交易股名称、首封时间必须吻合。停牌股保留原池记录且当日归因留空。证据不足时第三返回值为真，不写库。复核通过带提示写入，`save_day_snapshot(..., missing_only=True)` 在同一 SQLite 写事务内检查摘要、四池、晋级和归因，遇到既有行返回 `False` 并保留原状。正常保存返回 `True`，既有同日强刷规则和笔记保护不变。
+- 显式配对双库时，自动归因沿用同一历史库。独立工作台与 Streamlit 的单日刷新共用 `src.pipeline.run_single_day_refresh(day, *, bypass_proxy, db_path, history_db_path)`，先保存目标日成功或失败及本阶段流量。行情成功后单列本地归因，归因失败保留已保存日期，整次任务报告未完成。
+- 盘后、日线、F10 及单日刷新按阶段独立计量。`metrics.traffic` 保留 BaoStock 套接字 `received_bytes`、`sent_bytes`、`request_count`、`connections`、`timeouts` 和 `partial_measurement`。可选 `metrics.http_traffic` 包含 `received_bytes`、`decoded_fallback_bytes`、`request_count`、`failures` 和 `partial_measurement`。HTTP 记录解压前的响应体，重定向、重试与错误响应逐次计数，不含 HTTP 头、分块边界、TLS 等开销。无法确认压缩大小时单列解码量，不计入下载合计。中断或无法观察时标记部分计量。按字节或十进制 MB 展示。启动前估算仍仅包含无缓存 BaoStock 日线及目录，每行 40 至 160 字节，年窗口按每年 250 日估算，估算不作上限。
+- `src.common.ak_http.read_ak` 为日历、四池和指数的 AKShare 读取函数绑定独立会话，沿用代理开关，不改共享模块和进程环境。失败回执只保留受控原因或 HTTP 状态码，不记录请求网址与查询参数。F10 各工作线程共享本阶段计数器。`db_delta.step_metrics` 和快同步命令的可选 `downloads` 逐阶段合并两类计数，工作台任务投影的 `download` 只合计已计量的接收量，`transfer` 显示各阶段分项。日历预检开销归入盘后阶段，预检失败时只在有计量的任务日志保留日历步骤，命令仍返回空业务步骤。旧日志缺字段不补零。
 - 库状态只读采集。读取失败或库表不存在时对应指标为 `None`。新日志 `db_delta.verified_changes=true` 仅对两侧可核指标计算变化，`unavailable` 记录其余指标。旧日志的零值跳变无法确认时展示待核，保留原始日志。强制盘后刷新缺目标日、非强制刷新有失败日期及日线部分失败时，任务保留已完成证据并报告未完成。
 - 智能补缺在目标日覆盖核对通过且拉取无错误时才重算。活跃股已有写入也不能抵消目标日缺口或快照批次失败。需要重算且日线已达到覆盖门槛时，先核对目标日可交易日线成交额与市场、行业汇总。汇总缺失或金额不符时仅向快照源请求名单中尚缺的股票，已齐时直接恢复汇总，复查通过才可接续。历史长断档仍按原口径提示另行补齐，盘中跳过沿用原保护。
 - 腾讯快照只统计去重后的请求内股票。低于批量门槛时拒写，达到门槛但有明确批次错误时保留有效日线、暂停重算。`src.history_sync` 命令行在日线未完成时返回非零，不执行后续自动归因。盘中保护仍为正常跳过。
@@ -587,6 +591,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-24 | 历史四池与下载计量 | 历史缺日增加独立核验和事务保护。同步阶段保留 HTTP 与 BaoStock 计数，区分已计下载、未计解码量和部分计量。 |
 | `v1.16.0-dev` | 2026-12-24 | 同步完整性 | 新增 `DailyWindow`、`HistoryTraffic`、盘后失败日期、日线停止状态、不可核指标和显式判板修复。命令行失败不再执行自动归因。 |
 | `v1.16.0-dev` | 2026-12-23 | 同步恢复 | 历史库跨进程协调、日线与断点同事务、依赖步骤暂停、脱敏缺口和失败原因。5 分钟线改由独立维护手动发起。 |
 | `v1.16.0-dev` | 2026-12-20 | 工程协作 | 验证计划、选测复用证明与新旧回执兼容。完整验证增加发布强制开关。 |

@@ -3,11 +3,35 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from threading import Lock
 import math
 import socket
 import sys
 from types import SimpleNamespace
+
+
+class HttpTraffic:
+    """Request counts and response body bytes only. Shared by this stage's F10 workers."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self.received = self.decoded = self.requests = self.failures = 0
+        self.partial = False
+
+    def record(self, received, decoded, failed, partial):
+        with self._lock:
+            self.requests += 1
+            self.received += received
+            self.decoded += decoded
+            self.failures += int(failed)
+            self.partial |= partial
+
+    def metrics(self):
+        if not self.requests:
+            return {}
+        return dict(received_bytes=self.received, decoded_fallback_bytes=self.decoded,
+                    request_count=self.requests, failures=self.failures, partial_measurement=self.partial)
 
 
 @dataclass
@@ -19,9 +43,10 @@ class HistoryTraffic:
     timeouts: int = 0
     measured: bool = False
     incomplete: bool = False
+    http: HttpTraffic = field(default_factory=HttpTraffic, repr=False, compare=False)
 
     def metrics(self) -> dict:
-        if not self.measured:
+        if not self.measured and not self.incomplete:
             return {}
         return dict(received_bytes=self.received, sent_bytes=self.sent, request_count=self.requests,
                     connections=self.connections, timeouts=self.timeouts, partial_measurement=self.incomplete)
@@ -40,13 +65,96 @@ def measure_history():
         _current.reset(token)
 
 
+def active_http_meter() -> HttpTraffic | None:
+    current = _current.get()
+    return current.http if current else None
+
+
+@contextmanager
+def measure_stages():
+    """Include setup requests in the next stage. Reset only after its workers have joined."""
+    def take():
+        stats = _current.get()
+        _current.set(HistoryTraffic())
+        result = {}
+        if sdk := stats.metrics():
+            result["traffic"] = sdk
+        if http := stats.http.metrics():
+            result["http_traffic"] = http
+        return result
+
+    with measure_history():
+        yield take
+
+
+def _counter(value):
+    return type(value) is int and 0 <= value < 2**63
+
+
+_FIELDS = {
+    "traffic": ("received_bytes", "sent_bytes", "request_count", "connections", "timeouts"),
+    "http_traffic": ("received_bytes", "decoded_fallback_bytes", "request_count", "failures"),
+}
+
+
+def aggregate_traffic(steps) -> dict:
+    """Only sum validated fields from step metrics. Never trust free text in old logs."""
+    totals = {}
+    incomplete = False
+    for metrics in steps:
+        if not isinstance(metrics, dict):
+            incomplete = True
+            continue
+        for key, fields in _FIELDS.items():
+            if key not in metrics:
+                continue
+            counters = metrics[key]
+            total = totals.get(key, dict.fromkeys(fields, 0))
+            if (not isinstance(counters, dict) or not all(_counter(counters.get(f)) for f in fields)
+                    or not all(_counter(total[f] + counters[f]) for f in fields)
+                    or type(counters.get("partial_measurement", False)) is not bool):
+                incomplete = True
+                continue
+            totals[key] = total
+            for f in fields:
+                total[f] += counters[f]
+            total["partial_measurement"] = (total.get("partial_measurement", False)
+                                            or counters.get("partial_measurement", False)
+                                            or (key == "http_traffic" and counters["decoded_fallback_bytes"] > 0))
+    if incomplete:
+        for total in totals.values():
+            total["partial_measurement"] = True
+    return totals
+
+
+def _volume(size):
+    return f"{size:,} B" if size < 1000 else f"{size / 1e6:.3f} MB"
+
+
+def download_label(steps) -> str:
+    totals = aggregate_traffic(steps)
+    if not totals:
+        return ""
+    received = sum(row["received_bytes"] for row in totals.values())
+    fallback = totals.get("http_traffic", {}).get("decoded_fallback_bytes", 0)
+    partial = any(row["partial_measurement"] for row in totals.values())
+    label = f"已计下载 {_volume(received)}" if received or not partial else "下载量待核"
+    if partial:
+        label += "（部分计量）"
+    if fallback:
+        label += f"，另有解码后 {_volume(fallback)} 未计入"
+    return label
+
+
 class _DailySocket(socket.socket):
     def _abort(self, exc: OSError):
         # The SDK otherwise tries to send logout on a socket with a pending
         # or truncated reply, potentially waiting a second timeout.
         self.close()
-        if isinstance(exc, TimeoutError) and (stats := _current.get()):
-            stats.timeouts += 1
+        if stats := _current.get():
+            if isinstance(exc, TimeoutError):
+                stats.timeouts += 1
+            stats.incomplete = True
 
     def connect(self, address):
         if stats := _current.get():
@@ -84,6 +192,8 @@ class _DailySocket(socket.socket):
             raise
         if not data:
             # Older SDKs otherwise keep looping on recv() after peer EOF.
+            if stats:
+                stats.incomplete = True
             self.close()
             raise ConnectionResetError("BaoStock 连接已关闭")
         if stats:
@@ -143,15 +253,25 @@ def history_estimate(stocks: int, mode: str, days: int, years: int) -> str:
 
 def transfer_label(metrics: dict) -> str:
     """Use only validated counters, including when projecting untrusted old logs."""
-    traffic = metrics.get("traffic")
     parts = []
-    if isinstance(traffic, dict):
-        values = [traffic.get(k) for k in ("received_bytes", "sent_bytes", "request_count", "timeouts")]
-        if all(type(n) is int and 0 <= n < 2**63 for n in values):
-            down, up, calls, timeouts = values
-            scope = "部分计量" if traffic.get("partial_measurement") else "应用层"
-            parts.append(f"BaoStock {scope}接收 {down / 1e6:.3f} MB，发送 {up / 1e6:.3f} MB，"
-                         f"{calls} 次请求，{timeouts} 次超时")
+    totals = aggregate_traffic([metrics])
+    if http := totals.get("http_traffic"):
+        label = f"HTTP 接收 {_volume(http['received_bytes'])}" if http["received_bytes"] else "HTTP 接收待核"
+        if not http["received_bytes"] and not http["partial_measurement"]:
+            label = "HTTP 接收 0 B"
+        if http["partial_measurement"]:
+            label += "（部分计量）"
+        if http["decoded_fallback_bytes"]:
+            label += f"，另有解码后 {_volume(http['decoded_fallback_bytes'])} 未计入"
+        parts.append(f"{label}，{http['request_count']} 次请求，{http['failures']} 次失败")
+    if traffic := totals.get("traffic"):
+        if traffic["partial_measurement"] and not any(traffic[k] for k in _FIELDS["traffic"]):
+            parts.append("BaoStock 部分计量，接收待核")
+        else:
+            scope = "部分计量" if traffic["partial_measurement"] else "应用层"
+            parts.append(f"BaoStock {scope}接收 {_volume(traffic['received_bytes'])}，"
+                         f"发送 {_volume(traffic['sent_bytes'])}，{traffic['request_count']} 次请求，"
+                         f"{traffic['timeouts']} 次超时")
     rows, overlap = metrics.get("fetched_rows"), metrics.get("overlap_rows")
     if type(rows) is int and type(overlap) is int and 0 <= overlap <= rows < 2**63:
         parts.append(f"取回 {rows:,} 行，已有 {overlap:,} 行" + (f"（{overlap / rows:.1%}）" if rows else ""))

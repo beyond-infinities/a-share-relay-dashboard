@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from src.db import DEFAULT_DB_PATH
 from src.history_store import DEFAULT_HISTORY_DB_PATH
+from src.sync_meter import aggregate_traffic
 from src.storage.store_locks import reserve_stores as _lock_stores
 from src.job_logger import (
     JobLogRecord,
@@ -103,8 +104,9 @@ def _aggregate_step_metrics(report: PipelineReport | None) -> dict[str, Any]:
                 updated_tables.extend(str(x) for x in v if x)
             elif k == "updated_codes" and isinstance(v, list):
                 updated_codes.extend(str(x) for x in v if x)
-            else:
+            elif k not in ("traffic", "http_traffic"):
                 agg[k] = v
+    agg.update(aggregate_traffic(step.metrics for step in report.steps))
     if synced_dates:
         agg["synced_dates"] = sorted(set(synced_dates))
     if updated_tables:

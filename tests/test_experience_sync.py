@@ -101,7 +101,7 @@ def test_concurrency_and_failed_day(api, monkeypatch):
         assert kw["db_path"] == api.market and not kw["refresh_trades"]
         event.wait(5)
         return SimpleNamespace(synced_dates=[], warnings=["private"])
-    monkeypatch.setattr(sync, "sync_trade_dates", no_day)
+    monkeypatch.setattr("src.pipeline.sync_trade_dates", no_day)
     args = dict(task="day", direct=False, date="20261012")
     launched = api.request("sync-launch", args)["data"]
     try:
@@ -172,15 +172,21 @@ def test_restoring_summaries_without_quotes_is_work_not_a_skip():
 
 
 def test_partial_refresh_retains_market_receipt(api, monkeypatch):
-    monkeypatch.setattr(sync, "sync_trade_dates", lambda dates, **kw:
-                        SimpleNamespace(synced_dates=dates, warnings=["private"]))
-    monkeypatch.setattr(sync, "refresh_trade_round_trips", lambda **kw: 1 / 0)
+    def recorded(dates, **kw):
+        from src.sync_meter import active_http_meter
+        assert kw["history_db_path"] == api.history
+        active_http_meter().record(800, 0, False, False)
+        return SimpleNamespace(synced_dates=dates, warnings=["private"])
+
+    monkeypatch.setattr("src.pipeline.sync_trade_dates", recorded)
+    monkeypatch.setattr("src.pipeline.refresh_trade_round_trips", lambda **kw: 1 / 0)
     api.request("sync-launch", dict(task="day", date="20261012", direct=True))
     current = finished(api)
     for j in (current, api.request("sync-history", FILTER)["data"][0]):
         assert j["status"] == "failed" and j["warnings"] == 2
         assert "历史日线条数" in j["unavailable"] and not j["delta"]
         assert j["steps"][0]["ok"] and j["steps"][0]["dates"] == ["20261012"]
+        assert "800 B" in j["download"] and "800 B" in j["steps"][0]["transfer"]
         assert not j["steps"][1]["ok"]
 
 

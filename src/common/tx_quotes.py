@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from src.common.http_client import http_session
+from src.common.http_client import http_session, request_failure
 from src.common.stock_codes import normalize_code, to_tx_symbol
 
 _TX_LIVE_LOCK = threading.Lock()
@@ -175,7 +175,7 @@ def fetch_tx_spot_bars_batch(
                         break
                     last_err = f"HTTP {resp.status_code}"
                 except Exception as exc:
-                    last_err = str(exc)
+                    last_err = request_failure(exc)
                 if attempt < attempts - 1:
                     time.sleep(0.3 * (attempt + 1))
             if last_err is not None and errors_out is not None:

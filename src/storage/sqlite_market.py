@@ -277,10 +277,20 @@ def save_day_snapshot(
     dt_df: pd.DataFrame,
     promotions_df: pd.DataFrame,
     db_path: Path | str = DEFAULT_DB_PATH,
-) -> None:
+    *,
+    missing_only: bool = False,
+) -> bool:
     """Persist one trading day's pools, tier promotions, and summary while preserving user notes."""
     sqlite_core.init_db(db_path)
     with sqlite_core.get_connection(db_path) as conn:
+        if missing_only:
+            # Check under the same write lock as the replacement. Include orphan
+            # rows so an interrupted snapshot cannot silently lose its evidence.
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("daily_summary", "zt_pool", "prev_zt_pool", "zb_pool",
+                          "dt_pool", "tier_promotions", "zt_daily_attributions"):
+                if conn.execute(f"SELECT 1 FROM {table} WHERE trade_date=? LIMIT 1", (trade_date,)).fetchone():
+                    return False
         zt_to_save = zt_df.copy()
         if "daily_attribution" not in zt_to_save.columns:
             zt_to_save["daily_attribution"] = ""
@@ -417,6 +427,7 @@ def save_day_snapshot(
             f"INSERT OR REPLACE INTO daily_summary ({', '.join(cols)}) VALUES ({placeholders})",
             [payload[c] for c in cols],
         )
+    return True
 
 
 def update_daily_note(trade_date: str, notes: str, db_path: Path | str = DEFAULT_DB_PATH) -> None:

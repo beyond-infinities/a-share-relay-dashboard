@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Callable
 
@@ -13,6 +14,8 @@ from src.analytics import (
 )
 from src.db import DEFAULT_DB_PATH, list_synced_dates, save_day_snapshot
 from src.fetcher import fetch_day_pools, fetch_index_series, get_recent_trade_dates
+from src.historical_pools import HistoricalPools
+from src.history_store import DEFAULT_HISTORY_DB_PATH
 from src.trade_analytics import refresh_trade_round_trips
 
 
@@ -32,6 +35,7 @@ def sync_trade_dates(
     progress_cb: Callable[[int, int, str], None] | None = None,
     *,
     refresh_trades: bool = True,
+    history_db_path: Path | str | None = None,
 ) -> SyncResult:
     """Fetch and store post-close snapshots for the specified trading dates (YYYYMMDD)."""
     result = SyncResult()
@@ -39,9 +43,11 @@ def sync_trade_dates(
         return result
 
     ordered = sorted(set(dates))
-    existing = set(list_synced_dates(db_path)) if not force else set()
-    to_fetch = [d for d in ordered if d not in existing]
-    result.skipped_dates = [d for d in ordered if d in existing]
+    if history_db_path is None and Path(db_path) == Path(DEFAULT_DB_PATH):
+        history_db_path = DEFAULT_HISTORY_DB_PATH
+    existing = set(list_synced_dates(db_path))
+    to_fetch = [d for d in ordered if force or d not in existing]
+    result.skipped_dates = [d for d in ordered if not force and d in existing]
 
     if not to_fetch:
         return result
@@ -56,7 +62,13 @@ def sync_trade_dates(
     for idx, td in enumerate(to_fetch, start=1):
         if progress_cb:
             progress_cb(idx, total, td)
-        pools, warnings, has_failure = fetch_day_pools(td, bypass_proxy=bypass_proxy)
+        backfill = None
+        index_close = index_map.get(td, {}).get("sh_index_close")
+        if (td not in existing and history_db_path and index_close
+                and isfinite(index_close) and index_close > 0):
+            backfill = HistoricalPools(td, db_path, history_db_path, index_map[td].get("previous_trade_date"))
+        kwargs = {"backfill": backfill} if backfill else {}
+        pools, warnings, has_failure = fetch_day_pools(td, bypass_proxy=bypass_proxy, **kwargs)
         result.warnings.extend(warnings)
 
         if has_failure:
@@ -86,7 +98,7 @@ def sync_trade_dates(
             promotions_df=promotions_df,
             index_info=index_map.get(td),
         )
-        save_day_snapshot(
+        saved = save_day_snapshot(
             trade_date=td,
             summary=summary,
             zt_df=zt_df,
@@ -95,11 +107,20 @@ def sync_trade_dates(
             dt_df=dt_df,
             promotions_df=promotions_df,
             db_path=db_path,
+            missing_only=bool(backfill and backfill.verified),
         )
+        if saved is False:
+            result.warnings.append(f"{td}: 已有快照或明细，历史补录未覆盖")
+            result.failed_dates.append(td)
+            result.skipped_dates.append(td)
+            continue
         result.synced_dates.append(td)
 
     if result.synced_dates and refresh_trades:
-        refresh_trade_round_trips(db_path=db_path)
+        if history_db_path is not None:
+            refresh_trade_round_trips(db_path=db_path, history_db_path=history_db_path)
+        else:
+            refresh_trade_round_trips(db_path=db_path)
 
     return result
 
@@ -112,6 +133,7 @@ def sync_latest_n_days(
     progress_cb: Callable[[int, int, str], None] | None = None,
     *,
     refresh_trades: bool = True,
+    history_db_path: Path | str | None = None,
 ) -> SyncResult:
     """Resolve the latest `days` trading dates and sync them into SQLite."""
     dates = get_recent_trade_dates(count=days, bypass_proxy=bypass_proxy)
@@ -122,4 +144,5 @@ def sync_latest_n_days(
         bypass_proxy=bypass_proxy,
         progress_cb=progress_cb,
         refresh_trades=refresh_trades,
+        history_db_path=history_db_path,
     )

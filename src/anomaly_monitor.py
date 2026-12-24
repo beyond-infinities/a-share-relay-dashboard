@@ -242,9 +242,10 @@ def sync_benchmark_indices(
 
     for idx_code, idx_name in BENCHMARK_INDICES.items():
         raw, warn_tx, failed = _retry_call(
-            lambda sym=idx_code: ak.index_zh_daily_tx(symbol=sym, start_date=start_ymd, end_date=end_ymd),
+            ak.index_zh_daily_tx,
             f"腾讯{idx_name}({idx_code})",
             bypass_proxy=bypass_proxy,
+            symbol=idx_code, start_date=start_ymd, end_date=end_ymd,
         )
         df = _benchmark_closes(raw if not failed else pd.DataFrame())
         invalid_days = set()
@@ -253,8 +254,8 @@ def sync_benchmark_indices(
             invalid_days = set(requested[requested.between(start_ymd, end_ymd)]) - set(df["trade_date"])
         if df.empty or invalid_days or (end_date and end_ymd not in set(df["trade_date"])):
             fallback, warn_sina, failed2 = _retry_call(
-                lambda sym=idx_code: ak.index_zh_daily_sina(symbol=sym),
-                f"新浪{idx_name}({idx_code})",
+                ak.index_zh_daily_sina,
+                f"新浪{idx_name}({idx_code})", symbol=idx_code,
                 bypass_proxy=bypass_proxy,
             )
             if not failed2:

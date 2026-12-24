@@ -12,6 +12,7 @@ import time
 from src.config import DEFAULT_CONFIG_PATH, LocalConfig, load_local_config
 from src.pipeline import CALENDAR_UNAVAILABLE, TARGET_NOT_IN_CALENDAR, quick_sync_options
 from src.sync_jobs import SyncJobManager, SyncJobSnapshot
+from src.sync_meter import aggregate_traffic
 from src.sync_target import check_target_date
 
 
@@ -68,6 +69,8 @@ def _result(day: str, job: SyncJobSnapshot) -> dict:
     result = dict(target_date=day, job_id=job.job_id, job_status=job.status, imported_trades=False,
                   steps=[], missing=[], warnings=[])
     missing, warnings = result["missing"], result["warnings"]
+    if report and (totals := aggregate_traffic(step.metrics for step in report.steps)):
+        result["downloads"] = totals
     if job.extra.get("audit_failed"):
         warnings.append("audit_failed")
     if not report or len(report.steps) != 4:

@@ -13,8 +13,7 @@ from src.data_readiness import DataReadinessReport, get_starter_packs
 from src.db import clear_usage_events, load_usage_summary
 from src.history_sync import rebuild_historical_emotion
 from src.job_logger import JOB_TYPE_LABELS, load_persisted_job_logs, unavailable_label
-from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult
-from src.sync import sync_trade_dates
+from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, run_single_day_refresh
 from src.sync_meter import history_estimate, transfer_label
 from src.trade_analytics import refresh_trade_round_trips
 from ui.common import (
@@ -717,16 +716,7 @@ def render_sync_center_tab(selected_date: str | None, bypass_proxy: bool) -> Non
 
             def _run_refresh_day(cb):
                 cb("刷新单日收盘", 0.3, f"重新拉取 {fmt_date(td_target)} ...")
-                res = sync_trade_dates([td_target], force=True, bypass_proxy=bypass_proxy)
-                saved = td_target in res.synced_dates
-                summary = f"已刷新 {fmt_date(td_target)}" if saved else "未能更新该日期"
-                return PipelineReport(
-                    steps=[PipelineStepResult("刷新当前复盘日", saved, summary, list(res.warnings),
-                                              metrics={"synced_dates": list(res.synced_dates),
-                                                       "failed_dates": [] if saved else [td_target]})],
-                    warnings=list(res.warnings),
-                    errors=[] if saved else [summary],
-                )
+                return run_single_day_refresh(td_target, bypass_proxy=bypass_proxy)
 
             ok, info = mgr.submit_task(
                 f"♻️ 刷新 {fmt_date(td_target)}",

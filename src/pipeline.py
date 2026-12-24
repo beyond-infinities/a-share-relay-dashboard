@@ -21,7 +21,7 @@ from src.history_sync import (
     sync_recent_gap_smart,
 )
 from src.sync import sync_latest_n_days, sync_trade_dates
-from src.sync_meter import measure_history
+from src.sync_meter import measure_stages
 from src.sync_target import check_target_date, read_target_evidence
 from src.theme_engine import build_theme_waves_and_dragons, sync_pruned_5m_bars
 from src.trade_analytics import refresh_trade_round_trips
@@ -156,6 +156,42 @@ def collect_recent_active_codes(
     return sorted(c for c in codes if _is_equity_code(c))
 
 
+def run_single_day_refresh(
+    day: str,
+    *,
+    bypass_proxy: bool,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    history_db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+) -> PipelineReport:
+    """Report a committed snapshot even if the subsequent local attribution fails."""
+    report = PipelineReport()
+    with measure_stages() as take_traffic:
+        try:
+            result = sync_trade_dates([day], db_path=db_path, history_db_path=history_db_path,
+                                      force=True, bypass_proxy=bypass_proxy, refresh_trades=False)
+        except Exception:
+            result = None
+        metrics = take_traffic()
+    saved = result is not None and day in result.synced_dates
+    metrics.update(synced_dates=[day] if saved else [], failed_dates=[] if saved else [day])
+    summary = f"已刷新 {day}" if saved else "目标日未更新"
+    warnings = list(result.warnings) if result else []
+    report.steps.append(PipelineStepResult("1. 盘后行情", saved, summary, warnings, metrics))
+    report.warnings.extend(warnings)
+    if not saved:
+        report.errors.append(summary)
+        return report
+    stage = "刷新交割单归因"
+    try:
+        count = refresh_trade_round_trips(db_path=db_path, history_db_path=history_db_path)
+        step = PipelineStepResult(stage, True, f"刷新 {count} 笔交易回合", metrics={"trips_refreshed": count})
+    except Exception:
+        step = PipelineStepResult(stage, False, "归因未完成")
+        report.errors.append(step.summary)
+    report.steps.append(step)
+    return report
+
+
 def run_unified_sync_pipeline(
     options: PipelineOptions,
     *,
@@ -166,18 +202,28 @@ def run_unified_sync_pipeline(
     target_date: str | None = None,
 ) -> PipelineReport:
     """Execute selected post-close sync stages sequentially with unified progress callbacks."""
+    with measure_stages() as take_traffic:
+        return _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, target_date, take_traffic)
+
+
+def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, target_date, take_traffic):
     report = PipelineReport()
     calendar = None
     if target_date is not None:
+        def calendar_error(reason):
+            metrics = take_traffic()
+            steps = [PipelineStepResult("交易日历", False, reason, metrics=metrics)] if metrics else []
+            return PipelineReport(steps=steps, errors=[reason])
+
         if options != quick_sync_options():
             raise ValueError("指定交易日仅适用于盘后快同步预设")
         check_target_date(target_date)
         try:
             calendar = get_recent_trade_dates(count=40, end_date=target_date, bypass_proxy=bypass_proxy)
         except Exception:
-            return PipelineReport(errors=[CALENDAR_UNAVAILABLE])
+            return calendar_error(CALENDAR_UNAVAILABLE)
         if target_date not in calendar:
-            return PipelineReport(errors=[TARGET_NOT_IN_CALENDAR])
+            return calendar_error(TARGET_NOT_IN_CALENDAR)
 
     def _emit(stage: str, pct: float, msg: str) -> None:
         if status_cb:
@@ -214,6 +260,7 @@ def run_unified_sync_pipeline(
 
             eod_args = dict(
                 db_path=db_path,
+                history_db_path=history_db_path,
                 force=bool(options.eod_force),
                 bypass_proxy=bypass_proxy,
                 progress_cb=_eod_cb,
@@ -278,6 +325,7 @@ def run_unified_sync_pipeline(
             err = f"{stage_name}失败: {exc}"
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
+        report.steps[-1].metrics.update(take_traffic())
         stage_idx += 1
 
     # --- Stage 2: Daily OHLCV incremental sync / N-day lookback / full history (DuckDB) ---
@@ -292,19 +340,15 @@ def run_unified_sync_pipeline(
 
         def _history_call(fn, **kwargs):
             observed["history_mode"] = mode
-            with measure_history() as traffic:
-                try:
-                    result = fn(**kwargs)
-                    for key in ("fetched_rows", "overlap_rows", "stopped_early"):
-                        if hasattr(result, key):
-                            observed[key] = getattr(result, key)
-                    return result
-                except SourceUnavailable:
-                    observed["stopped_early"] = True
-                    raise
-                finally:
-                    if traffic.measured:
-                        observed["traffic"] = traffic.metrics()
+            try:
+                result = fn(**kwargs)
+                for key in ("fetched_rows", "overlap_rows", "stopped_early"):
+                    if hasattr(result, key):
+                        observed[key] = getattr(result, key)
+                return result
+            except SourceUnavailable:
+                observed["stopped_early"] = True
+                raise
 
         if mode == "smart_gap":
             stage_name = "2. 当日全市场增量日K与智能断档补齐"
@@ -594,6 +638,7 @@ def run_unified_sync_pipeline(
             report.errors.append(err)
 
         report.steps[-1].metrics.update(observed)
+        report.steps[-1].metrics.update(take_traffic())
         stage_idx += 1
 
     # F10 also rebuilds concept_daily. Keep the fixed quick-sync report shape
@@ -660,6 +705,7 @@ def run_unified_sync_pipeline(
             err = f"{stage_name}失败: {exc}"
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
+        report.steps[-1].metrics.update(take_traffic())
         stage_idx += 1
 
     # --- Stage 4: Theme wave rebuild & optional pruned 5m VWAP sync ---

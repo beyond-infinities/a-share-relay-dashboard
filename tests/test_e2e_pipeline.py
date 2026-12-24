@@ -197,7 +197,7 @@ def test_real_dual_db_e2e_pipeline_preserves_user_assets_and_feeds_downstream_vi
     fake_bs.query_history_k_data_plus.side_effect = _fake_k_data
 
     # Fake Stage 1 EOD pools for 20261208 & 20261210
-    def _fake_fetch_pools(td, bypass_proxy=False):
+    def _fake_fetch_pools(td, bypass_proxy=False, *, backfill=None):
         zt = pd.DataFrame(
             [
                 {

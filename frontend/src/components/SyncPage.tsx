@@ -20,7 +20,7 @@ type Job = {
   warnings:number; errors:number; partial?:boolean; partial_write?:boolean; delta:[string,string|number,string|number][];
   steps:{stage:string; ok:boolean; skipped:boolean; dates:string[]; warnings:number; seconds:number;
     issue?:string; missing?:string[];transfer?:string}[];
-  unavailable?:string[];
+  unavailable?:string[]; download?:string;
 };
 type Snapshot = Job & {progress:number;stage:string;audit_failed:boolean};
 const statusText={running:"执行中",failed:"失败",completed:"已完成"};
@@ -46,6 +46,7 @@ function Details({job:j}:{job:Job}) {
     s.transfer, issues[s.issue||""], s.missing?.length?"待核 "+s.missing.map(iso).join("、"):""
   ].filter(Boolean).join(" · "));
   if(j.unavailable?.length)steps.push("未计算增减，库状态待核 · "+j.unavailable.join("、"));
+  if(j.download)steps.unshift(j.download);
   if(j.partial)steps.unshift("日志不完整，缺失信息待核。");
   const changes=j.delta.map(([label,before,after])=>label+" · "+fmt(before)+" → "+fmt(after));
   function download(md:boolean){
