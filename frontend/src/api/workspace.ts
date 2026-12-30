@@ -1,4 +1,14 @@
+export const backfillMessages: Record<string, string> = {
+  backfill_range: "日期超出可补范围，请选择近 30 天内已收盘的日期，开始日期不能晚于结束日期。",
+  backfill_no_sessions: "日历未找到交易日，请检查日期范围。",
+  backfill_empty: "请先通过初始化数据包建立行情库和历史库。",
+  backfill_changed: "交易日或数据缺口已变化，未执行回补。请重新预览。",
+  backfill_calendar: "两份交易日历不一致，已暂停回补。",
+  backfill_unavailable: "无法核对日历、股票名单或本地覆盖，请检查网络和数据库后重新预览。",
+};
 const messages: Record<string, string> = {
+  ...backfillMessages,
+  daily_unavailable: "当前无法执行当日盘后快同步。请刷新状态，用「历史数据回补」补齐已收盘日期。",
   unsupported_stock: "单股补齐仅支持数据源可识别的沪深 A 股。",
   stock_window_unavailable: "暂时无法核对本地日线范围，请检查历史库后重试。",
   calendar_invalid: "日历存档无法核对，已保留原件。",

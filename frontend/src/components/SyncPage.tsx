@@ -1,5 +1,6 @@
 import {useEffect, useState} from "react";
-import {failure,workspace} from "../api/workspace";
+import {backfillMessages,failure,workspace} from "../api/workspace";
+import HistoryBackfill, {type SyncClock} from "./HistoryBackfill";
 import {Connection, network} from "./Connection";
 
 type Options = {
@@ -9,6 +10,7 @@ type Options = {
   days_5m:number; refresh_trades:boolean;
 };
 type Info = {
+  clock:SyncClock;
   direct:boolean; metrics:Record<string,number|string>; labels:Record<string,string>; kinds:Record<string,string>;
   cold:boolean; recommended:string; presets:Record<string,Options>;
   gap:{missing_dates:string[];needs_manual_backfill:boolean;suggested_backfill_days:number};
@@ -26,6 +28,7 @@ type Job = {
 type Snapshot = Job & {progress:number;stage:string};
 const statusText={running:"执行中",failed:"失败",completed:"已完成"};
 const issues:Record<string,string>={
+  ...backfillMessages,
   history_busy:"历史库被其他进程占用，待占用结束后再续跑。",
   preflight_failed:"无法核对本地行情日期，回溯未启动。",
   later_data:"本地行情晚于已核实的收盘日，回溯已暂停。",
@@ -145,6 +148,11 @@ export default function SyncPage({selected=""}:{selected?:string}){
   const [o,edit]=useState<Options>(),[n,days]=useState(30),[day,date]=useState(iso(selected));
   const done=latest&&latest.status!=="running"?latest.id:"";
   useEffect(()=>{
+    if(!info?.clock?.refresh_in)return;
+    const timer=window.setTimeout(()=>refresh(x=>x+1),info.clock.refresh_in*1000);
+    return ()=>clearTimeout(timer);
+  },[info]);
+  useEffect(()=>{
     const c=new AbortController();
     workspace<Info>("sync-info",undefined,c.signal).then(v=>{
       if(c.signal.aborted)return;
@@ -166,16 +174,17 @@ export default function SyncPage({selected=""}:{selected?:string}){
     void check();return ()=>{c.abort();clearTimeout(timer)};
   },[tick,revision]);
   const locked=sending||latest===undefined||latest?.status==="running"||!!pollError;
-  async function submit(key:string) {
+  async function submit(key:string,range?:object) {
     if(locked||!info)return;
     const extra=key==="custom"?{options:{...o,sync_5m:false}}:key==="minutes"?{days:n}:key==="day"?{date:day.replace(/-/g,"")}:{};
     busy(true);fail("");say("");
     try{
-      const r=await workspace<{job:string}>("sync-launch",{task:key,direct:network(info.direct),...extra});
+      const r=await workspace<{job:string}>("sync-launch",{task:key,direct:network(info.direct),...extra,...range});
       say("已入队 · "+r.job+"，执行结果请看任务状态。");show(undefined);
     }catch(e){fail(failure(e))}finally{busy(false);poll(x=>x+1)}
   }
   const m=info?.metrics;
+  const dailyBlocked=task==="daily"&&info?.clock?.daily_ready===false;
   return <div className="tools">
     <section className="panel">
       <div className="panel-head"><h2>任务状态</h2>
@@ -193,6 +202,9 @@ export default function SyncPage({selected=""}:{selected?:string}){
       </div>
     </section>
     {info&&!infoError&&m&&o&&<>
+      {info.clock&&<HistoryBackfill invalidate={[info.clock.today,info.clock.upper,revision,latest?.id,done].join("-")}
+        clock={info.clock} through={[String(m.eod_max_date),String(m.daily_bars_max_date)]}
+        direct={info.direct} locked={locked} submit={range=>void submit("backfill",range)}/>}
       <section className="panel"><div className="panel-head"><h2>数据覆盖</h2><span>本机双库</span></div>
         <div className="tool-body"><div className="tool-chips">
           {Object.entries({eod_days:"盘后天数",eod_max_date:"最新盘后",daily_bars_bulk_days:"批量日线天数",
@@ -213,7 +225,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
       </section>
       <div className="tool-pair">
         <section className="panel"><div className="panel-head"><h2>统一同步</h2></div>
-          <form className="tool-body" onSubmit={e=>{e.preventDefault();void submit(task)}}>
+          <form className="tool-body" onSubmit={e=>{e.preventDefault();if(!dailyBlocked)void submit(task)}}>
             <label>同步方案<select value={task} onChange={e=>{choose(e.target.value);edit(info.presets[e.target.value]||o)}}>
               {["daily","evening","deep","custom"].map(k=><option value={k} key={k}>{info.labels[k]}</option>)}</select></label>
             {task==="custom"?<Custom o={o} set={edit}/>:<div className="muted">
@@ -225,7 +237,14 @@ export default function SyncPage({selected=""}:{selected?:string}){
               ["smart_gap","active_core","trades_only"].includes(o.history_mode)&&
                 <div className="muted">按缺口或选股范围请求，标的数未确定，流量待核。</div>}
             <div className="muted">批量同步已暂停下载 5 分钟线，已有缓存仍可用。</div>
-            <button className="primary" disabled={locked||!(o.sync_eod||o.history_mode!=="none"||o.sync_concepts||o.rebuild_waves||o.refresh_trades)}>启动同步</button>
+            {dailyBlocked&&<div className="notice" role="status">
+              {info.clock.upper<info.clock.today?"今日尚未收盘，盘后快同步将在交易日 15:00 后开放。":"周末不执行当日快同步。"}
+              <button type="button" onClick={()=>{
+                const input=document.getElementById("backfill-start");
+                input?.scrollIntoView({block:"center"});input?.focus({preventScroll:true});
+              }}>去历史数据回补</button>
+            </div>}
+            <button className="primary" disabled={locked||dailyBlocked||!(o.sync_eod||o.history_mode!=="none"||o.sync_concepts||o.rebuild_waves||o.refresh_trades)}>启动同步</button>
           </form>
         </section>
         <section className="panel"><div className="panel-head"><h2>独立维护</h2></div>

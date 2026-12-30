@@ -43,7 +43,7 @@
 | `stock_meta_versions` | `PK (code, revision)` | 同上 | `name, industry, board, limit_pct` | 目录变更 |
 | `concept_versions` | `PK (concept_code, revision)` | 同上 | `concept_name, member_count, is_noise, removed, members` | 含删除及多对多成员 |
 | `daily_bar_availability` | `PK (trade_date, code)` | 同上 | `first_revision, price_revision, revision` | 首次留痕、完整行情确认与当前版本，无价格副本 |
-| `derived_refresh_state` | `PK (stage)` | `src/storage/derived_state.py` | 日线汇总 daily、题材波段 waves、概念日表 concepts 各一条。inputs 保存算法版本、DuckDB 版本、窗口参数和源表指纹，outputs 保存对应范围内派生表的指纹 | 仅用于增量复用，不代表日线覆盖。写回前复核数据，同事务提交结果与凭据。强制重算、显式判板维护不复用。 |
+| `derived_refresh_state` | `PK (stage)` | `src/storage/derived_state.py`、`src/history_sync.py` | 日线汇总 daily、题材波段 waves、概念日表 concepts 各一条。inputs 保存算法版本、DuckDB 版本、窗口参数和源表指纹，outputs 保存对应范围内派生表的指纹。区间补缺另用 backfill:YYYYMMDD 暂存待重建日，inputs 为该日期，outputs 为空串 | 复用凭据不代表日线覆盖。写回前复核数据，同事务提交结果与凭据。定日汇总不复用，成功提交时清理对应待重建日。 |
 | `hist_market_daily` | `PK (trade_date)` | `src/history_sync.py` (`rebuild_historical_emotion`) | 3 年重建全市场情绪：`zt_count`, `lianban_count`, `dt_count`, `zb_count`, `zb_rate`, `max_height`, `up_count`, `down_count`, `total_amount`, `amount_ma5`, `amount_ratio_ma5`, `prev_zt_avg_pct`, `prev_lb_avg_pct`, `prev_zt_win_rate`, `promo_1_to_2_rate`, `promo_2_to_3_rate`, `promo_lb_rate`, `emotion_score`, `emotion_phase`, `top_industries_json` | 供策略回测与交割单历史情绪匹配 |
 | `hist_industry_daily` | `PK (trade_date, industry)` | `src/history_sync.py` (`rebuild_historical_emotion`) | 3 年行业热度排名：`zt_count`, `lianban_count`, `max_height`, `avg_pct`, `total_amount`, `rank_by_zt` | 交割单与策略按证监会行业关联 |
 | `concept_meta` | `PK (concept_code)` | `src/concept_sync.py` / `src/history_store.py` | 概念板块元数据：`concept_name`, `member_count`, `is_noise`, `updated_at`（前缀 `CUSTOM_*` / `EM_*`） | **`CUSTOM_*` 置顶且永不被 F10 自动覆盖** |
@@ -511,6 +511,15 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 工作区 `GET sync-info` 返回双库覆盖、缺口、三个初始化包和预设。`GET sync-current` 返回本服务最近任务与日志保存失败标志，轮询不计频次。`POST sync-launch` 按服务端任务名校验字段。除单股日线外还须传会话直连布尔值，单日、分钟和自定义任务分别附日期、天数和受限参数。任务管理器持有配置指定的双库锁，拒绝并发。入队仅返回任务号，刷新单日须核对 `synced_dates` 后再刷新归因。`POST sync-history` 只读筛选类别、完成或失败、20/50/100 条。导出与页面共用受控投影。原始异常与警告不下发。
 
+<a id="range-backfill"></a>
+**盘中保护与历史数据回补**
+
+- `sync-info.clock` 提供上海时间的 `today,earliest,upper,daily_ready,refresh_in`，前三项为八位日期，最后一项是距下次日期或收盘边界的秒数。工作区每日快同步及完全相同的自定义参数在周末或 15:00 前返回 409 `daily_unavailable`，不提交任务。其余时间冻结当日为目标，仍由管线确认交易日。节假日和来源未就绪不保证可取。
+- `POST sync-backfill-plan` 只收 `start,end,direct`，前两项为 YYYYMMDD，末项为布尔值。仅手动预览联网，核对新浪与 BaoStock 日历、期末沪深股票名单和上市日期。范围从上海当日往前 30 个自然日到最近允许收盘的自然日，含两端。预览不建库、不写数据、不记频次。返回原参数、交易日 `dates`、逐日缺失或无效日线股数 `daily`、待补盘后日 `snapshots`、保留待核日 `protected`、需重建情绪的日期 `rollups` 以及绑定日期、股票范围和准确缺口的 `revision`。停牌计作有记录。上证收盘无效、四池数量不符或残留明细不自动覆盖。
+- `POST sync-launch` 的 `task="backfill"` 只接受最近一次有缺项预览的 `start,end,direct,revision`。同一服务接受新预览后旧范围失效。越界或日期倒序返回 400 `backfill_range`。缺库、空交易日、日历冲突、无法预检、版本变化、写入冲突均拒绝执行。任务类型 pipeline，来源 workspace_backfill。双库预留内重查版本，不一致记 `backfill_changed`，必须重新预览。入队后依次补日线与情绪、盘后四池与上证快照。日线未完成则保留有效批次并暂停盘后。只读股票目录由 `sync_stock_meta(persist=False)` 返回。`sync_baostock_history(confirmed=...)` 只接受服务内部的 ConfirmedWindow，不推进全局断点，只补新代码。缺口可能影响后续连板标签和情绪，预览明示后续日期，按受影响股票校正标签，`rebuild_historical_emotion(only_dates=...)` 只替换列出的日期。回补在首次写价前记待重建日，续跑包含该日即可恢复。`sync_trade_dates(missing_only=True)` 事务内再次保护明细，禁用强制刷新及归因。入口不刷新异动缓存、概念、波段、成交或分钟线。
+- 独立维护函数 `backfill_concept_daily(db_path, days)` 供已核实日线的同步任务使用。仅按历史可得成员补全空白日，沿用既有标签，不执行噪音规则重分类，已有任何行的日期整日跳过。返回新增日期，覆盖和成分仍需另行核对。
+- 任务标题与脱敏历史只投影校验过的起止日。盘后补录中途发生异常时，保留此前已保存日，当前及后续未确认日标待核。刷新状态或其他任务完成会使预览失效，手选区间保留。内部 `_publish_daily_dates` 在同一事务内提交两张定日汇总，定向恢复必须同时匹配输入凭据与原行，回读核对后提交，保留待重建标记。
+
 <a id="stock-daily-sync"></a>
 **单股日线补齐**　[ADR-042](../DECISIONS.md#adr-042) 保留手动入口。工作区沿用同源、请求头、配置配对和禁写目录检查。图表 GET 不触发预览、排队或联网。
 
@@ -573,6 +582,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | `ReviewDiscussion` | `src/review_discussion.py` | §3.3.1 的 `status, revision, draft, trade_date, source, thread, questions, decisions, events, current, next_question, omissions, stage_end`，仅 `ready` 携带讨论内容。 |
 | `LocalConfig` | `src/config.py` | `repo_root`, `venv_python`, `data_dir`, `market_db_path`, `history_db_path`, `log_dir`, `forbidden_legacy_paths`, `bypass_proxy`, `git_push_proxy`, `git_safe_directory`, `git_remote_name`, `git_default_branch`, `webhook_url`, `config_file`, `config_loaded` |
 | `SyncResult` | `src/sync.py` | `synced_dates`, `skipped_dates`, `warnings`, `failed_dates`（抓取或保存前检查失败的日期，属于跳过日期的子集。已有记录的正常跳过不在此列） |
+| `ConfirmedWindow` | `src/history_sync.py` | `meta`、`window`、`holes`、`rollups`，仅在服务进程内绑定复核后的期末名单、日线窗口、逐股缺口和允许更新的汇总日期。 |
 | `HistorySyncReport` | `src/history_sync.py` | `total_stocks`, `synced_stocks`, `skipped_stocks`, `bars_written`, `rebuilt_days`, `errors`, `missing_dates`（全市场逐日缺口），`fetched_rows`, `overlap_rows`, `stopped_early` |
 | `DailyWindow` | `src/daily_coverage.py` | `days` 是有序开市日，`starts` 为末日名单内每只股票的应核起日。 |
 | `HistoryTraffic` | `src/sync_meter.py` | 阶段内的 BaoStock `received`、`sent`、`requests`、`connections`、`timeouts`、`measured`、`incomplete` 和 HTTP 计数器 `http`。仅持久化数值和计量状态。 |
@@ -757,6 +767,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
 | `v1.16.0-dev` | 2026-12-30 | [本机启动](#source-launch) | 源码入口、轻量包和开发服务默认使用回环端口 18765，Vite 代理同步调整。开发服务和轻量包保留显式端口及 0 自动分配。Windows 监听前设置端口独占，重复绑定失败时不打开浏览器。 |
+| `v1.16.0-dev` | 2026-12-30 | [历史数据回补](#range-backfill) | 盘中保护、区间只读预览、持锁核对、日线和盘后补缺、指定日派生重建及空白概念日维护。沿用现有表，无迁移。 |
 | `v1.16.0-dev` | 2026-12-30 | 历史库初始化 | 按路径核对当前文件状态，常用数据写入在关闭后才更新缓存。保留重置入口，未改表或迁移版本。 |
 | `v1.16.0-dev` | 2026-12-30 | 只读摘要与频次 | 日期上下文按需读池，保留首页与旧表语义。使用频次在同一快照聚合。HTTP 字段与表结构不变。 |
 | `v1.16.0-dev` | 2026-12-30 | [盘后快同步](#quick-sync) | 拒绝无有效上证收盘的快照，核对库存指数有效性，收盘后盘中报价按失败处理，归因异常保留前序结果。无迁移。 |

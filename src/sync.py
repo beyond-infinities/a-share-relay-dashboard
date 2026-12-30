@@ -36,8 +36,11 @@ def sync_trade_dates(
     *,
     refresh_trades: bool = True,
     history_db_path: Path | str | None = None,
+    missing_only: bool = False,
 ) -> SyncResult:
     """Fetch and store post-close snapshots for the specified trading dates (YYYYMMDD)."""
+    if missing_only and force:
+        raise ValueError("仅补缺与强制刷新互斥")
     result = SyncResult()
     if not dates:
         return result
@@ -59,15 +62,13 @@ def sync_trade_dates(
     )
 
     total = len(to_fetch)
-    for idx, td in enumerate(to_fetch, start=1):
-        if progress_cb:
-            progress_cb(idx, total, td)
+    def save_one(td: str) -> None:
         index = index_map.get(td)
         if not index or not valid_index_close(index.get("sh_index_close")):
             result.warnings.append(f"{td}: 缺少有效上证收盘价，已跳过当日快照")
             result.failed_dates.append(td)
             result.skipped_dates.append(td)
-            continue
+            return
         backfill = None
         if td not in existing and history_db_path:
             backfill = HistoricalPools(td, db_path, history_db_path, index.get("previous_trade_date"))
@@ -79,7 +80,7 @@ def sync_trade_dates(
             result.warnings.append(f"{td}: 部分接口拉取异常，为防止写入残缺统计（如跌停数归零），已跳过保存")
             result.failed_dates.append(td)
             result.skipped_dates.append(td)
-            continue
+            return
 
         zt_df = pools["zt_pool"]
         prev_zt_df = pools["prev_zt_pool"]
@@ -105,16 +106,31 @@ def sync_trade_dates(
             dt_df=dt_df,
             promotions_df=promotions_df,
             db_path=db_path,
-            missing_only=bool(backfill and backfill.verified),
+            missing_only=missing_only or bool(backfill and backfill.verified),
         )
         if saved is False:
             result.warnings.append(f"{td}: 已有快照或明细，历史补录未覆盖")
             result.failed_dates.append(td)
             result.skipped_dates.append(td)
-            continue
+            return
         result.synced_dates.append(td)
 
-    if result.synced_dates and refresh_trades:
+    for idx, td in enumerate(to_fetch, start=1):
+        try:
+            if progress_cb:
+                progress_cb(idx, total, td)
+            save_one(td)
+        except Exception:
+            if not missing_only:
+                raise
+            # Prior days committed independently. Preserve those receipts, and
+            # stop before another day's previous-pool comparison can be affected.
+            result.failed_dates.extend(to_fetch[idx - 1:])
+            result.skipped_dates.extend(to_fetch[idx - 1:])
+            result.warnings.append(f"{td}: 盘后补录中断，保留已确认日期，其余待核")
+            break
+
+    if result.synced_dates and refresh_trades and not missing_only:
         if history_db_path is not None:
             refresh_trade_round_trips(db_path=db_path, history_db_path=history_db_path)
         else:

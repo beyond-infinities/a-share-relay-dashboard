@@ -218,7 +218,35 @@ def rebuild_concept_daily(
             date_filter_sql = ""
             sql_params = []
 
-        conn.execute(
+        _insert_concept_days(conn, date_filter_sql, sql_params)
+        window.remember(conn, inputs)
+        cnt = conn.execute("SELECT COUNT(*) FROM concept_daily").fetchone()[0]
+    return int(cnt or 0)
+
+
+def backfill_concept_daily(db_path: Path | str, days: list[str]) -> list[str]:
+    """Populate blank dates from their dated membership, without changing any theme rules."""
+    if not days:
+        return []
+    with derived_transaction(db_path) as conn:
+        availability.install_views(conn)
+        existing = {d for d, in conn.execute(
+            "SELECT DISTINCT trade_date FROM concept_daily WHERE trade_date IN (SELECT unnest(?))",
+            [days]).fetchall()}
+        missing = sorted(set(days) - existing)
+        if not missing:
+            return []
+        _insert_concept_days(conn, "AND b.trade_date IN (SELECT unnest(?))", [missing])
+        written = [d for d, in conn.execute(
+            "SELECT DISTINCT trade_date FROM concept_daily WHERE trade_date IN (SELECT unnest(?)) ORDER BY 1",
+            [missing]).fetchall()]
+        if written:
+            conn.execute("DELETE FROM derived_refresh_state WHERE stage='concepts'")
+        return written
+
+
+def _insert_concept_days(conn, date_filter_sql, sql_params):
+    conn.execute(
             f"""
             INSERT INTO concept_daily (
                 trade_date, concept_code, concept_name, member_count,
@@ -271,9 +299,6 @@ def rebuild_concept_daily(
             """,
             sql_params,
         )
-        window.remember(conn, inputs)
-        cnt = conn.execute("SELECT COUNT(*) FROM concept_daily").fetchone()[0]
-    return int(cnt or 0)
 
 
 def sync_eastmoney_concepts(

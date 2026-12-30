@@ -12,6 +12,8 @@ import duckdb
 from src.common.stock_codes import is_a_share_bs_code, to_bs_code
 from src.data_readiness import evaluate_data_readiness, get_starter_pack, get_starter_packs
 from src.experience_readonly import market_reader
+from src import history_backfill
+from src.history_backfill import sync_clock
 from src.workspace_contract import require
 from src.history_sync import rebuild_historical_emotion
 from src.job_logger import JOB_TYPE_LABELS, _METRIC_LABELS, checked_delta
@@ -24,6 +26,7 @@ from src.sync_meter import download_label, estimate_label, history_estimate, tra
 from src.trade_analytics import refresh_trade_round_trips
 
 NAMES = dict(daily="每日盘后快同步", evening="晚间近 30 天回溯", deep="深度回溯 · 3 年底座", custom="自定义流水线",
+             backfill="历史数据回补",
              waves="波段增量 30 日", full="全量波段重算", minutes="波段与剪枝 5 分钟",
              day="刷新单日盘后与归因", emotion="全量情绪重算", attribution="刷新交割单归因")
 PAGES = dict(overview="行情总览", ladder="连板梯队", rotation="题材轮动", radar="龙头雷达", feedback="接力反馈",
@@ -128,12 +131,27 @@ def _submit(api, args):
         return _submit_stock(api, args)
     packs = {p.pack_id for p in get_starter_packs()}
     require(type(direct) is bool and isinstance(key, str) and (key in NAMES or key in packs))
-    extra = {"day": {"date"}, "minutes": {"days"}, "custom": {"options"}}.get(key, set())
+    extra = {"day": {"date"}, "minutes": {"days"}, "custom": {"options"},
+             "backfill": {"start", "end", "revision"}}.get(key, set())
     require(set(args) == {"task", "direct"} | extra)
     api.check_write()
     require(not api.jobs.is_running(), "busy", 409)
     source = "workspace_" + key
-    if key in ("day", "emotion", "attribution"):
+    if key == "backfill":
+        start, end, revision = args["start"], args["end"], args["revision"]
+        history_backfill.validate_range(start, end)
+        require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{64}", revision))
+        require(api.backfill_preview == (start, end, direct, revision), "changed", 409)
+
+        def run(cb):
+            api.check_write()
+            return history_backfill.run(api.market, api.history, start, end, direct, revision, cb)
+
+        ok, job = api.jobs.submit_task(NAMES[key], run, job_type="pipeline", trigger_source=source,
+                                       params=dict(start=start, end=end, bypass_proxy=direct, sync_5m=False))
+        if ok:
+            api.backfill_preview = None
+    elif key in ("day", "emotion", "attribution"):
         day = args.get("date")
         if key == "day":
             require(isinstance(day, str) and _valid_date(day))
@@ -160,7 +178,13 @@ def _submit(api, args):
                                       sync_5m=key == "minutes", days_5m=n, wave_incremental_days=max(30, n))
         if options.rebuild_waves and not options.sync_concepts:
             require(_ready(api).metrics.active_concepts, "no_sample", 409)
-        ok, job = api.jobs.submit_pipeline(title, options, bypass_proxy=direct, job_type=kind, trigger_source=source)
+        target = {}
+        if key == "daily" or (key == "custom" and options == quick_sync_options()):
+            clock = sync_clock()
+            require(clock["daily_ready"], "daily_unavailable", 409)
+            target["target_date"] = clock["today"]
+        ok, job = api.jobs.submit_pipeline(title, options, bypass_proxy=direct, job_type=kind,
+                                           trigger_source=source, **target)
     require(ok, "busy", 409)
     return dict(job=job.job_id)
 
@@ -192,7 +216,9 @@ def _step_issue(step, metrics, mismatched=None):
     if metrics.get("blocked_by") == "concepts":
         return "concepts_blocked", []
     issue = metrics.get("preflight_issue")
-    if issue in ("preflight_failed", "history_busy", "later_data"):
+    if issue in ("preflight_failed", "history_busy", "later_data", "backfill_unavailable",
+                 "backfill_changed", "backfill_calendar", "backfill_range", "backfill_no_sessions",
+                 "backfill_empty", "busy"):
         return issue, []
     if is_history_busy(str(step.get("summary", ""))):
         return "history_busy", []
@@ -224,6 +250,12 @@ def _job(record):
     source = str(record.get("trigger_source", "")).removeprefix("workspace_")
     labels = {**NAMES, **{p.pack_id: p.title for p in get_starter_packs()}}
     title = labels.get(source, JOB_TYPE_LABELS.get(record["job_type"], "本地任务"))
+    if source == "backfill":
+        params = record.get("params") or {}
+        if isinstance(params, dict):
+            start, end = (_text(params.get(key), r"[0-9]{8}") for key in ("start", "end"))
+            if start and end and _valid_date(start) and _valid_date(end) and start <= end:
+                title += f" · {start} 至 {end}"
     checked = checked_delta(record["db_delta"])
     changes = checked.get("changes", {})
     unknown = checked.get("unavailable", [])
@@ -313,13 +345,18 @@ def _history(api, args):
     with _table_reader(api, "sync_job_logs") as db:
         rows = _read(db, """
             SELECT job_id,job_type,trigger_source,status,started_at,elapsed_sec,steps_json,
-                   warnings_json,errors_json,db_delta_json,extra_json FROM sync_job_logs
+                   warnings_json,errors_json,db_delta_json,extra_json,params_json FROM sync_job_logs
             WHERE (?='' OR job_type=?) AND (?='' OR status=?)
             ORDER BY started_at DESC,rowid DESC LIMIT ?
         """, (kind, kind, status, status, limit))
     jobs = []
     for row in rows:
         partial = False
+        if row["trigger_source"] == "workspace_backfill":
+            try:
+                row["params"] = json.loads(row["params_json"])
+            except (TypeError, ValueError, RecursionError):
+                partial = True
         for key in ("steps", "warnings", "errors", "db_delta", "extra"):
             expected = dict if key in ("db_delta", "extra") else list
             try:
@@ -372,6 +409,15 @@ def _record(api, page, action):
 
 
 def sync(api, action, args):
+    if action == "sync-backfill-plan":
+        require(set(args) == {"start", "end", "direct"})
+        api.check_write()
+        require(not api.jobs.is_running(), "busy", 409)
+        plan, checked = history_backfill.plan(api.market, api.history, **args)
+        api.backfill_preview = None
+        if checked.holes or plan["snapshots"] or plan["rollups"]:
+            api.backfill_preview = (plan["start"], plan["end"], plan["direct"], plan["revision"])
+        return plan
     if action == "sync-stock-plan":
         require(set(args) == {"code"})
         return _stock_plan(api, args["code"])
@@ -398,6 +444,7 @@ def sync(api, action, args):
     stocks = r.metrics.stock_meta_count
     windows = [*RANGES["history_lookback_days"], *(y * 250 for y in RANGES["history_years"])]
     return dict(metrics=asdict(r.metrics), gap=asdict(r.gap_status), direct=api.config.bypass_proxy,
+                clock=sync_clock(),
                 estimates={str(days): estimate_label(stocks, days) for days in windows},
                 packs=[dict(key=p.pack_id, title=p.title, eta=p.eta_label, includes=p.includes,
                             estimate=history_estimate(stocks, p.options.history_mode, p.options.history_lookback_days,

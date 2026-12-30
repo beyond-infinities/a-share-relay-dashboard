@@ -12,13 +12,13 @@ __all__ = ["Workspace", "WorkspaceError", "require", "version"]
 
 class Workspace:
     reads = {"themes", "trades", "trade-sample", "strategies", "sync-info", "sync-current", "handbook", "calendar"}
-    posts = {"stock-search", "sync-stock-plan", "correction-read", "correction-save", "theme-preview", "theme-save", "theme-delete", "trade-add", "trade-import", "trade-delete",
+    posts = {"stock-search", "sync-stock-plan", "sync-backfill-plan", "correction-read", "correction-save", "theme-preview", "theme-save", "theme-delete", "trade-add", "trade-import", "trade-delete",
              "trade-tags", "trade-clear", "trade-filter", "trade-chart", "trade-review", "trade-position", "trade-position-evidence",
              "trade-defense", "trade-defense-save",
              "calendar-save", "calendar-fed",
              "strategy-backtest", "strategy-probe", "strategy-save", "strategy-send", "strategy-compare", "strategy-events",
              "sync-launch", "sync-history", "usage", "usage-view", "usage-clear"}
-    writes = posts - {"stock-search", "sync-stock-plan", "correction-read", "trade-chart", "trade-review", "trade-filter", "trade-position", "trade-position-evidence",
+    writes = posts - {"stock-search", "sync-stock-plan", "sync-backfill-plan", "correction-read", "trade-chart", "trade-review", "trade-filter", "trade-position", "trade-position-evidence",
                       "theme-preview", "sync-history", "usage", "trade-defense", "calendar-fed", "strategy-compare", "strategy-events"}
 
     def __init__(self, market: Path, history: Path, config: LocalConfig, *, jobs=None):
@@ -31,6 +31,7 @@ class Workspace:
         # A shared queue may already be bound to its startup configuration.
         self._startup = config if jobs is not None else load_local_config()
         self.last_test = self.last_probe = None
+        self.backfill_preview = None
         self.jobs = jobs if jobs is not None else SyncJobManager(
             db_path=self.market, history_db_path=self.history, log_dir=config.log_dir,
             persist=True, restore_history=False,

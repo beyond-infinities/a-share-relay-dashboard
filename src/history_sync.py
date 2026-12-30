@@ -388,6 +388,7 @@ def rebuild_historical_emotion(
     *,
     incremental_days: int | None = None,
     reconcile_from: str | None = None,
+    only_dates: list[str] | None = None,
 ) -> int:
     """Reconstruct hist_market_daily and hist_industry_daily from stored daily_bars in DuckDB.
 
@@ -396,6 +397,8 @@ def rebuild_historical_emotion(
     replaces `trade_date >= target_start_td`. Explicit maintenance can reconcile stored daily labels
     and both rollups in the same transaction. Normal refreshes do not rewrite historical labels.
     """
+    if only_dates is not None and (not only_dates or reconcile_from is not None):
+        raise ValueError("定日汇总需要明确日期，不能同时重写判板标签")
     init_history_db(db_path)
 
     target_start_td: str | None = None
@@ -426,7 +429,8 @@ def rebuild_historical_emotion(
         receipt = daily_window(load_start_td or "", target_start_td or "", repairing=reconcile_from is not None)
         inputs = receipt.inputs(conn)
         # Explicit repairs and forced full rebuilds never reuse a prior result.
-        if reconcile_from is None and incremental_days and incremental_days > 0 and receipt.matches(conn, inputs):
+        if (only_dates is None and reconcile_from is None and incremental_days
+                and incremental_days > 0 and receipt.matches(conn, inputs)):
             return 0
 
         corrections = pd.DataFrame()
@@ -452,6 +456,8 @@ def rebuild_historical_emotion(
         ).df()
 
     if bars.empty:
+        if only_dates is not None:
+            raise ValueError("没有可汇总的目标日行情")
         with derived_transaction(db_path) as conn:
             receipt.require_current(conn, inputs)
             if conn.execute("SELECT 1 FROM daily_bars WHERE tradestatus=1 LIMIT 1").fetchone():
@@ -471,7 +477,13 @@ def rebuild_historical_emotion(
 
     mkt_df, ind_daily = summarize_traded_bars(bars, seeds)
 
-    if target_start_td is not None:
+    if only_dates is not None:
+        if not set(only_dates).issubset(mkt_df.trade_date):
+            raise ValueError("汇总窗口未覆盖已核对日期")
+        mkt_df = mkt_df[mkt_df.trade_date.isin(only_dates)].reset_index(drop=True)
+        ind_daily = ind_daily[ind_daily.trade_date.isin(only_dates)].reset_index(drop=True)
+        return _publish_daily_dates(db_path, only_dates, (mkt_df, ind_daily), receipt, inputs)
+    elif target_start_td is not None:
         mkt_df = mkt_df[mkt_df["trade_date"] >= target_start_td].reset_index(drop=True)
         ind_daily = ind_daily[ind_daily["trade_date"] >= target_start_td].reset_index(drop=True)
 
@@ -518,6 +530,31 @@ def rebuild_historical_emotion(
     return len(mkt_df)
 
 
+def _publish_daily_dates(db_path, days, frames, receipt, inputs, *, expected=None):
+    """Atomically publish only named rollups. A repair also pins the old rows and keeps pending work."""
+    tables = ("hist_market_daily", "hist_industry_daily")
+    if not days or len(frames) != 2 or any(set(frame.trade_date) != set(days) for frame in frames):
+        raise ValueError("汇总结果与授权日期不符")
+    with derived_transaction(db_path) as conn:
+        receipt.require_current(conn, inputs)
+        for i, table in enumerate(tables):
+            where = " WHERE trade_date IN (SELECT unnest(?))"
+            query = "SELECT * FROM " + table + where + " ORDER BY ALL"
+            if expected is not None and not conn.execute(query, [days]).df().equals(expected[i]):
+                raise ValueError("原汇总已变化，停止恢复")
+            conn.register("rollup_rows", frames[i])
+            conn.execute("DELETE FROM " + table + where, [days])
+            conn.execute("INSERT INTO " + table + " BY NAME SELECT * FROM rollup_rows")
+            conn.unregister("rollup_rows")
+            if expected is not None and not conn.execute(query, [days]).df().equals(frames[i]):
+                raise ValueError("汇总恢复结果未通过逐行核对")
+        conn.execute("DELETE FROM derived_refresh_state WHERE stage='daily'")
+        if expected is None:
+            conn.execute("DELETE FROM derived_refresh_state WHERE stage IN (SELECT unnest(?))",
+                         [["backfill:" + d for d in days]])
+    return len(frames[0])
+
+
 def sync_stock_meta(
     *,
     codes: list[str] | None = None,
@@ -525,9 +562,11 @@ def sync_stock_meta(
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
     bs_client: Any | None = None,
     timeout: float = 20.0,
+    persist: bool = True,
 ) -> pd.DataFrame:
-    """Fetch A-share universe and industry metadata from Baostock and upsert into `stock_meta`."""
-    init_history_db(db_path)
+    """Read the roster as of the session. A preview must not initialize or write a store."""
+    if persist:
+        init_history_db(db_path)
     target_end_dt = pd.to_datetime(end_date).to_pydatetime() if end_date else _shanghai_clock()
     if not end_date and target_end_dt.hour < 15:
         target_end_dt = target_end_dt - timedelta(days=1)
@@ -584,8 +623,9 @@ def sync_stock_meta(
         meta_df = pd.DataFrame(meta_rows).drop_duplicates(subset=["code"]).reset_index(drop=True)
         if not codes:
             meta_df.attrs["market_date"] = probe_day.replace("-", "")
-        upsert_stock_meta(meta_df, db_path=db_path, roster_date=roster_date,
-                          source="baostock_targeted" if codes else "baostock_directory")
+        if persist:
+            upsert_stock_meta(meta_df, db_path=db_path, roster_date=roster_date,
+                              source="baostock_targeted" if codes else "baostock_directory")
         return meta_df
 
     if bs_client is not None:
@@ -1067,6 +1107,15 @@ def _valid_bs_symbol(code: object) -> bool:
     return raw.isascii() and raw.isdigit() and len(raw) == 6 and is_a_share_equity(to_bs_code(raw))
 
 
+@dataclass
+class ConfirmedWindow:
+    """Internal, resolved again under the job reservation. Never accepted from the client."""
+    meta: pd.DataFrame
+    window: DailyWindow
+    holes: dict[str, list[tuple[str, str]]]
+    rollups: list[str]
+
+
 def sync_baostock_history(
     *,
     years: int = 3,
@@ -1084,6 +1133,7 @@ def sync_baostock_history(
     requested_dates: list[str] | None = None,
     expected_session: str | None = None,
     defer_snapshot: bool = False,
+    confirmed: ConfirmedWindow | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> HistorySyncReport:
     """Download/incrementally sync A-share daily OHLCV history from Baostock into DuckDB.
@@ -1144,6 +1194,9 @@ def sync_baostock_history(
     if resolved_codes is not None and len(resolved_codes) == 0:
         return report
 
+    if confirmed is not None and (resolved_codes is not None or repair_gaps or not start_date
+                                  or not expected_session or lookback_days is not None):
+        raise ValueError("已确认的缺口仅适用于指定区间全市场增量补缺。")
     if defer_snapshot and (resolved_codes is None or rebuild or repair_gaps or not expected_session):
         raise ValueError("仅智能补缺允许延后核对当日快照。")
     checkpoints = load_sync_checkpoints(db_path=db_path)
@@ -1157,7 +1210,11 @@ def sync_baostock_history(
         if expected_session and days[-1] != expected_session:
             raise ValueError("日线与盘后交易日历末日冲突，停止回溯")
         end_ymd = days[-1]
-        if resolved_codes is not None:
+        if confirmed is not None:
+            if days != confirmed.window.days or days != requested_dates:
+                raise ValueError("交易日历已变化，请重新预览。")
+            meta_df = confirmed.meta
+        elif resolved_codes is not None:
             existing_meta = _load_existing_meta_subset(resolved_codes, db_path)
             existing_set = set(existing_meta["code"].astype(str).tolist()) if not existing_meta.empty else set()
             missing_meta_codes = [c for c in resolved_codes if c not in existing_set]
@@ -1180,8 +1237,23 @@ def sync_baostock_history(
         if resolved_codes is not None and (set(meta_df.code) != set(resolved_codes)
                 or any(to_bs_code(c) != bc for c, bc in zip(meta_df.code, meta_df.bs_code))):
             raise ValueError("定向股票名单或市场代码不一致，未能核对日线。")
-        window = DailyWindow.prepare(bs, db_path, meta_df, days, scoped=resolved_codes is not None)
+        window = confirmed.window if confirmed else DailyWindow.prepare(
+            bs, db_path, meta_df, days, scoped=resolved_codes is not None)
         holes = window.gaps(db_path)
+        if confirmed:
+            if holes != confirmed.holes:
+                raise ValueError("日线缺口已变化，请重新预览。")
+            if holes:
+                # If the process stops after a price batch but before aggregation,
+                # even an unchanged turnover cannot certify later streaks or MA5.
+                with derived_transaction(db_path) as conn:
+                    conn.executemany("INSERT OR REPLACE INTO derived_refresh_state VALUES (?, ?, '')",
+                                     [("backfill:" + d, d) for d in window.missing_days(holes)])
+                    known = {r[0] for r in conn.execute("SELECT code FROM stock_meta").fetchall()}
+                additions = meta_df[~meta_df.code.isin(known)]
+                if not additions.empty:
+                    upsert_stock_meta(additions, db_path=db_path, source="baostock_targeted")
+        label_end = max(end_ymd, confirmed.rollups[-1]) if confirmed else end_ymd
         if holes and defer_snapshot:
             window.record_pending(db_path, holes)
         failures = 0
@@ -1267,7 +1339,9 @@ def sync_baostock_history(
 
             # CRITICAL: advance checkpoint strictly to actual max_td (never jump to end_ymd!)
             new_cp = max(last_done, max_td) if last_done else max_td
-            batch_cps.append((short_c, new_cp, len(norm)))
+            # An arbitrary subrange is not proof of continuous history since the old checkpoint.
+            if confirmed is None:
+                batch_cps.append((short_c, new_cp, len(norm)))
             report.synced_stocks += 1
 
             if len(batch_raw) >= batch_size:
@@ -1276,7 +1350,7 @@ def sync_baostock_history(
                     batch_bounds,
                     batch_cps,
                     report=report,
-                    end_ymd=end_ymd,
+                    end_ymd=label_end,
                     db_path=db_path,
                 )
                 batch_raw.clear()
@@ -1289,7 +1363,7 @@ def sync_baostock_history(
                 batch_bounds,
                 batch_cps,
                 report=report,
-                end_ymd=end_ymd,
+                end_ymd=label_end,
                 db_path=db_path,
             )
 
@@ -1324,7 +1398,8 @@ def sync_baostock_history(
                 inc_days = max(int(lookback_days or 1), affected_tds + 1, inc_days or 0)
             else:
                 inc_days = max(5, affected_tds + 1, inc_days or 0) if affected_tds > 0 else None
-        report.rebuilt_days = rebuild_historical_emotion(db_path=db_path, incremental_days=inc_days)
+        rebuild_args = {"only_dates": confirmed.rollups} if confirmed else {}
+        report.rebuilt_days = rebuild_historical_emotion(db_path=db_path, incremental_days=inc_days, **rebuild_args)
 
     return report
 

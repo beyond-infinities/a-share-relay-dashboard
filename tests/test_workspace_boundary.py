@@ -64,7 +64,7 @@ def test_legacy_objects_and_revision_are_stable():
 
 def test_workspace_methods_and_health_manifest():
     reads = set("calendar handbook strategies sync-current sync-info themes trade-sample trades".split())
-    queries = set("""calendar-fed correction-read stock-search strategy-compare strategy-events sync-history sync-stock-plan theme-preview
+    queries = set("""calendar-fed correction-read stock-search strategy-compare strategy-events sync-history sync-stock-plan sync-backfill-plan theme-preview
                      trade-chart trade-defense trade-filter trade-position trade-position-evidence trade-review usage""".split())
     writes = set("""calendar-save correction-save strategy-backtest strategy-probe strategy-save strategy-send
                     sync-launch theme-delete theme-save trade-add trade-clear trade-defense-save trade-delete

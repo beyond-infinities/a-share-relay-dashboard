@@ -264,3 +264,16 @@ def test_calendar_has_only_an_explicit_remote_action():
     assert page.count('"calendar-fed"') == 1 and '"calendar-fed",{fetch:true}' in page
     assert "onClick={refresh}" in page and "提前天数" in page and "美国东部日期" in page
     assert not any(s in page for s in ["dangerouslySetInnerHTML", "setInterval", "localStorage", "fetch("])
+
+
+def test_backfill_is_previewed_separately_and_daily_is_guarded():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / "frontend" / "src" / "components"
+    form = (root / "HistoryBackfill.tsx").read_text(encoding="utf-8")
+    page = (root / "SyncPage.tsx").read_text(encoding="utf-8")
+    assert 'workspace<Plan>("sync-backfill-plan"' in form and 'type="date"' in form
+    assert "submit({start:p.start, end:p.end, direct:p.direct, revision:p.revision})" in form
+    assert "sync-launch" not in form and "confirm(plan)" in form
+    assert "clear();setStart" in form and "clear();setEnd" in form and "signal.aborted" in form
+    assert "clock?.daily_ready" in page and "disabled={locked||dailyBlocked" in page
+    assert 'submit("backfill",range)' in page and "去历史数据回补" in page

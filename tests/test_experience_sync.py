@@ -90,6 +90,7 @@ def test_usage_confirmation_and_scope(api):
 
 
 def test_presets_and_strict_inputs(api, monkeypatch):
+    monkeypatch.setattr(sync, "sync_clock", lambda: {"today": "20260610", "daily_ready": True})
     calls = []
     def fake(title, o, **kw):
         calls.append((o, kw))
@@ -100,6 +101,7 @@ def test_presets_and_strict_inputs(api, monkeypatch):
     for task in ["daily", "evening", "deep", *(p["key"] for p in info["packs"])]:
         api.request("sync-launch", dict(task=task, direct=False))
     assert calls[0][0] == sync.quick_sync_options() and not calls[0][1]["bypass_proxy"]
+    assert calls[0][1]["target_date"] == "20260610"
     assert all(not options.sync_5m for options, _ in calls)
     assert all(not preset["sync_5m"] for preset in info["presets"].values())
     with pytest.raises(WorkspaceError):
