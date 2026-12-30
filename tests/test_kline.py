@@ -36,10 +36,6 @@ from src.kline_engine import (
 )
 from src.trade_analytics import refresh_trade_round_trips
 from src.trade_importer import build_execution_record
-from ui.stock_viewer import (
-    build_qfq_kline_figure,
-    resolve_dataframe_row_selection_trigger,
-)
 
 
 def _make_synthetic_bars(
@@ -305,7 +301,7 @@ def test_sync_single_stock_recent_bars_mocked_baostock(tmp_path: Path, monkeypat
     assert cps["000158"] == "20261209"
 
 
-def test_load_bundle_end_to_end_and_plotly_figure(tmp_path: Path):
+def test_load_bundle_end_to_end(tmp_path: Path):
     sqlite_db = tmp_path / "market.db"
     duck_db = tmp_path / "history.duckdb"
     init_db(sqlite_db)
@@ -447,54 +443,9 @@ def test_load_bundle_end_to_end_and_plotly_figure(tmp_path: Path):
     assert len(bundle.executions) == 2
     assert len(bundle.round_trips) == 1
 
-    # Build 60-day view figure and verify MA250 is still drawn cleanly from pre-computed full series!
-    fig = build_qfq_kline_figure(bundle, window_bars=60)
-    trace_names = [t.name for t in fig.data]
-    assert "前复权日K" in trace_names
-    for w in MA_WINDOWS:
-        assert f"MA{w}" in trace_names
-    assert "买入 (B)" in trace_names
-    assert "卖出 (S)" in trace_names
-    assert "成交额(亿)" in trace_names
-    assert "换手率(%)" in trace_names
-    assert fig.layout.xaxis.type == "category"
-    assert fig.layout.xaxis2.type == "category"
-    # Anomaly horizontal line + wave vertical band both live in layout.shapes
-    assert len(fig.layout.shapes) >= 2
-
-
-def test_dataframe_row_selection_trigger_debounce_state_machine():
-    codes = ["000158", "600410", "300059"]
-
-    # 1. First click on row 1 -> triggers dialog and remembers (1, "600410")
-    trig, state = resolve_dataframe_row_selection_trigger([1], codes, None)
-    assert trig == "600410"
-    assert state == (1, "600410")
-
-    # 2. Unrelated filter rerun with same row 1 still highlighted -> MUST NOT re-open
-    trig2, state2 = resolve_dataframe_row_selection_trigger([1], codes, state)
-    assert trig2 is None
-    assert state2 == (1, "600410")
-
-    # 3. Clicking a different row 0 -> opens new stock
-    trig3, state3 = resolve_dataframe_row_selection_trigger([0], codes, state2)
-    assert trig3 == "000158"
-    assert state3 == (0, "000158")
-
-    # 4. Unselecting row -> resets state to None without opening
-    trig4, state4 = resolve_dataframe_row_selection_trigger([], codes, state3)
-    assert trig4 is None
-    assert state4 is None
-
-    # 5. Re-clicking row 0 after clearing -> triggers again cleanly
-    trig5, state5 = resolve_dataframe_row_selection_trigger([0], codes, state4)
-    assert trig5 == "000158"
-    assert state5 == (0, "000158")
-
-    # 6. Out-of-range row index -> safely ignored
-    trig6, state6 = resolve_dataframe_row_selection_trigger([99], codes, state5)
-    assert trig6 is None
-    assert state6 == (0, "000158")
+    assert all(f"MA{w}" in bundle.bars for w in MA_WINDOWS)
+    assert pd.notna(bundle.bars["MA250"].iloc[-1])
+    assert not bundle.waves.empty
 
 
 def test_fresh_local_kline_makes_zero_live_network_calls(tmp_path: Path, monkeypatch):

@@ -169,7 +169,6 @@ def test_phase2_facades_export_all_expected_symbols(tmp_path):
     import src.history_store as hist_facade
     import src.storage.duckdb_core as duckdb_core
     import src.storage.sqlite_core as sqlite_core
-    import ui.tab_market as market_facade
 
     assert len(db_facade.__all__) == 25
     for sym in db_facade.__all__:
@@ -177,15 +176,13 @@ def test_phase2_facades_export_all_expected_symbols(tmp_path):
     assert db_facade.DEFAULT_DB_PATH == sqlite_core.DEFAULT_DB_PATH
     assert db_facade.get_connection is sqlite_core.get_connection
 
-    assert len(hist_facade.__all__) == 43
+    assert len(hist_facade.__all__) == 44
+    assert "load_research_evidence" in hist_facade.__all__
     for sym in hist_facade.__all__:
         assert hasattr(hist_facade, sym), f"src.history_store missing exported symbol {sym}"
     assert hist_facade.DEFAULT_HISTORY_DB_PATH == duckdb_core.DEFAULT_HISTORY_DB_PATH
     assert hist_facade.get_history_connection is duckdb_core.get_history_connection
 
-    assert len(market_facade.__all__) == 6
-    for sym in market_facade.__all__:
-        assert hasattr(market_facade, sym), f"ui.tab_market missing exported symbol {sym}"
 
     # Edge-case guard: empty-string codes list in load_bars_5m must not emit invalid SQL `IN ()`
     duck_db = tmp_path / "empty_5m.duckdb"

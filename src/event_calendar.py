@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone, timedelta
 from uuid import uuid4
 import re
 
-from src.experience_workspace import require, version, WorkspaceError
+from src.workspace_contract import require, version, WorkspaceError
 from src.review_files import review_path, write_json, read_json
 from src.sync_jobs import _lock_stores
 

@@ -17,6 +17,29 @@ from src.history_store import get_history_connection
 from src.kline_engine import MA_WINDOWS, compute_qfq_bars_and_mas
 
 
+def search_stocks(history: Path, args: dict) -> dict:
+    """Current directory labels for navigation only. Never create, sync or backfill a store."""
+    from src.workspace_contract import require
+
+    require(set(args) == {"query"} and isinstance(args["query"], str))
+    term = args["query"].strip()
+    require(0 < len(term) <= 32 and "\0" not in term)
+    if not history.is_file():
+        return dict(rows=[], more=False, available=False)
+    with get_history_connection(history, read_only=True) as conn:
+        if not conn.execute("SELECT 1 FROM information_schema.tables WHERE table_name='stock_meta'").fetchone():
+            return dict(rows=[], more=False, available=False)
+        rows = conn.execute("""
+            SELECT code, name FROM stock_meta
+            WHERE regexp_full_match(code, '[0-9]{6}')
+              AND (contains(code, ?) OR contains(lower(name), lower(?)))
+            ORDER BY (code = ?) DESC, (lower(name) = lower(?)) DESC NULLS LAST, code LIMIT 21
+        """, [term] * 4).fetchall()
+        available = bool(rows or conn.execute("SELECT 1 FROM stock_meta LIMIT 1").fetchone())
+    return dict(rows=[dict(code=code, name=name or code) for code, name in rows[:20]],
+                more=len(rows) > 20, available=available)
+
+
 def _market_bars(conn: duckdb.DuckDBPyConnection, code: str, date: str) -> pd.DataFrame:
     # A missing trading day must not silently turn into an ex-dividend event.
     # A known suspension, however, does not interrupt the price chain.

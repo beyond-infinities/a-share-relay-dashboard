@@ -1,30 +1,34 @@
 @echo off
+setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
-cd /d "%~dp0"
-
-if not exist ".venv\Scripts\python.exe" (
-    echo [1/3] 首次运行，正在创建 Python 虚拟环境 (.venv)...
-    where py >nul 2>nul
-    if %errorlevel%==0 (
-        py -3 -m venv .venv
-    ) else (
-        python -m venv .venv
-    )
-    if errorlevel 1 (
-        echo [错误] 未检测到 Python 3，请先安装 Python 3.10+ 并勾选 Add Python to PATH。
-        pause
-        exit /b 1
-    )
-    echo [2/3] 正在安装依赖包 (akshare / streamlit / plotly / pandas)...
-    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
-    if errorlevel 1 (
-        echo [错误] 依赖安装失败，请检查网络连接后重试。
-        pause
-        exit /b 1
-    )
-)
-
-echo [3/3] 正在启动 A股短线连板接力复盘台...
-echo 如未自动跳转，请在浏览器打开: http://127.0.0.1:8501
-".venv\Scripts\python.exe" -m streamlit run app.py --server.port 8501 --server.address 127.0.0.1 --browser.gatherUsageStats false
-pause
+cd /d "%~dp0" || goto failed
+set "mode="
+if not "%~2"=="" goto usage
+if /i "%~1"=="--check" set "mode=--check"
+if not "%~1"=="" if not defined mode goto usage
+if exist ".venv\Scripts\python.exe" goto ready
+py -3 -I -B -c "import sys; sys.exit(sys.version_info < (3,10))" >nul 2>&1
+if not errorlevel 1 goto launcher
+python -I -B -c "import sys; sys.exit(sys.version_info < (3,10))" >nul 2>&1
+if errorlevel 1 goto missing
+python -I -B -X utf8 scripts\source_launcher.py --bootstrap %mode%
+goto result
+:launcher
+py -3 -I -B -X utf8 scripts\source_launcher.py --bootstrap %mode%
+goto result
+:ready
+".venv\Scripts\python.exe" -I -B -X utf8 scripts\source_launcher.py %mode%
+:result
+set "result=%errorlevel%"
+if "%result%"=="0" exit /b 0
+if "%~1"=="" pause
+exit /b %result%
+:missing
+echo Please install Python 3.10+ and enable the Python launcher or PATH.
+goto failed
+:usage
+echo Usage: run.bat [--check]
+exit /b 2
+:failed
+if "%~1"=="" pause
+exit /b 1

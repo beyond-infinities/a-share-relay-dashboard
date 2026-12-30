@@ -14,7 +14,8 @@ import pandas as pd
 
 from src.common.baostock_client import baostock_session, reconnect_baostock
 from src.common.stock_codes import to_bs_code
-from src.storage.derived_state import WaveRefresh, derived_transaction, wave_window
+from src.storage import availability
+from src.storage.derived_state import MARKET_WITH_PREVIOUS, WaveRefresh, derived_transaction, wave_window
 from src.theme_wave_state import replay_waves, replacement_plan
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
@@ -173,7 +174,10 @@ def build_theme_waves_and_dragons(
         )
         plan = WaveRefresh.plan(conn, valid_dates, requested_cutoff, previous_end, resume=incremental)
         min_date, merge_cutoff = plan.start, plan.cutoff
-        receipt = wave_window(min_date, requested_cutoff or min_date, min_launch_zt)
+        # The output window can slide. Its left edge must not become a new
+        # launch or erase the preceding quiet days of a surviving wave.
+        origin = conn.execute("SELECT min(trade_date) FROM hist_market_daily").fetchone()[0]
+        receipt = wave_window(origin, requested_cutoff or min_date, min_launch_zt)
         inputs = receipt.inputs(conn)
         if merge_cutoff and not plan.interrupted and receipt.matches(conn, inputs):
             return existing_w_cnt, conn.execute("SELECT count(*) FROM dragon_candidates").fetchone()[0]
@@ -187,21 +191,17 @@ def build_theme_waves_and_dragons(
             WHERE trade_date BETWEEN ? AND ?
             ORDER BY concept_code ASC, trade_date ASC
             """,
-            [min_date, valid_dates[-1]],
+            [origin, valid_dates[-1]],
         ).df()
         # An empty active concept set is also a result. Apply the same
         # transaction below so older waves cannot survive a valid clear.
         mkt_df = conn.execute(
-            """
-            SELECT trade_date, emotion_score, emotion_phase, zb_rate,
-                   LAG(emotion_score) OVER (ORDER BY trade_date) AS prev_emotion_score
-            FROM hist_market_daily
-            WHERE trade_date >= ?
-            ORDER BY trade_date ASC
-            """,
-            [min_date],
+            f"""SELECT trade_date, emotion_score, emotion_phase, zb_rate, prev_emotion_score
+                FROM ({MARKET_WITH_PREVIOUS}) WHERE trade_date >= ? ORDER BY trade_date""",
+            [valid_dates[-1], valid_dates[-1], origin],
         ).df()
         waves, wave_days_map = replay_waves(cd_df, mkt_df, min_launch_zt)
+        waves = [w for w in waves if w["end_date"] >= min_date]
         if merge_cutoff is not None:
             existing = conn.execute("""
                 SELECT wave_id, concept_code, launch_date, end_date, status FROM theme_waves
@@ -210,31 +210,44 @@ def build_theme_waves_and_dragons(
             obsolete, waves = replacement_plan(existing, waves, merge_cutoff)
 
         score_from = min((w["launch_date"] for w in waves), default="99999999")
-        sc_df = conn.execute("SELECT concept_code, code FROM stock_concepts ORDER BY concept_code, code").df()
+        availability.install_views(conn)
 
         # Joining by wave session avoids loading a whole market month for an
         # isolated repair in just one theme. Keep non-noise membership semantics.
         sessions = pd.DataFrame([
-            (w["concept_code"], d["trade_date"]) for w in waves
-            if w["sustained_3d"] or w["status"] != "ENDED"
+            (w["concept_code"], d["trade_date"], w["launch_date"]) for w in waves
             for d in wave_days_map[w["wave_id"]]
-        ], columns=["concept_code", "trade_date"], dtype="string")
+        ], columns=["concept_code", "trade_date", "launch_date"], dtype="string")
         conn.register("wave_sessions", sessions)
+        # Keep the member lists once per version, not once per session.
+        conn.execute("""
+            CREATE TEMP TABLE member_versions AS
+            SELECT concept_code, valid_from, valid_to, list(code ORDER BY code) AS codes
+            FROM dated_members SEMI JOIN wave_sessions USING (concept_code)
+            GROUP BY concept_code, valid_from, valid_to
+        """)
+        conn.execute("""
+            CREATE TEMP TABLE session_versions AS
+            SELECT s.*, m.valid_from FROM wave_sessions s JOIN member_versions m USING (concept_code)
+            WHERE s.trade_date >= m.valid_from AND s.trade_date < m.valid_to
+        """)
+        versions = {(cc, start): codes for cc, start, codes in conn.execute(
+            "SELECT concept_code, valid_from, codes FROM member_versions"
+        ).fetchall()}
+        concept_members = {(cc, day): versions[cc, start] for cc, day, start in conn.execute(
+            "SELECT concept_code, trade_date, valid_from FROM session_versions"
+        ).fetchall()}
         bars_df = conn.execute(
             """
             SELECT b.trade_date, b.code, COALESCE(m.name, '') AS name, COALESCE(m.limit_pct, 10.0) AS limit_pct,
                    b.low, b.close, b.preclose, b.pct_chg, b.amount, b.is_zt, b.lianban_count
             FROM daily_bars b
             SEMI JOIN (
-                SELECT s.trade_date, sc.code FROM wave_sessions s
-                JOIN stock_concepts sc ON sc.concept_code = s.concept_code
+                SELECT unnest([s.trade_date, s.launch_date]) AS trade_date, m.code
+                FROM session_versions s JOIN dated_members m USING (concept_code, valid_from)
             ) needed ON b.trade_date=needed.trade_date AND b.code=needed.code
-            INNER JOIN (
-                SELECT DISTINCT sc.code
-                FROM stock_concepts sc
-                INNER JOIN concept_meta cm ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
-            ) ac ON b.code = ac.code
-            LEFT JOIN stock_meta m ON b.code = m.code
+            LEFT JOIN dated_stocks m ON b.code = m.code
+                AND b.trade_date >= m.valid_from AND b.trade_date < m.valid_to
             WHERE b.trade_date >= ? AND b.tradestatus = 1 AND b.is_st = 0
             """,
             [score_from],
@@ -246,11 +259,6 @@ def build_theme_waves_and_dragons(
             [score_from],
         ).df()
         conn.unregister("wave_sessions")
-
-    concept_members: dict[str, list[str]] = {}
-    if not sc_df.empty:
-        for cc, grp in sc_df.groupby("concept_code", sort=False):
-            concept_members[str(cc)] = list(dict.fromkeys(grp["code"].astype(str).tolist()))
 
     # Index bars as {trade_date: {code: (name, limit_pct, low, close, preclose, pct_chg, amount, is_zt, lianban_count)}}
     # Using zip over column lists is ~4-5x faster than pandas itertuples()
@@ -282,28 +290,14 @@ def build_theme_waves_and_dragons(
     # --- Stage 2: Prune to Core Candidates (Top-3 Gain + Highest Board) & Score ---
     candidate_rows: list[dict[str, Any]] = []
     for w in waves:
-        # Keep waves that either passed 3-day sustainability OR are currently still active (day >= 2)
-        if w["sustained_3d"] == 0 and w["status"] == "ENDED":
-            continue
         wid = w["wave_id"]
-        members = concept_members.get(w["concept_code"])
-        if not members:
-            continue
-
         launch_td = w["launch_date"]
         launch_day_dict = bars_by_date.get(launch_td)
         if not launch_day_dict:
             continue
-        base_price_map: dict[str, float] = {}
-        for c in members:
-            rec = launch_day_dict.get(c)
-            if rec is not None and rec[4] > 0:
-                base_price_map[c] = rec[4]
-        if not base_price_map:
-            continue
 
         for d_info in wave_days_map[wid]:
-            if d_info["wave_day_num"] < 2:
+            if d_info["wave_day_num"] < 2 or not d_info["observable"]:
                 continue
             td = d_info["trade_date"]
             day_dict = bars_by_date.get(td)
@@ -312,7 +306,11 @@ def build_theme_waves_and_dragons(
 
             matched: list[tuple[float, int, float, str, tuple]] = []
             day_max_h = 0
-            for c, base_px in base_price_map.items():
+            for c in concept_members.get((w["concept_code"], td), ()):
+                launch = launch_day_dict.get(c)
+                if launch is None or launch[4] <= 0:
+                    continue
+                base_px = launch[4]
                 rec = day_dict.get(c)
                 if rec is None:
                     continue
@@ -407,7 +405,7 @@ def build_theme_waves_and_dragons(
                         "trade_date": td,
                         "code": code_s,
                         "concept_code": w["concept_code"],
-                        "concept_name": w["concept_name"],
+                        "concept_name": d_info["concept_name"],
                         "name": name_s,
                         "wave_day_num": int(d_info["wave_day_num"]),
                         "cum_ret_since_launch": float(cum_ret),

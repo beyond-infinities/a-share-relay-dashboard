@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -428,6 +430,31 @@ def save_day_snapshot(
             [payload[c] for c in cols],
         )
     return True
+
+
+class NoteConflict(Exception):
+    """The displayed note is no longer current."""
+
+
+def note_revision(day: str, note: str) -> str:
+    return sha256((day + "\n" + note).encode()).hexdigest()
+
+
+def save_versioned_note(day: str, note: str, revision: str, db_path: Path | str = DEFAULT_DB_PATH) -> str:
+    """Compare and replace an existing day only. Never recreate a moved store."""
+    new_revision = note_revision(day, note)
+    uri = Path(db_path).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=15)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT notes FROM daily_summary WHERE trade_date=?", (day,)).fetchone()
+        if row is None:
+            raise KeyError(day)
+        if note_revision(day, row[0] or "") != revision:
+            raise NoteConflict
+        changed = conn.execute("UPDATE daily_summary SET notes=? WHERE trade_date=?", (note, day))
+        if changed.rowcount != 1:
+            raise NoteConflict
+    return new_revision
 
 
 def update_daily_note(trade_date: str, notes: str, db_path: Path | str = DEFAULT_DB_PATH) -> None:

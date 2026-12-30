@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.storage.availability import load_research_evidence
 from src.storage.duckdb_bars import (
     get_history_stats,
     load_daily_bars_coverage_summary,
@@ -100,4 +101,5 @@ __all__ = [
     "load_recent_market_trade_dates",
     "load_stocks_preclose_on_date",
     "load_stock_kline_duckdb_payload",
+    "load_research_evidence",
 ]

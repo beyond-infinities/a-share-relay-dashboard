@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.storage import duckdb_core
+from src.storage import availability, duckdb_core
 from src.storage.derived_state import derived_transaction
 from src.storage.duckdb_core import DEFAULT_HISTORY_DB_PATH
 
@@ -30,6 +30,7 @@ def upsert_concept_members(
 
 
 def _replace_members(conn, concept_code, concept_name, member_codes, is_noise):
+    availability.start_tracking(conn)
     clean_codes = sorted({str(c).zfill(6) for c in member_codes if c})
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
@@ -50,6 +51,7 @@ def _replace_members(conn, concept_code, concept_name, member_codes, is_noise):
             "INSERT OR REPLACE INTO stock_concepts (concept_code, concept_name, code) SELECT concept_code, concept_name, code FROM tmp_sc"
         )
         conn.unregister("tmp_sc")
+    availability.record_themes(conn, "custom" if concept_code.startswith("CUSTOM_") else "board", concept_code)
     return len(clean_codes)
 
 
@@ -97,6 +99,7 @@ def upsert_f10_stock_concepts(
         cp_rows.append((c_norm, len(seen_bc), now_str))
 
     with derived_transaction(db_path) as conn:
+        availability.start_tracking(conn)
         c_ph = ", ".join(["?"] * len(codes))
         conn.execute(
             f"""CREATE TEMP TABLE changed_boards AS
@@ -141,6 +144,7 @@ def upsert_f10_stock_concepts(
             """,
             [*(member_limits or (None, None)), now_str],
         )
+        availability.record_themes(conn, "f10")
     return len(link_rows)
 
 
@@ -149,8 +153,12 @@ def disable_legacy_sina_concepts(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) 
     if not Path(db_path).exists():
         return
     duckdb_core.init_history_db(db_path)
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with derived_transaction(db_path) as conn:
+        availability.start_tracking(conn)
+        conn.execute("""CREATE TEMP TABLE changed_boards AS SELECT concept_code FROM concept_meta
+                        WHERE concept_code LIKE 'gn_%' AND is_noise != 1""")
         conn.execute("UPDATE concept_meta SET is_noise = 1 WHERE concept_code LIKE 'gn_%'")
+        availability.record_themes(conn, "disable_legacy")
 
 
 def resolve_stock_tokens(
@@ -250,9 +258,15 @@ def delete_custom_theme(concept_code: str, db_path: Path | str = DEFAULT_HISTORY
     if not concept_code.startswith("CUSTOM_") or not Path(db_path).exists():
         return
     duckdb_core.init_history_db(db_path)
-    with duckdb_core.get_history_connection(db_path) as conn:
-        conn.execute("DELETE FROM stock_concepts WHERE concept_code = ?", [concept_code])
-        conn.execute("DELETE FROM concept_meta WHERE concept_code = ?", [concept_code])
+    with derived_transaction(db_path) as conn:
+        _delete_members(conn, concept_code)
+
+
+def _delete_members(conn, concept_code):
+    availability.start_tracking(conn)
+    conn.execute("DELETE FROM stock_concepts WHERE concept_code = ?", [concept_code])
+    conn.execute("DELETE FROM concept_meta WHERE concept_code = ?", [concept_code])
+    availability.record_themes(conn, "custom_delete", concept_code)
 
 
 def load_stock_concept_tags_map(

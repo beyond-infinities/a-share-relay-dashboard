@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 import pandas as pd
@@ -34,7 +36,7 @@ def save_strategy_run(
     with sqlite_core.get_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO strategy_runs (
+            INSERT INTO strategy_runs (
                 run_id, strategy_name, params_json, start_date, end_date,
                 total_return_pct, win_rate, profit_factor, max_drawdown_pct,
                 trade_count, equity_curve_json, created_at
@@ -57,16 +59,17 @@ def save_strategy_run(
         )
 
 
-def load_strategy_runs(limit: int = 30, db_path: Path | str = DEFAULT_DB_PATH) -> pd.DataFrame:
+def load_strategy_runs(limit: int = 30, db_path: Path | str = DEFAULT_DB_PATH, *, include_curve: bool = False) -> pd.DataFrame:
     """Load saved strategy backtest runs ordered newest first."""
     sqlite_core.init_db(db_path)
     with sqlite_core.get_connection(db_path) as conn:
         return pd.read_sql_query(
-            """
+            f"""
             SELECT run_id, strategy_name, start_date, end_date, total_return_pct,
                    win_rate, profit_factor, max_drawdown_pct, trade_count, params_json, created_at
+                   {", equity_curve_json" if include_curve else ""}
             FROM strategy_runs
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, rowid DESC
             LIMIT ?
             """,
             conn,
@@ -82,15 +85,28 @@ def save_strategy_signals(
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
     """Replace EOD probe signals for (trade_date, strategy_name) in SQLite."""
+    return len(store_probe(trade_date, strategy_name, signals_df, notified, db_path))
+
+
+def probe_snapshot(conn, trade_date: str, strategy_name: str) -> tuple:
+    return tuple(map(tuple, conn.execute(
+        "SELECT * FROM strategy_signals WHERE trade_date=? AND strategy_name=? ORDER BY code",
+        (trade_date, strategy_name),
+    )))
+
+
+def store_probe(trade_date: str, strategy_name: str, signals_df: pd.DataFrame,
+                notified: int = 0, db_path: Path | str = DEFAULT_DB_PATH) -> tuple:
+    """Read the exact saved rows inside the replacement transaction."""
     sqlite_core.init_db(db_path)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().isoformat(sep=" ", timespec="microseconds")
     with sqlite_core.get_connection(db_path) as conn:
         conn.execute(
             "DELETE FROM strategy_signals WHERE trade_date = ? AND strategy_name = ?",
             (trade_date, strategy_name),
         )
         if signals_df.empty:
-            return 0
+            return ()
         rows = [
             (
                 trade_date,
@@ -113,7 +129,24 @@ def save_strategy_signals(
             """,
             rows,
         )
-    return len(rows)
+        return probe_snapshot(conn, trade_date, strategy_name)
+
+
+def probe_is_current(trade_date: str, strategy_name: str, snapshot: tuple, *,
+                     mark: bool = False, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
+    path = Path(db_path)
+    if not path.is_file():
+        return False
+    uri = path.resolve().as_uri() + ("?mode=rw" if mark else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
+        if mark:
+            conn.execute("BEGIN IMMEDIATE")
+        if probe_snapshot(conn, trade_date, strategy_name) != snapshot:
+            return False
+        if mark:
+            conn.execute("UPDATE strategy_signals SET notified=1 WHERE trade_date=? AND strategy_name=?",
+                         (trade_date, strategy_name))
+        return True
 
 
 def load_strategy_signals(

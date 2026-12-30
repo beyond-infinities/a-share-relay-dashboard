@@ -10,8 +10,10 @@ import pandas as pd
 def replay_waves(cd_df: pd.DataFrame, mkt_df: pd.DataFrame, min_launch_zt: int):
     mkt_map: dict[str, tuple[float, float, float]] = {}
     for row in mkt_df.itertuples(index=False):
-        emo = float(row.emotion_score) if pd.notna(row.emotion_score) else 50.0
-        prev_emo = float(row.prev_emotion_score) if pd.notna(row.prev_emotion_score) else emo
+        emo = float(row.emotion_score) if pd.notna(row.emotion_score) else float("nan")
+        prev_emo = float(row.prev_emotion_score) if pd.notna(row.prev_emotion_score) else float("nan")
+        if not (0 <= emo <= 100 and 0 <= prev_emo <= 100):
+            emo = prev_emo = 0.0  # No evidence of a drop. The independent break rate still applies.
         zb = float(row.zb_rate) if pd.notna(row.zb_rate) else 0.0
         mkt_map[str(row.trade_date)] = (emo, prev_emo, zb)
 
@@ -29,9 +31,8 @@ def replay_waves(cd_df: pd.DataFrame, mkt_df: pd.DataFrame, min_launch_zt: int):
         zb_rate_list = grp["zb_rate"].fillna(0.0).astype(float).tolist()
         max_h_list = grp["max_height"].fillna(0).astype(int).tolist()
 
-        c_name = str(grp["concept_name"].iloc[0])
-        mem_cnt = int(grp["member_count"].iloc[0])
-        req_zt = max(min_launch_zt, 3 if mem_cnt > 80 else 2)
+        names = grp["concept_name"].astype(str).tolist()
+        counts = grp["member_count"].astype(int).tolist()
 
         active: dict[str, Any] | None = None
         active_days: list[dict[str, Any]] = []
@@ -48,6 +49,7 @@ def replay_waves(cd_df: pd.DataFrame, mkt_df: pd.DataFrame, min_launch_zt: int):
             max_h = max_h_list[i]
 
             if active is None:
+                req_zt = max(min_launch_zt, 3 if counts[i] > 80 else 2)
                 p_start = max(0, i - 3)
                 prev_cnt = i - p_start
                 prev_avg_zt = (sum(zt_list[p_start:i]) / prev_cnt) if prev_cnt > 0 else 0.0
@@ -63,7 +65,7 @@ def replay_waves(cd_df: pd.DataFrame, mkt_df: pd.DataFrame, min_launch_zt: int):
                     active = {
                         "wave_id": wid,
                         "concept_code": c_code_s,
-                        "concept_name": c_name,
+                        "concept_name": names[i],
                         "launch_date": td,
                         "end_date": td,
                         "status": "LAUNCH",
@@ -114,6 +116,7 @@ def replay_waves(cd_df: pd.DataFrame, mkt_df: pd.DataFrame, min_launch_zt: int):
                 {
                     "trade_date": td,
                     "wave_day_num": day_num,
+                    "concept_name": names[i],
                     "zt_count": zt_c,
                     "avg_pct": avg_pct,
                     "zb_rate": zb_rate,
@@ -133,7 +136,9 @@ def replay_waves(cd_df: pd.DataFrame, mkt_df: pd.DataFrame, min_launch_zt: int):
             else:
                 quiet_streak = 0
 
-            if quiet_streak >= 3 or day_num >= 25:
+            ended_today = quiet_streak >= 3 or day_num >= 25
+            active_days[-1]["observable"] = not ended_today or bool(active["sustained_3d"])
+            if ended_today:
                 active["status"] = "ENDED"
                 waves.append(active)
                 wave_days_map[active["wave_id"]] = active_days

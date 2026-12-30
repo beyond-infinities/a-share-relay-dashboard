@@ -1200,7 +1200,7 @@ def _build_view_hints(
     else:
         hints["trades"] = ReadinessHint(view_id="trades", status="ready", severity="ok")
 
-    # 9. strategy (策略实验室 — ui/tab_strategy.py 硬性要求 rebuilt_emotion_days >= 5)
+    # 9. Strategy readiness requires at least five rebuilt emotion days.
     if m.daily_bars_bulk_days == 0:
         hints["strategy"] = ReadinessHint(
             view_id="strategy",

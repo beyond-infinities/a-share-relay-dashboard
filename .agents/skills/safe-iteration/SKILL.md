@@ -1,73 +1,29 @@
 ---
 name: safe-iteration
-description: >-
-  Use when executing medium-to-large features, multi-module refactors, or phased milestones
-  (L2/L3, ≥4 files or cross-layer work) to prevent context window overflow and attention
-  dilution via four-stage isolation (Explorer -> Planner -> Coder -> Reviewer), low-noise
-  verification, and structured cross-session handoff.
+description: 工程主写处理多文件功能、非局部修复、重构或阶段交付时使用，覆盖拆分、独立复核和交接。纯讨论、同步及只读复核不启动开发。
 ---
 
-# Safe Four-Stage Iteration Workflow (`PITFALL #22`)
+# 安全迭代
 
-Use [project subagents](../../../docs/NATIVE_AGENTS.md) only for bounded read-only assignments. `relay_engineer` may assess scope, while a fresh `relay_qa` can independently review actual changes. Only the registered parent writes code. An unavailable custom role must be reported accurately. An independent read-only reviewer with access to the candidate can still complete the review.
+先读[协作约定](../../../docs/AI_COLLABORATION.md#roles)与[迭代规则](../../rules/iteration-discipline.md)。只有用户指定并已登记的主写组织本流程。
 
-Start with `inbox --open --brief` and inspect only relevant IDs. Follow [the request workflow](../../../docs/REQUESTS.md) for confirmed scope, version planning, verification evidence and user acceptance. Preserve ticket IDs and the next action in the handoff. A green test run alone cannot close a ticket.
+## 1. 确定本次可以交付什么
 
-Keep the main conversation clean, sharp, and within a single verifiable checkpoint by separating **exploration**, **planning**, **coding**, and **independent review**.
+- 对照交接、Git、收件箱与[需求流程](../../../docs/REQUESTS.md#single-session)，区分已确认目标、研究假设和本次授权。列出可验收的最小范围、明确不做的事、失败时的回退路径。分级并说明验证办法。
+- 对照[当前决定](../../../DECISIONS.md#governance)检查新旧冲突。先找复用、简化或淘汰重复做法的机会。若涉及新口径、改验收标准、改变用户操作或移除兼容入口，提出有依据的取舍交用户决定。计划退役期间保留可用路径。
 
-## Stage 0 — Scope & Session-Split Gate
+## 2. 查调用链和反例
 
-Before reading broad areas of the codebase:
-1. Estimate touched core files, approximate diff scope, and layers (`src/` engine, `src/storage/` schema, `ui/` pages, live-DB calibration, docs).
-2. **Single-session comfort budget**: **≤ 10–15 core files** ending at one green checkpoint for the required test scope.
-3. If the task crosses both deep backend engine changes and broad multi-page UI wiring / real-DB calibration, **split upfront** into:
-   - **Session A**: core engine + schema/contracts + unit tests;
-   - **Session B**: UI wiring + smoke/E2E tests + real-DB spot-check + living docs.
-4. **Never chain a new phase** into an already-heavy session. Use a fresh chat and the Stage 4 handoff for the next phase.
+- 小范围直接读关键段落。跨多个入口或超过三个文件的调用链可交给只读探索者。给出公开路径和问题，要求 40 行内按「位置和符号、调用方和契约、现有测试、最多五个风险」返回，避免整段源码。最终复核另用未参与实现的独立上下文。
+- 核对[数据契约](../../../docs/DATA_CONTRACTS.md)、[已知陷阱](../../../docs/PITFALLS.md)与兼容门面。按风险在动工前征集反例。说明旧行为、候选行为和如何在临时样本上证伪。未解决的高风险写入先停。
 
-## Stage 1 — Read-Only Exploration
+## 3. 分批修改与验证
 
-For call chains across > 3 files or multi-page UI states, delegate targeted exploration. Follow [AI_COLLABORATION.md](../../../docs/AI_COLLABORATION.md) §§1–2 for roles and authorization.
+- 主会话逐批核对登记和路径后修改。普通重构不自行增加开发者。多人独立工作树仅适用[明确授权的试点](../../../docs/AI_COLLABORATION.md#worktree-developer)。保留现有改动。
+- 小步改动，先运行能暴露问题的离线用例，再核对相邻调用方与错误路径。每批说明变化、证据及剩余风险。保护私有资产，测试不得连接实库。同步维护受影响的契约与文档。
 
-- **Codex**: Use a native subagent with a scoped, read-only assignment. Give it the goal, relevant paths and output limits. If unavailable, the writer may do targeted reads directly. Reserve independent review for a fresh agent.
-- **Antigravity**: Use `invoke_subagent(TypeName="research", ...)`, with `Model="flash"` for discovery and `Model="inherit"` for complex state machines or impact analysis.
-- **Mandatory Explorer Output Contract** (include in the subagent prompt so the return value never bloats the main session):
-  - **Hard cap**: ≤ 40 lines total, zero raw source dumps.
-  - **Required 4 sections**:
-    1. **Target locations**: `path:Lstart-Lend` + key functions/classes.
-    2. **Callers & contracts**: upstream/downstream callers, facade exports (`src/db.py`, `src/history_store.py`, `ui/tab_market.py`), and relevant `DATA_CONTRACTS.md` entries.
-    3. **Existing test coverage**: test files and fixtures to extend or keep green.
-    4. **Risks & edge cases**: ≤ 5 concrete bullets (e.g., `PITFALLS.md` traps, locks, empty-state paths).
+## 4. 收尾
 
-> For localized reads, inspect the relevant files directly.
-
-## Stage 2 — Planner Alignment (Externalize State)
-
-- Ground the change list in the Explorer report + `docs/DATA_CONTRACTS.md` + `docs/PITFALLS.md`.
-- State scope, acceptance criteria and verification plan. For high-risk work, obtain the counterexamples required by the collaboration agreement before coding. Resolve new business definitions with the user. Use a short in-chat plan or Antigravity's `/plan` or `/grill-me` where available.
-
-## Stage 3 — Focused Coder Loop (Low-Noise Discipline)
-
-- **Targeted reads**: For files > 300 lines, pass explicit `StartLine`/`EndLine` ranges instead of re-reading entire files.
-- **Single-threaded writes**: Keep edits sequential in the main session (parallelism is for exploring and reviewing; avoid parallel write agents editing shared contracts/facades).
-- **Low-noise iterative tests**: During coding, run only the relevant test module with compact failure output to prevent tool-output bloat:
-  ```powershell
-  & '.\.venv\Scripts\python.exe' -m pytest tests/test_<target>.py -q --tb=short
-  ```
-- Use the [test scope policy](../../../docs/REQUESTS.md#test-scope) for sign-off. Request a fresh full suite for release.
-
-## Stage 4 — Independent Reviewer Gate & Cross-Session Handoff
-
-1. **Prepare the candidate**: Include required updates to `docs/DATA_CONTRACTS.md` and living docs per `.agents/rules/iteration-discipline.md`. Identify all changed and new files in scope.
-2. **Independent Diff Review**: Apply [diff-review-workflow](../diff-review-workflow/SKILL.md) to the L2/L3 candidate using the current client's review path. The writer verifies findings and fixes confirmed blockers and major issues.
-3. **Verification** Run `py_compile` on changed Python modules, `python -m src.config`, and the required verification plan (0 errors, 0 warnings). Record the scope and any evidence reuse. If files change after review, verify the affected behavior and obtain focused review of the delta, including any late documentation changes.
-4. **Structured Handoff** (whenever pausing or handing off between split sessions, e.g. 3A → 3B):
-   - The registered engineer checks `inbox` and `audit` under [the handoff rules](../../../docs/AI_COLLABORATION.md#roles), then records the checkpoint in gitignored `ENGINEERING.local.md`. Keep private data out of the engineering handoff.
-     ```markdown
-     ### Session Handoff (<Stage>, YYYY-MM-DD)
-     - **HEAD**: `<commit-sha>` on `<branch>` (or working-tree status)
-     - **Done**: <concise bullet list of completed modules & contracts>
-     - **Verified**: required suite and scope (<N> passed, 0 warnings) + <real-DB spot-check if applicable>
-     - **Next Slice**: <exact next session scope & untouched files>
-     - **Next Session Starter**: `核对用户指定的主写、ENGINEERING.local.md 和本地需求，接续 <Next Slice>`
-     ```
+- 复盘本轮哪些问题值得长期预防。可重复的错误优先补测试。需要反复判断才维护规约或技能，先尝试修订、合并或移除旧做法。说明解决的问题、如何验证和何时失效。没有可复用经验时无需新规。
+- 固定候选，核对新文件、暂存差异和范围审计。按 [diff-review-workflow](../diff-review-workflow/SKILL.md) 复核，按[验证计划](../../../docs/REQUESTS.md#test-scope)送验。记录复验、未覆盖项和适用的证据复用。后改的文件包括文档也要补核。
+- 主写收尾查收件箱与审计。在本机 `ENGINEERING.local.md` 记录分支、HEAD、工作区、需求编号、完成项、实际验证范围、待决项、下一阶段与保留范围。复核、用户验收和交付分别留证。

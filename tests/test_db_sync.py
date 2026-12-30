@@ -101,7 +101,7 @@ def test_eod_pipeline_refreshes_trades_only_in_stage_five(tmp_path, monkeypatch)
     dates = list(pd.bdate_range(end="2026-12-10", periods=15).strftime("%Y%m%d"))
     pools = {name: pd.DataFrame() for name in ("zt_pool", "prev_zt_pool", "zb_pool", "dt_pool")}
     monkeypatch.setattr(sync, "get_recent_trade_dates", lambda count, **kw: dates[-count:])
-    monkeypatch.setattr(sync, "fetch_index_series", lambda **kw: {td: {} for td in dates})
+    monkeypatch.setattr(sync, "fetch_index_series", lambda **kw: {td: {"sh_index_close": 3300.0} for td in dates})
     monkeypatch.setattr(sync, "fetch_day_pools", lambda td, **kw: (pools, [], False))
     monkeypatch.setattr(pipeline, "sync_benchmark_indices", Mock(return_value=(0, [])))
     monkeypatch.setattr(pipeline, "sync_anomaly_candidates_qfq", Mock(return_value=(0, 0)))
@@ -126,9 +126,18 @@ def test_eod_pipeline_refreshes_trades_only_in_stage_five(tmp_path, monkeypatch)
     refresh.assert_called_once_with(db_path=sql)
 
 
+def test_missing_close_does_not_complete_a_new_day(tmp_path, monkeypatch):
+    day, sql = "20261210", tmp_path / "market.db"
+    pools = {name: pd.DataFrame() for name in ("zt_pool", "prev_zt_pool", "zb_pool", "dt_pool")}
+    monkeypatch.setattr(sync, "fetch_index_series", lambda **kw: {day: {"sh_index_close": float("nan")}})
+    monkeypatch.setattr(sync, "fetch_day_pools", lambda td, **kw: (pools, [], False))
+    result = sync.sync_trade_dates([day], db_path=sql, refresh_trades=False)
+    assert result.failed_dates == [day] and not result.synced_dates and not db.list_synced_dates(sql)
+
+
 def test_sync_skips_partial_transient_failure(tmp_path, monkeypatch):
     db_file = tmp_path / "fail_guard.db"
-    monkeypatch.setattr(sync, "fetch_index_series", lambda start_date, end_date, bypass_proxy=False: {})
+    monkeypatch.setattr(sync, "fetch_index_series", lambda **kw: {"20261207": {"sh_index_close": 3300.0}})
     monkeypatch.setattr(
         sync,
         "fetch_day_pools",

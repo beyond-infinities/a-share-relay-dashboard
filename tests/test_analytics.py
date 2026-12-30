@@ -162,7 +162,6 @@ def test_emotion_score_freeze_and_hot():
 
 
 def test_prev_lianban_display_does_not_use_first_board_as_proxy():
-    summary = {"prev_lb_count": 0, "prev_lb_avg_pct": 6.25, "prev_lb_win_rate": 100.0, "promo_lb_rate": 100.0}
     first_board = pd.DataFrame(
         {
             "yesterday_lianban": [1, 1],
@@ -170,6 +169,10 @@ def test_prev_lianban_display_does_not_use_first_board_as_proxy():
             "today_promoted": [0, 0],
         }
     )
+    today = pd.DataFrame({"name": ["高标", "首板"], "lianban_count": [3, 1]})
+    summary = build_daily_summary(today, first_board, pd.DataFrame(index=[0]), pd.DataFrame(), pd.DataFrame())
+    assert summary["prev_lb_count"] == 0
+    assert (summary["prev_lb_avg_pct"], summary["prev_lb_win_rate"]) == (6.25, 100.0)
     display = prepare_prev_lianban_display(summary, first_board)
     assert display["prev_lb_sample_status"] == "missing"
     assert display["prev_lb_avg_pct"] is None

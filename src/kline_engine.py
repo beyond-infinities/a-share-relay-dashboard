@@ -24,8 +24,9 @@ from src.anomaly_monitor import (
     compute_stock_anomaly_metrics,
     get_benchmark_for_code,
 )
-from src.common.baostock_client import baostock_session, fetch_bs_table
+from src.common.baostock_client import baostock_session, checked_table, fetch_bs_table
 from src.common.stock_codes import classify_board_and_limit, to_bs_code
+from src.daily_coverage import validate_bars
 from src.common.tx_quotes import (
     clear_live_bar_cache,
     fetch_tx_live_bar,
@@ -34,15 +35,12 @@ from src.common.tx_quotes import (
 from src.db import DEFAULT_DB_PATH, get_connection, init_db, list_synced_dates
 from src.history_store import (
     DEFAULT_HISTORY_DB_PATH,
+    get_history_connection,
     init_history_db,
     load_index_daily_bars,
-    load_stock_kline,
     load_stock_kline_duckdb_payload,
-    load_sync_checkpoints,
-    update_sync_checkpoints,
-    upsert_daily_bars,
 )
-from src.history_sync import annotate_bars_limit_and_lianban
+from src.history_sync import HistorySyncReport, _flush_baostock_batch, annotate_bars_limit_and_lianban
 
 MA_WINDOWS: tuple[int, ...] = (3, 5, 7, 20, 30, 250)
 
@@ -175,12 +173,73 @@ def adjust_executions_to_qfq(
     return out
 
 
+def _daily_window(code, db_path, lookback_days, full_years_if_empty):
+    latest = None
+    if Path(db_path).is_file():
+        with get_history_connection(db_path, read_only=True) as conn:
+            latest = conn.execute("SELECT MAX(trade_date) FROM daily_bars WHERE code=?", [code]).fetchone()[0]
+    end = pd.Timestamp.now().normalize()
+    if latest:
+        last = pd.to_datetime(latest, format="%Y%m%d")
+        if last > end or last.strftime("%Y%m%d") != latest:
+            raise ValueError("本地日线末日异常")
+        start = last - timedelta(days=max(25, int(lookback_days)))
+    else:
+        start = end - timedelta(days=int(full_years_if_empty * 366))
+    return start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), latest or ""
+
+
+def single_stock_window(code: str, db_path: Path | str) -> tuple[str, str]:
+    """Preview the default request without initializing, fetching or writing anything."""
+    return _daily_window(code, db_path, 35, 3)[:2]
+
+
+class SingleStockGap(ValueError):
+    def __init__(self, dates: list[str]):
+        super().__init__("已知交易日缺少该股日线，未更新行情或断点。")
+        self.dates = dates
+
+
+def _checked_stock_checkpoint(db_path, code, returned, latest, start):
+    """Check the predecessor, fetched interval and cached tail against locally known sessions."""
+    first = min(returned)
+    with get_history_connection(db_path, read_only=True) as conn:
+        row = conn.execute("SELECT last_synced_date FROM sync_checkpoint WHERE code=?", [code]).fetchone()
+        checkpoint = row[0] if row else ""
+        prior, earliest = conn.execute("""
+            SELECT MAX(trade_date) FILTER (WHERE trade_date < ?),
+                   MIN(trade_date) FILTER (WHERE trade_date >= ?)
+            FROM daily_bars WHERE code=?
+        """, [start, start, code]).fetchone()
+        # A newer spot quote is not evidence that the gap after the checkpoint was filled.
+        lower = min(first, prior or earliest or first)
+        if checkpoint and max(returned) > checkpoint:
+            lower = min(lower, checkpoint)
+        # Do not infer a listing date or require a bar beyond the last observed one.
+        known = conn.execute("""
+            WITH market AS (
+                SELECT trade_date FROM daily_bars
+                UNION ALL SELECT trade_date FROM index_daily_bars
+                UNION ALL SELECT trade_date FROM hist_market_daily
+            )
+            SELECT trade_date FROM market
+            WHERE trade_date BETWEEN ? AND ? AND regexp_full_match(trade_date, '[0-9]{8}')
+              AND try_strptime(trade_date, '%Y%m%d') IS NOT NULL
+            EXCEPT SELECT trade_date FROM daily_bars WHERE code=? AND tradestatus IN (0, 1)
+        """, [lower, max(latest, max(returned)), code]).fetchall()
+        missing = sorted(day for day, in known if day not in returned)
+        if missing:
+            raise SingleStockGap(missing)
+        return checkpoint
+
+
 def sync_single_stock_recent_bars(
     code: str,
     *,
     lookback_days: int = 35,
     full_years_if_empty: int = 3,
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+    expected_window: tuple[str, str] | None = None,
 ) -> tuple[int, str]:
     """Fast single-stock incremental Baostock sync straight into DuckDB `daily_bars` (~0.5s).
 
@@ -192,16 +251,10 @@ def sync_single_stock_recent_bars(
     bc = to_bs_code(c)
     init_history_db(db_path)
 
-    existing = load_stock_kline(c, db_path=db_path)
-    end_dt = pd.Timestamp.now()
-    end_dash = end_dt.strftime("%Y-%m-%d")
-
-    if not existing.empty:
-        local_max = str(existing["trade_date"].max())
-        start_dt = pd.to_datetime(local_max) - timedelta(days=max(25, int(lookback_days)))
-    else:
-        start_dt = end_dt - timedelta(days=int(full_years_if_empty * 366))
-    start_dash = start_dt.strftime("%Y-%m-%d")
+    start, end, latest = _daily_window(c, db_path, lookback_days, full_years_if_empty)
+    if expected_window is not None and expected_window != (start, end):
+        raise ValueError("单股日线回查范围已变化")
+    start_dash, end_dash = (pd.Timestamp(day).strftime("%Y-%m-%d") for day in (start, end))
 
     fields = "date,code,open,high,low,close,preclose,volume,amount,turn,pctChg,isST,tradestatus"
     with baostock_session(timeout=15.0) as bs:
@@ -213,13 +266,22 @@ def sync_single_stock_recent_bars(
             frequency="d",
             adjustflag="3",
         )
-        if rs.error_code != "0":
-            raise RuntimeError(f"Baostock 拉取 {bc} 失败: {rs.error_msg}")
-        raw = fetch_bs_table(rs)
+        raw = checked_table(rs, reader=fetch_bs_table)
 
     if raw.empty:
-        return 0, str(existing["trade_date"].max()) if not existing.empty else ""
+        return 0, latest
 
+    if not set(fields.split(",")) <= set(raw.columns):
+        raise ValueError("单股日线字段缺失")
+    dates = raw["date"].astype(str)
+    parsed = pd.to_datetime(dates, format="%Y-%m-%d", errors="coerce")
+    if not dates.eq(parsed.dt.strftime("%Y-%m-%d")).all():
+        raise ValueError("单股日线日期无效")
+    validate_bars(raw, bc, start, end, None)
+    prices = raw.loc[raw.tradestatus.astype(str) == "1", ["open", "high", "low", "close"]].astype(float)
+    if not (prices.low.le(prices[["open", "close"]].min(axis=1)) &
+            prices.high.ge(prices[["open", "close"]].max(axis=1))).all():
+        raise ValueError("单股日线开收盘价超出高低价区间")
     norm = pd.DataFrame(
         {
             "trade_date": raw["date"].astype(str).str.replace("-", "", regex=False),
@@ -237,14 +299,14 @@ def sync_single_stock_recent_bars(
             "tradestatus": raw["tradestatus"],
         }
     )
-    annotated = annotate_bars_limit_and_lianban(norm)
-    written = upsert_daily_bars(annotated, db_path=db_path)
-
-    max_td = str(annotated["trade_date"].max())
-    cps = load_sync_checkpoints(db_path=db_path)
-    prev_cp = cps.get(c, "")
-    if max_td > prev_cp:
-        update_sync_checkpoints([(c, max_td, len(annotated))], db_path=db_path)
+    first_td, max_td = norm["trade_date"].min(), norm["trade_date"].max()
+    prev_cp = _checked_stock_checkpoint(db_path, c, set(norm.trade_date), latest, start)
+    checkpoints = [(c, max_td, len(norm))] if max_td > prev_cp else []
+    # Reuse the batch path so a partial overlap cannot reset an existing streak.
+    written = _flush_baostock_batch(
+        [norm], [(c, first_td, max_td)], checkpoints, report=HistorySyncReport(),
+        end_ymd=end, db_path=db_path, source="kline",
+    )
 
     clear_live_bar_cache(c)
     return written, max_td

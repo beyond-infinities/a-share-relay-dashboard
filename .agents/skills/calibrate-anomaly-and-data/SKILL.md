@@ -1,20 +1,18 @@
 ---
 name: calibrate-anomaly-and-data
-description: >-
-  Use when verifying post-close data freshness in market.db/history.duckdb or
-  calibrating severe abnormal fluctuation (10d 100% / 30d 200% deviation and
-  T+1..T+5 trigger space) against real broker terminal figures for specific stocks.
+description: 核对盘后数据新鲜度、严重异动候选与指定股日终端差异时使用。默认只读，刷新须另有同步授权。
 ---
 
-# Calibrate Anomaly & Post-Close Data (Skeleton)
+# 异动与数据校准
 
-Apply [the session roles](../../../docs/AI_COLLABORATION.md#roles). Read-only checks stop before any refresh or record update. Only the authorized sync role may run step 3 or update its handoff after `check sync STATUS.local.md`. Route engineering changes through `request sync`.
+按[角色表](../../../docs/AI_COLLABORATION.md#roles)确认范围。先核实本机配置、目标日、股日与可用材料。只读校准使用已授权的只读连接或给定样本。不要调用会初始化或迁移库的入口，例如 `scan_market_severe_anomalies()` 会先调用 `init_history_db()`。
 
-> Status: Minimal scaffold — expand with concrete diagnostic scripts/checklists as edge cases arise.
+## 核对差异
 
-## Outline
+1. 按[数据契约](../../../docs/DATA_CONTRACTS.md)核对目标日 `daily_summary`、`daily_bars`、`recent_qfq_bars` 和四个监管基准的 `index_daily_bars`。逐项列出实际数据日、窗口连续性、停牌和缺项。全表最新日不能证明目标股日完整。
+2. 对照板块对应指数、前复权收盘、窗口起点、10 日和 30 日偏离、T+1 至 T+5 空间和终端时点。使用未舍入值比较，单独核对显示精度。区分候选筛选、临近、触线与证据不足，空结果限定在可计算样本。
+3. 检查预筛改动时，在临时样本跳过涨幅粗筛，保留相同资格、日期与基准约束，逐股精算作对照。比较候选集合和偏离值，覆盖边界、除权、缺指数、停牌与补行情。定位差异到输入、计算或显示。复现或修复由主写扩展[离线测试](../../../tests/test_anomaly.py)。
 
-1. **Resolve Active DB Paths & Check Freshness**: Run `& '.\.venv\Scripts\python.exe' -m src.config` (or call `src.config.load_local_config()`) to confirm active `market_db_path` / `history_db_path`, then inspect latest `trade_date` across SQLite `market.db` (`daily_summary`), DuckDB `daily_bars`, `index_daily_bars` (4 exchange benchmarks), and `recent_qfq_bars`.
-2. **Verify Reference Stock**: Compare a benchmark stock's forward-adjusted (前复权) close, benchmark index return (`sh000002` / `sz399107` / `sz399102` / `sh000688`), 10d/30d rolling max deviation, and `T+1..T+5` trigger ratios via `src/anomaly_monitor.py`.
-3. **Refresh Stale Candidate Data**: If `recent_qfq_bars` lags `as_of_date`, run `sync_benchmark_indices()` and `sync_anomaly_candidates_qfq()` (Baostock `adjustflag='2'` + `qt.gtimg.cn` batch top-up; avoid `web.ifzq.gtimg.cn` concurrency).
-4. **Validate & Record Locally**: Confirm 2-decimal percentage alignment and passing `pytest tests/test_anomaly.py`; write machine-specific sync dates or stock calibration snapshots ONLY to gitignored `STATUS.local.md` (never `STATUS.md`).
+## 缺数时
+
+仅要求解释时，列出待核数据后停止。只有同步角色获准刷新相应范围时，才通过现有流程补基准或候选前复权数据，核对任务结果后用相同股日重验。不随附分钟线。仅在获准且通过 `check sync STATUS.local.md` 后更新本机同步记录。工程问题用 `request sync` 脱敏提报，不把终端材料或实盘值写进公版。

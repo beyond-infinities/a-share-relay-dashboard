@@ -31,9 +31,12 @@ function DiscussionPanel({ date, discussion: d, sections }: {
   const title = (q: Question) => sections.find(s => s.key === q.section)?.title;
   const thread = chosen ? chosen.thread : d.thread;
   const done = questions.filter(q => q.minutes.length || q.disposition).length;
-  const prompt = (chosen
-    ? `请用 $relay-discussion 接续 ${date} 的${title(chosen)}，题号 ${chosen.id}。先核对原稿版本和最新纪要。`
-    : `请用 $relay-discussion 接续 ${date}，读取当日清单，我想追加一个问题。`) + "\n原稿 " + d.revision;
+  const prompt = [
+    `请在源码主工作树中用 $relay-discussion 接续 ${date} 的复盘。`,
+    chosen ? `章节 ${chosen.section}，题号 ${chosen.id}。` : "请先读取当日清单。",
+    `原稿指纹 ${d.revision}`,
+    "此消息仅用于定位。请先核对目标数据目录、原稿和最新讨论。目标不明、版本不符或没有当日保存授权时保持只读。",
+  ].join("\n");
 
   return <aside className="journal-discussion">
     <h3>逐题讨论 <span className="tag">已归位或讨论 {done}/{questions.length}</span></h3>
@@ -46,13 +49,14 @@ function DiscussionPanel({ date, discussion: d, sections }: {
       <p className="amber">尚未归位　{d.stage_end.omissions.join("、")}，暂不建议换会话。</p>}
     {chosen ? <select aria-label="按重要程度选择讨论题" value={chosen.id} onChange={e => setChoice(e.target.value)}>
       {questions.map(q => <option key={q.id} value={q.id}>{title(q)} · {q.id} · {progress(q)}　{q.title}</option>)}
-    </select> : <p>当前清单为空，可在复盘会话中追加问题。</p>}
+    </select> : <p>当前清单为空，接续语仅定位当日原稿。</p>}
     <div className="journal-actions">
       <CopyText key={prompt} text={prompt} label="复制接续语" />
       {thread && <a className="accent" href={"codex://threads/" + thread}>在 Codex 打开复盘会话 ↗</a>}
     </div>
-    <details><summary>查看接续语</summary><p>{prompt}</p>
-      <small>原会话不可用时，在本项目新开复盘会话，授权保存当日讨论后粘贴接续语。</small></details>
+    <small>请手动粘贴接续语。原会话无法打开时，在源码主工作树中新开复盘会话。
+      复制或打开会话不会授权写入。</small>
+    <details><summary>查看接续语</summary><p>{prompt}</p></details>
     <div className="journal-decisions">
       {d.decisions.map(item => <div key={item.title}>
         <div className="journal-actions">{item.title}<span className={item.entries.length ? "accent" : "muted"}>
@@ -66,7 +70,7 @@ function DiscussionPanel({ date, discussion: d, sections }: {
 function Report({ date, data }: { date: string; data: Review }) {
   const { report, discussion } = data;
   if (report.status !== "ready") return <p className="journal-body muted">{report.status === "missing"
-    ? "当日暂无报告。复盘会话保存原稿后会自动显示。"
+    ? "当前数据目录中没有当日原稿。仍可编辑笔记或生成本地五段草稿。"
     : report.status === "date_mismatch" ? "原稿日期与所选日不符，已隐藏内容。" : "原稿格式异常或无法读取，已隐藏内容。"}</p>;
   return <div className="journal-body report-grid">
     <div>{report.sections.map((s, i) => <article key={s.key}>
@@ -169,6 +173,8 @@ export default function JournalReview({ date }: { date: string }) {
           {review?.report.status === "ready" && <button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
             {collapsed ? "展开报告" : "收起报告"}</button>}
         </div></div>
+      <p className="journal-scope">轻量版可查看已有原稿与纪要。仅获授权的源码复盘会话能自动保存纪要。
+        两版默认使用不同的数据目录，记录不会自动互传。</p>
       {review ? <div hidden={collapsed && review.report.status === "ready"}><Report date={date} data={review} /></div> :
         <p className="journal-body muted">{error ? "报告与草稿暂时无法读取，请检查服务是否使用本机配置的双库。" : "正在读取当日复盘…"}</p>}
     </section>

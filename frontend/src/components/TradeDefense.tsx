@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { failure, workspace } from "../api/workspace";
 import "./TradeDefense.css";
 
@@ -29,12 +29,18 @@ function related(rules:Rule[], terms:string) {
   }).filter(r=>r.hits.length).sort((a,b)=>b.hits.length-a.hits.length).slice(0,4);
 }
 
-export default function TradeDefense({id,revision}:{id:number;revision:string}) {
+export default function TradeDefense({id,revision,locked,track}:{
+  id:number;revision:string;locked:boolean;track:(state:{dirty:boolean;saving:boolean})=>void;
+}) {
   const [open,show]=useState(false), [index,pick]=useState(0), [reload,refresh]=useState(0);
   const [fills,setFills]=useState<Review["rows"]>([]);
   const [view,setView]=useState<Review>(), [answers,edit]=useState<Answer[]>([]), [refs,cite]=useState<string[]>([]);
   const [error,fail]=useState(""), [notice,note]=useState(""), [saving,save]=useState(false);
   const [dirty,change]=useState(false), [search,query]=useState("");
+  useLayoutEffect(()=>{
+    track({dirty:open&&dirty,saving});
+    return ()=>track({dirty:false,saving:false});
+  },[track,open,dirty,saving]);
   const load=(r:Review)=>{
     if(r.id!==id || r.revision!==revision || r.index!==index || !r.rows[index] || !r.stamp) throw new TypeError();
     const last=r.history[r.history.length-1];
@@ -58,7 +64,7 @@ export default function TradeDefense({id,revision}:{id:number;revision:string}) 
     return ()=>c.abort();
   },[open,id,revision,index,reload]);
   const submit=async()=>{
-    if(!view || saving)return;
+    if(!view || saving || locked)return;
     save(true); fail(""); note("");
     try{
       const data=await workspace<Review>("trade-defense-save",{id,revision,index,stamp:view.stamp,answers,citations:refs});
@@ -68,7 +74,11 @@ export default function TradeDefense({id,revision}:{id:number;revision:string}) 
       load(data); note("已核对本机存档 · 第 "+data.history.length+" 版");
     }catch(e){fail(failure(e));}finally{save(false);}
   };
-  const leave=()=>!dirty || window.confirm("这笔答辩未保存，放弃本次修改？");
+  const leave=()=>{
+    if(dirty && !window.confirm("这笔答辩未保存，放弃本次修改？"))return false;
+    change(false);
+    return true;
+  };
   const rules=view?.handbook.entries || [];
   const automatic=related(rules,[view?.tag,...answers.slice(0,3).map(a=>a.text)].join(" "));
   const matches=search.trim()? rules.filter(r=>[r.title,r.id,r.category,r.scope].join(" ").toLowerCase()
@@ -77,13 +87,13 @@ export default function TradeDefense({id,revision}:{id:number;revision:string}) 
   const row=view?.rows[index], count=answers.filter(a=>a.source!=="未答").length;
   return <section className="defense">
     <div className="tool-row"><strong>逐笔答辩</strong><small>成交时间仅作定位 · 自述与当时证据分列</small>
-      <button type="button" disabled={saving} onClick={()=>{if(!open||leave())show(!open);}}>{open?"收起":"开始 / 续答"}</button></div>
-    {open && error && <p role="alert">{error} <button disabled={saving} onClick={()=>{if(leave())refresh(n=>n+1);}}>重新读取</button></p>}
-    {open && !view && error && fills.length>1 && <select aria-label="切换到其他成交" value={index} onChange={e=>pick(Number(e.target.value))}>
+      <button type="button" disabled={saving||locked} onClick={()=>{if(!open||leave())show(!open);}}>{open?"收起":"开始 / 续答"}</button></div>
+    {open && error && <p role="alert">{error} <button disabled={saving||locked} onClick={()=>{if(leave())refresh(n=>n+1);}}>重新读取</button></p>}
+    {open && !view && error && fills.length>1 && <select disabled={locked} aria-label="切换到其他成交" value={index} onChange={e=>pick(Number(e.target.value))}>
       {fills.map((r,i)=><option key={i} value={i}>第 {i+1} 笔 · {r.day} {r.time||"时间待核"}</option>)}
     </select>}
     {open && !view && !error && <p>正在核对成交归属…</p>}
-    {open && view && row && <fieldset disabled={saving}>
+    {open && view && row && <fieldset disabled={saving||locked}>
       <div className="tool-row"><select aria-label="选择答辩成交" value={index} onChange={e=>{if(leave()){setView(undefined);pick(Number(e.target.value));}}}>
         {view.rows.map((r,i)=><option key={i} value={i}>第 {i+1} 笔 · {r.day} {r.time||"时间待核"} · {r.side==="BUY"?"买":"卖"} {r.quantity} 股 × {r.price}</option>)}
       </select><small>{count}/5 已回应 · {view.history.length} 个版本</small></div>

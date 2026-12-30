@@ -438,6 +438,15 @@ def compute_stock_anomaly_metrics(
     Expects chronological arrays of length N >= 2 where the last element is today (T).
     Returns None if insufficient valid price/index data.
     """
+    current = _deviations(closes, precloses, pct_chgs, index_closes)
+    if current is None:
+        return None
+    adj, metrics = current
+    return _with_forecast(adj, index_closes, limit_pct, metrics)
+
+
+def _deviations(closes, precloses, pct_chgs, index_closes):
+    """Compute both exact windows for every comparable stock before any threshold test."""
     n = len(closes)
     if n < 2 or closes[-1] <= 0 or not np.isfinite(closes[-1]):
         return None
@@ -478,6 +487,22 @@ def compute_stock_anomaly_metrics(
     best_30_dev = float(round(best_30_dev, 2)) if best_30_k > 0 else 0.0
     triggered_10d = bool(best_10_dev >= 100.0)
     triggered_30d = bool(best_30_dev >= 200.0)
+    return adj, {
+        "close": round(close_t, 2),
+        "dev_10d": best_10_dev,
+        "dev_10d_days": best_10_k,
+        "dev_30d": best_30_dev,
+        "dev_30d_days": best_30_k,
+        "triggered_10d": triggered_10d,
+        "triggered_30d": triggered_30d,
+    }
+
+
+def _with_forecast(adj, index_closes, limit_pct, metrics):
+    """Projections and labels cannot affect membership of either window."""
+    close_t, idx_t, t_idx = float(adj[-1]), float(index_closes[-1]), len(adj) - 1
+    best_10_dev, best_30_dev = metrics["dev_10d"], metrics["dev_30d"]
+    triggered_10d, triggered_30d = metrics["triggered_10d"], metrics["triggered_30d"]
 
     # 2. Forecast T+1 .. T+5 trigger price, ratio (P_trig / Close_T), and headroom %
     # On future trading day T+d, assuming future index stays flat (I_{T+d} = I_T):
@@ -548,13 +573,7 @@ def compute_stock_anomaly_metrics(
         badge = f"🟠 临近异动(10日{best_10_dev:.2f}%)"
 
     return {
-        "close": round(close_t, 2),
-        "dev_10d": best_10_dev,
-        "dev_10d_days": best_10_k,
-        "dev_30d": best_30_dev,
-        "dev_30d_days": best_30_k,
-        "triggered_10d": triggered_10d,
-        "triggered_30d": triggered_30d,
+        **metrics,
         "zt_tomorrow_triggers": zt_tomorrow_triggers,
         "status_label": status_lbl,
         "alert_badge": badge,
@@ -604,10 +623,8 @@ def _merge_overlay_bars(frames: list[pd.DataFrame]) -> tuple[pd.DataFrame, list[
     return merged, blended_dates
 
 
-def _scan_bars(conn, min_window_date: str, duck_cutoff_td: str, min_10d_dev: float, min_30d_dev: float,
-               extra_codes: list[str] | None = None) -> pd.DataFrame:
-    """Shared SQL prefilter. Supplementary quotes never bypass the daily non-ST check."""
-    sql_min_gain = max(0.20, (min(float(min_10d_dev), float(min_30d_dev)) - 30.0) / 100.0)
+def _scan_bars(conn, min_window_date: str, duck_cutoff_td: str) -> pd.DataFrame:
+    """Only filter eligibility. Raw price ranges cannot bound adjusted relative returns."""
     return conn.execute(
         """
         WITH recent AS (
@@ -623,11 +640,6 @@ def _scan_bars(conn, min_window_date: str, duck_cutoff_td: str, min_10d_dev: flo
             GROUP BY code
             HAVING MAX(is_st) = 0
                AND MIN(close) > 0
-               AND (
-                   (arg_max(close, trade_date) / MIN(close) - 1.0) >= ?
-                   OR (MAX(close) / MIN(close) - 1.0) >= 0.85
-                   OR code IN (SELECT unnest(?::VARCHAR[]))
-               )
         )
         SELECT r.trade_date, r.code, COALESCE(m.name, '') AS name, COALESCE(m.industry, '') AS industry,
                r.close, r.preclose, r.pct_chg, r.lianban_count
@@ -636,7 +648,7 @@ def _scan_bars(conn, min_window_date: str, duck_cutoff_td: str, min_10d_dev: flo
         LEFT JOIN stock_meta m ON r.code = m.code
         ORDER BY r.code ASC, r.trade_date ASC
         """,
-        [min_window_date, duck_cutoff_td, sql_min_gain, extra_codes or []],
+        [min_window_date, duck_cutoff_td],
     ).df()
 
 
@@ -679,10 +691,14 @@ def scan_market_severe_anomalies(
             return res
         min_window_date = str(d_rows[-1][0])
 
-        # Fast current-state SQL pre-filter: use latest close (`arg_max`) vs 45d min close
-        # with a generous -30% index-drop safety margin (plus MAX/MIN >= 0.85 fallback for extreme splits).
-        # Cuts bull-market candidate scans from ~3,400 stocks down to ~200 stocks (>10x speedup) with 100% parity.
-        bars_df = _scan_bars(conn, min_window_date, duck_cutoff_td, min_10d_dev, min_30d_dev)
+        bars_df = _scan_bars(conn, min_window_date, duck_cutoff_td)
+        # A cache-only or blended row must not reintroduce a known ST security.
+        st_codes = {r[0] for r in conn.execute("""
+            SELECT DISTINCT code FROM daily_bars
+            WHERE trade_date BETWEEN ? AND ? AND is_st != 0
+              AND regexp_full_match(trade_date, '[0-9]{8}')
+              AND try_strptime(trade_date, '%Y%m%d') IS NOT NULL
+        """, [min_window_date, duck_cutoff_td]).fetchall()}
 
         tot_non_st = conn.execute(
             "SELECT COUNT(DISTINCT code) FROM daily_bars WHERE trade_date = ? AND is_st = 0 AND tradestatus = 1",
@@ -784,6 +800,8 @@ def scan_market_severe_anomalies(
             ["code", "trade_date"], ascending=True
         )
 
+    if st_codes:
+        bars_df = bars_df.loc[~bars_df.code.isin(st_codes)]
     if bars_df.empty:
         return res
 
@@ -799,7 +817,16 @@ def _evaluate_candidates(
     alert_rows: list[dict[str, Any]] = []
     badge_map: dict[str, str] = {}
 
-    for code_raw, grp in bars_df.groupby("code", sort=False):
+    # Normalize once. Keep the original groups for metadata and QFQ-only
+    # codes, including codes with no non-null daily close.
+    daily = bars_df.dropna(subset=["close"]).sort_values(["code", "trade_date"])
+    indices = daily.groupby("code", sort=False).indices
+    dates = daily["trade_date"].astype(str).to_numpy()
+    closes = pd.to_numeric(daily["close"], errors="coerce").to_numpy(dtype=float)
+    pre = pd.to_numeric(daily["preclose"], errors="coerce").to_numpy(dtype=float)
+    pct = pd.to_numeric(daily["pct_chg"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    for code_raw, rows in bars_df.groupby("code", sort=False).indices.items():
         code_s = str(code_raw).zfill(6)
         bench = get_benchmark_for_code(code_s)
         if bench is None:
@@ -810,8 +837,8 @@ def _evaluate_candidates(
             continue
 
         # Prefer exact Tencent forward-adjusted (前复权) series when cached and at least as fresh as DuckDB bars
-        g_bars = grp.dropna(subset=["close"]).sort_values("trade_date")
-        max_bar_d = str(g_bars["trade_date"].iloc[-1]) if not g_bars.empty else ""
+        loc = indices.get(code_raw)
+        max_bar_d = dates[loc[-1]] if loc is not None else ""
         qfq_g = qfq_by_code.get(code_s)
         use_qfq = (
             qfq_g is not None
@@ -825,12 +852,10 @@ def _evaluate_candidates(
             raw_pre = np.concatenate(([raw_closes[0]], raw_closes[:-1]))
             raw_pct = np.where(raw_pre > 0, (raw_closes / raw_pre - 1.0) * 100.0, 0.0)
         else:
-            if len(g_bars) < 2:
+            if loc is None or len(loc) < 2:
                 continue
-            tds = g_bars["trade_date"].astype(str).tolist()
-            raw_closes = pd.to_numeric(g_bars["close"], errors="coerce").to_numpy(dtype=float)
-            raw_pre = pd.to_numeric(g_bars["preclose"], errors="coerce").to_numpy(dtype=float)
-            raw_pct = pd.to_numeric(g_bars["pct_chg"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            tds = dates[loc].tolist()
+            raw_closes, raw_pre, raw_pct = closes[loc], pre[loc], pct[loc]
 
         # Align stock dates to available benchmark index dates
         idx_vals = np.array([bench_series.get(td, np.nan) for td in tds], dtype=float)
@@ -856,16 +881,10 @@ def _evaluate_candidates(
         pct_v = raw_pct[valid_mask]
         idx_v = idx_vals[valid_mask]
 
-        m = compute_stock_anomaly_metrics(
-            dates=tds_v,
-            closes=closes_v,
-            precloses=pre_v,
-            pct_chgs=pct_v,
-            index_closes=idx_v,
-            limit_pct=lim_pct,
-        )
-        if m is None:
+        current = _deviations(closes_v, pre_v, pct_v, idx_v)
+        if current is None:
             continue
+        adj, m = current
         if calendar is not None:
             # The read-only adapter tracks evaluable candidates separately from universe size.
             res.scanned_stocks += 1
@@ -875,6 +894,7 @@ def _evaluate_candidates(
         if not (near_10 or near_30 or m["triggered_10d"] or m["triggered_30d"]):
             continue
 
+        m = _with_forecast(adj, idx_v, lim_pct, m)
         if near_10 or m["triggered_10d"]:
             res.near_10d_count += 1
         if m["triggered_10d"]:
@@ -886,6 +906,7 @@ def _evaluate_candidates(
         if m["zt_tomorrow_triggers"]:
             res.zt_tomorrow_trigger_count += 1
 
+        grp = bars_df.iloc[rows]
         name_vals = [str(v) for v in grp["name"].dropna().tolist() if str(v).strip()]
         ind_vals = [str(v) for v in grp["industry"].dropna().tolist() if str(v).strip()]
         name_s = name_vals[-1] if name_vals else ""

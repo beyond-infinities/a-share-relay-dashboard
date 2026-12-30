@@ -16,16 +16,20 @@ FILE_TESTS = {
     "README.md": "tests/test_config.py",
     "docs/AI_COLLABORATION.md": "tests/test_agent_coordination.py",
     "scripts/experience_frontend.py": FRONTEND,
+    "frontend/src/components/WorkbenchExtension.tsx": "tests/test_workbench_extension.py",
+    "frontend/src/components/StrategyPage.tsx": "tests/test_workbench_extension.py",
 }
 CRITICAL = {
     "analytics", "anomaly_monitor", "anomaly_projection", "config", "db", "history_store",
     "history_sync", "migrations", "pipeline", "sync", "sync_jobs", "quick_sync", "strategy_engine",
+    "strategy_contract", "research_trace", "research_runs", "trade_matching", "trade_ledger",
     "strategies", "theme_engine", "trade_analytics", "trade_importer", "tzzb_reconciliation",
     "position_assets", "position_review", "position_fields", "trade_result_evidence", "review_files",
     "review_automation", "review_schedule", "job_logger", "notifier", "kline_engine", "concept_sync",
     "cycle_evidence", "market_breadth", "relay_market_sample", "trade_execution_evidence",
     "diagnostics", "experience_journal", "experience_strategy", "experience_sync",
     "experience_trades", "experience_workspace", "review_discussion", "review_plans",
+    "workspace_contract", "experience_corrections", "experience_themes",
     "review_draft", "review_intraday",
 }
 TEST_NAME = re.compile(r"tests/test_[A-Za-z0-9_]+\.py")
@@ -151,9 +155,6 @@ def select(paths, public):
                 return full("uncovered_module", frontend)
             tests.update(covered)
             cross |= any(not p.startswith("tests/") and p != path for p in affected)
-            if any(p.startswith("ui/") for p in affected):
-                cross = True
-                tests.update(("tests/test_ui_navigation.py", "tests/test_ui_smoke.py"))
     if cross:
         tests.add(CONTRACT)
     if not tests or not all(p in public and TEST_NAME.fullmatch(p) for p in tests):

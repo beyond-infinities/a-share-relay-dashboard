@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from pathlib import Path
 import re
 import sqlite3
@@ -13,6 +14,10 @@ import duckdb
 from src.common.stock_codes import BENCHMARK_INDICES
 from src.daily_coverage import bulk_threshold
 from src.history_store import get_history_connection
+
+
+def valid_index_close(value: object) -> bool:
+    return type(value) in (int, float) and isfinite(value) and value > 0
 
 
 def check_target_date(value: str) -> None:
@@ -35,7 +40,7 @@ def read_target_evidence(day: str, db_path: Path | str, history_db_path: Path | 
             row = conn.execute(
                 "SELECT sh_index_close FROM daily_summary WHERE trade_date = ?", (day,)
             ).fetchone()
-            eod.update(snapshot=row is not None, sh_index=bool(row and isinstance(row[0], (float, int)) and row[0] > 0))
+            eod.update(snapshot=row is not None, sh_index=bool(row and valid_index_close(row[0])))
     except (OSError, sqlite3.Error):
         pass
 
@@ -52,7 +57,7 @@ def read_target_evidence(day: str, db_path: Path | str, history_db_path: Path | 
                 threshold = bulk_threshold(universe)
                 history.update(bar_count=bars, bulk_threshold=threshold, covered=bars >= threshold)
                 indices = conn.execute(
-                    "SELECT index_code FROM index_daily_bars WHERE trade_date = ? AND close > 0", [day],
+                    "SELECT index_code FROM index_daily_bars WHERE trade_date = ? AND isfinite(close) AND close > 0", [day],
                 ).fetchall()
                 eod["missing_benchmarks"] = sorted(set(BENCHMARK_INDICES) - {row[0] for row in indices})
                 eod["qfq_rows"] = conn.execute(

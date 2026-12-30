@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
@@ -188,7 +188,7 @@ def run_single_day_refresh(
     try:
         count = refresh_trade_round_trips(db_path=db_path, history_db_path=history_db_path)
         step = PipelineStepResult(stage, True, f"刷新 {count} 笔交易回合", metrics={"trips_refreshed": count})
-    except Exception:
+    except (Exception, SystemExit):
         step = PipelineStepResult(stage, False, "归因未完成")
         report.errors.append(step.summary)
     report.steps.append(step)
@@ -235,8 +235,17 @@ def _later_market_data(day, db_path, history_db_path) -> bool:
     return False
 
 
-def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, target_date, take_traffic):
-    report = PipelineReport()
+@dataclass(frozen=True)
+class _PipelinePlan:
+    stages: tuple[str, ...]
+    target_date: str | None
+    history_bound: str | None
+    calendar: tuple[str, ...] | None
+    closed_dates: tuple[str, ...]
+
+
+def _prepare_plan(options, bypass_proxy, db_path, history_db_path, target_date, take_traffic) -> _PipelinePlan | PipelineReport:
+    """Resolve the existing calendar checks before any market writes."""
     calendar = None
     history_bound = _closed_day_bound() if options.history_mode == "recent_n_days" else None
     closed_dates = []
@@ -282,32 +291,66 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
         if later:
             return calendar_error("本地行情晚于已核实的收盘日，已暂停回溯，请检查日期", "later_data")
 
+    stages = (
+        ("eod", options.sync_eod),
+        ("history", options.history_mode != "none"),
+        ("concepts", options.sync_concepts),
+        ("waves_5m", options.rebuild_waves or options.sync_5m),
+        ("trades", options.refresh_trades),
+    )
+    return _PipelinePlan(tuple(key for key, enabled in stages if enabled), target_date, history_bound,
+                         tuple(calendar) if calendar is not None else None, tuple(closed_dates))
+
+
+class _StageState:
+    """Bind each result once to its planned stage, independent of display labels."""
+
+    def __init__(self, plan: _PipelinePlan, report: PipelineReport):
+        self.plan = plan
+        self.report = report
+        self.finished: dict[str, PipelineStepResult] = {}
+        self.progress = 0
+
+    def percentage(self, fraction: float) -> float:
+        return (self.progress + max(0.0, min(1.0, fraction))) / max(1, len(self.plan.stages))
+
+    def finish(self, key: str, *, advance=True) -> None:
+        index = len(self.finished)
+        if index >= len(self.plan.stages) or self.plan.stages[index] != key or len(self.report.steps) != index + 1:
+            raise RuntimeError("pipeline step does not match its plan")
+        self.finished[key] = self.report.steps[index]
+        if advance:
+            self.progress += 1
+
+    def failed(self, key: str) -> bool:
+        return key in self.finished and not self.finished[key].ok
+
+    def block(self, key: str, label: str, dependency: str) -> None:
+        message = "日线未完成，未执行此步骤。" if dependency == "history" else "概念同步未完成，未执行波段评分。"
+        self.report.steps.append(PipelineStepResult(label, False, message, metrics={"blocked_by": dependency}))
+        self.finish(key, advance=dependency != "history")
+
+
+def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, target_date, take_traffic):
+    # A callback or a reused options object cannot enable new stages during a run.
+    options = replace(options)
+    plan = _prepare_plan(options, bypass_proxy, db_path, history_db_path, target_date, take_traffic)
+    if isinstance(plan, PipelineReport):
+        return plan
+    target_date, history_bound = plan.target_date, plan.history_bound
+    closed_dates = list(plan.closed_dates)
+    calendar = list(plan.calendar) if plan.calendar is not None else None
+    report = PipelineReport()
+    state = _StageState(plan, report)
+    _stage_pct = state.percentage
+
     def _emit(stage: str, pct: float, msg: str) -> None:
         if status_cb:
             status_cb(stage, max(0.0, min(1.0, float(pct))), msg)
 
-    # Determine active stage list for clean overall progress scaling
-    active_stages: list[str] = []
-    if options.sync_eod:
-        active_stages.append("eod")
-    if options.history_mode != "none":
-        active_stages.append("history")
-    if options.sync_concepts:
-        active_stages.append("concepts")
-    if options.rebuild_waves or options.sync_5m:
-        active_stages.append("waves_5m")
-    if options.refresh_trades:
-        active_stages.append("trades")
-
-    total_stages = max(1, len(active_stages))
-    stage_idx = 0
-
-    def _stage_pct(local_frac: float) -> float:
-        return (stage_idx + max(0.0, min(1.0, local_frac))) / total_stages
-
     # --- Stage 1: EOD post-close pools & index ---
     requested_dates: list[str] = []
-    if options.sync_eod:
+    if "eod" in plan.stages:
         stage_name = "1. 盘后涨跌停池与大盘指数"
         t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.05), f"准备拉取近 {options.eod_days} 个交易日收盘数据...")
@@ -394,10 +437,10 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         report.steps[-1].metrics.update(take_traffic())
-        stage_idx += 1
+        state.finish("eod")
 
     # --- Stage 2: Daily OHLCV incremental sync / N-day lookback / full history (DuckDB) ---
-    if options.history_mode != "none":
+    if "history" in plan.stages:
         mode = str(options.history_mode)
         t_st = time.perf_counter()
 
@@ -447,7 +490,7 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
                 if rep.strategy_tier == "up_to_date":
                     summary = f"日线底座{tier_desc}（目标 {rep.target_date or '-'}）"
                 elif rep.strategy_tier == "skipped_intraday":
-                    summary = f"{tier_desc}"
+                    summary = "缺少收盘报价，日线未完成" if rep.errors else tier_desc
                 else:
                     parts = [tier_desc]
                     if rep.tx_bars_written > 0:
@@ -466,7 +509,8 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
                 if rep.rebuilt_days > 0:
                     updated_tables.extend(["hist_market_daily", "hist_industry_daily"])
 
-                target_missing = rep.strategy_tier != "skipped_intraday" and rep.target_date in rep.missing_dates_after
+                clock_skip = rep.strategy_tier == "skipped_intraday" and not rep.errors
+                target_missing = not clock_skip and rep.target_date in rep.missing_dates_after
                 step_ok = not (rep.errors or target_missing)
                 if not step_ok:
                     reason = rep.errors[0] if rep.errors else "目标日日线覆盖不足"
@@ -516,7 +560,8 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
                 )
                 warns = list(rep.errors[:5])
                 step_ok = True
-                if rep.failed:
+                # A guarded feed skip is not proof of a completed post-close stage.
+                if rep.failed or rep.skipped_reason == "intraday_quote_timestamp":
                     step_ok = False
                     reason = rep.skipped_reason or (rep.errors[0] if rep.errors else "无可核报价")
                     summary = f"当日快照未完成（{reason}），写入 {rep.bars_written:,} 条，已暂停重算"
@@ -712,25 +757,23 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
 
         report.steps[-1].metrics.update(observed)
         report.steps[-1].metrics.update(take_traffic())
-        stage_idx += 1
+        state.finish("history")
 
     # F10 also rebuilds concept_daily. Keep the fixed quick-sync report shape
     # even when the history stage fails and its dependants cannot run.
-    history_failed = options.history_mode != "none" and not report.steps[-1].ok
+    history_failed = state.failed("history")
     if history_failed:
-        for enabled, name in (
-            (options.sync_concepts, "3. F10 现代概念多标签增量打标"),
-            (options.rebuild_waves or options.sync_5m, "4. 题材波段与龙头"),
-            (options.refresh_trades, "5. 刷新交割单大盘情绪与板块归因"),
+        for key, name in (
+            ("concepts", "3. F10 现代概念多标签增量打标"),
+            ("waves_5m", "4. 题材波段与龙头"),
+            ("trades", "5. 刷新交割单大盘情绪与板块归因"),
         ):
-            if enabled:
-                report.steps.append(PipelineStepResult(
-                    name, False, "日线未完成，未执行此步骤。", metrics={"blocked_by": "history"},
-                ))
+            if key in plan.stages:
+                state.block(key, name, "history")
 
     # --- Stage 3: Eastmoney F10 incremental modern multi-label concept tagging ---
     concept_daily_rebuilt = False
-    if options.sync_concepts and not history_failed:
+    if "concepts" in plan.stages and not history_failed:
         stage_name = "3. F10 现代概念多标签增量打标"
         t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.05), "扫描近期涨停股、交割单股与自定义题材股票...")
@@ -784,16 +827,12 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
         report.steps[-1].metrics.update(take_traffic())
-        stage_idx += 1
+        state.finish("concepts")
 
     # --- Stage 4: Theme wave rebuild & optional pruned 5m VWAP sync ---
-    concepts_failed = not history_failed and options.sync_concepts and not report.steps[-1].ok
-    if concepts_failed and (options.rebuild_waves or options.sync_5m):
-        report.steps.append(PipelineStepResult(
-            "4. 题材波段与龙头", False, "概念同步未完成，未执行波段评分。", metrics={"blocked_by": "concepts"},
-        ))
-        stage_idx += 1
-    elif not history_failed and (options.rebuild_waves or options.sync_5m):
+    if not history_failed and state.failed("concepts") and "waves_5m" in plan.stages:
+        state.block("waves_5m", "4. 题材波段与龙头", "concepts")
+    elif not history_failed and "waves_5m" in plan.stages:
         is_full_wave = options.wave_mode == "full"
         inc_days = None if is_full_wave else max(5, int(options.wave_incremental_days))
         mode_lbl = "全量3年" if is_full_wave else f"近{inc_days}天增量"
@@ -855,10 +894,10 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
             err = f"{stage_name}失败: {exc}"
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
-        stage_idx += 1
+        state.finish("waves_5m")
 
     # --- Stage 5: Refresh trade round-trip attribution ---
-    if options.refresh_trades and not history_failed:
+    if "trades" in plan.stages and not history_failed:
         stage_name = "5. 刷新交割单大盘情绪与板块归因"
         t_st = time.perf_counter()
         _emit(stage_name, _stage_pct(0.3), "重新撮合交割单并回填大盘情绪/板块热度/K线诊断...")
@@ -872,16 +911,18 @@ def _run_pipeline(options, bypass_proxy, db_path, history_db_path, status_cb, ta
             report.steps.append(
                 PipelineStepResult(stage_name, True, summary, metrics=step_metrics, elapsed_sec=round(time.perf_counter() - t_st, 2))
             )
-        except Exception as exc:
-            err = f"{stage_name}失败: {exc}"
+        except (Exception, SystemExit):
+            err = f"{stage_name}失败，已保留前序步骤回执"
             report.steps.append(PipelineStepResult(stage_name, False, err, elapsed_sec=round(time.perf_counter() - t_st, 2)))
             report.errors.append(err)
-        stage_idx += 1
+        state.finish("trades")
 
+    if tuple(state.finished) != plan.stages:
+        raise RuntimeError("incomplete pipeline report")
     if target_date is not None:
         # The quick preset always emits stages 1, 2, 3 and 5, including failed steps.
         # Capture exact-day evidence while the job still owns both store locks.
-        eod, history, concepts, _ = report.steps
+        eod, history, concepts = (state.finished[k] for k in ("eod", "history", "concepts"))
         evidence = read_target_evidence(target_date, db_path, history_db_path)
         eod.metrics["target_eod"] = evidence["eod"]
         history.metrics["target_history"] = evidence["history"]

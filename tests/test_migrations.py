@@ -7,6 +7,7 @@ import sqlite3
 
 import duckdb
 import pandas as pd
+import pytest
 
 from src.db import (
     get_connection,
@@ -38,6 +39,100 @@ from src.migrations import (
 )
 
 
+def test_history_init_rechecks_in_place_restore_and_repeated_replacements(tmp_path):
+    import os
+    import shutil
+    from src.storage import duckdb_core
+
+    db, restored = tmp_path / "history.duckdb", tmp_path / "import.duckdb"
+    init_history_db(db)
+    with duckdb.connect(str(restored)) as conn:
+        conn.execute("CREATE TABLE sentinel AS SELECT 123 AS value")
+    for i in range(3):
+        if i:
+            replica = tmp_path / f"restore-{i}.duckdb"
+            shutil.copyfile(restored, replica)
+            replica.replace(db)
+        else:
+            # An in-place copy may preserve the Windows creation timestamp and file ID.
+            shutil.copyfile(restored, db)
+        os.utime(db, (1700000000+i, 1700000000+i))
+        init_history_db(db)
+        with get_history_connection(db, read_only=True) as conn:
+            assert conn.execute("SELECT * FROM sentinel").fetchall() == [(123,)]
+            assert conn.execute("SELECT count(*) FROM daily_bars").fetchone() == (0,)
+    assert str(db.resolve()) in duckdb_core._INITIALIZED_DB_KEYS
+    reset_history_db_init_cache(db)
+    assert str(db.resolve()) not in duckdb_core._INITIALIZED_DB_KEYS
+
+
+def test_history_init_does_not_reuse_main_file_stamp_while_wal_is_live(tmp_path):
+    from src.history_store import update_sync_checkpoints
+
+    db = tmp_path / "history.duckdb"
+    init_history_db(db)
+    with get_history_connection(db) as writer:
+        writer.execute("UPDATE schema_migrations SET name='wrong' WHERE version=5")
+        # Commit is visible to the next connection before the last handle closes.
+        with pytest.raises(ValueError, match="迁移记录"):
+            update_sync_checkpoints([("000001", "20260105", 1)], db)
+        assert writer.execute("SELECT count(*) FROM sync_checkpoint").fetchone() == (0,)
+
+
+def test_history_init_rejects_modified_migration_until_repaired(tmp_path):
+    db = tmp_path / "history.duckdb"
+    init_history_db(db)
+    with get_history_connection(db) as conn:
+        conn.execute("UPDATE schema_migrations SET name='wrong' WHERE version=5")
+    for _ in range(2):
+        with pytest.raises(ValueError, match="迁移记录"):
+            init_history_db(db)
+    with get_history_connection(db) as conn:
+        conn.execute("UPDATE schema_migrations SET name='research_observations' WHERE version=5")
+    init_history_db(db)
+
+
+def test_history_init_only_reuses_validated_daily_batches(tmp_path, monkeypatch):
+    from src.history_store import upsert_daily_bars
+    from src.storage import duckdb_core
+
+    db = tmp_path / "history.duckdb"
+    calls = []
+    original = duckdb_core.run_duckdb_migrations
+
+    def observed(conn):
+        calls.append(1)
+        return original(conn)
+
+    monkeypatch.setattr(duckdb_core, "run_duckdb_migrations", observed)
+    for i in (1, 2):
+        assert upsert_daily_bars(pd.DataFrame([dict(code="000001", trade_date=f"2026010{i}", close=10.0)]), db) == 1
+        init_history_db(db)
+    assert len(calls) == 1
+    reset_history_db_init_cache(db)
+    init_history_db(db)
+    assert len(calls) == 2
+
+
+def test_interrupted_data_batch_does_not_publish_a_validated_state(tmp_path, monkeypatch):
+    from src.storage import duckdb_bars, duckdb_core
+
+    db = tmp_path / "history.duckdb"
+    init_history_db(db)
+
+    def interrupt(*args):
+        raise RuntimeError("interrupt")
+
+    monkeypatch.setattr(duckdb_bars, "_write_checkpoints", interrupt)
+    row = pd.DataFrame([dict(code="000001", trade_date="20260105", close=10.0)])
+    with pytest.raises(RuntimeError, match="interrupt"):
+        duckdb_bars.upsert_daily_bars(row, db, checkpoints=[("000001", "20260105", 1)])
+    assert str(db.resolve()) not in duckdb_core._INITIALIZED_DB_KEYS
+    init_history_db(db)
+    with get_history_connection(db, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM daily_bars").fetchone() == (0,)
+
+
 def test_fresh_sqlite_and_duckdb_initialize_at_v1_without_spurious_backup(tmp_path: Path):
     sql_db = tmp_path / "market.db"
     duck_db = tmp_path / "history.duckdb"
@@ -55,7 +150,7 @@ def test_fresh_sqlite_and_duckdb_initialize_at_v1_without_spurious_backup(tmp_pa
     assert len(sql_st.migrations_applied) == len(SQLITE_MIGRATIONS) == 4
 
     assert duck_st.exists is True
-    assert duck_st.current_version == DUCKDB_SCHEMA_VERSION == 4
+    assert duck_st.current_version == DUCKDB_SCHEMA_VERSION == 5
     assert duck_st.is_up_to_date is True
     assert duck_st.table_count >= 15
     assert len(duck_st.migrations_applied) == len(DUCKDB_MIGRATIONS)
@@ -71,11 +166,22 @@ def test_smart_pending_additive_upgrade_from_v2(tmp_path):
         conn.execute("INSERT INTO derived_refresh_state VALUES ('daily', 'source', 'result')")
         assert run_duckdb_migrations(conn, migrations=DUCKDB_MIGRATIONS[:3]) == [3]
         conn.execute("INSERT INTO smart_gap_pending VALUES ('20240305','20240304','000001')")
-        assert run_duckdb_migrations(conn) == [4]
+        assert run_duckdb_migrations(conn) == [4, 5]
         assert conn.execute("SELECT * FROM wave_refresh_progress").fetchall() == []
         assert run_duckdb_migrations(conn) == []
         assert conn.execute("SELECT * FROM derived_refresh_state").fetchall() == [("daily", "source", "result")]
         assert conn.execute("SELECT * FROM smart_gap_pending").fetchall() == [("20240305", "20240304", "000001")]
+
+
+def test_observation_table_conflict_does_not_advance_ledger(tmp_path):
+    with duckdb.connect(str(tmp_path / "conflict.duckdb")) as conn:
+        run_duckdb_migrations(conn, migrations=DUCKDB_MIGRATIONS[:4])
+        conn.execute("CREATE TABLE concept_versions AS SELECT 123 AS keep")
+        with pytest.raises(duckdb.Error):
+            run_duckdb_migrations(conn)
+        assert conn.execute("SELECT max(version) FROM schema_migrations").fetchone() == (4,)
+        assert conn.execute("SELECT * FROM concept_versions").fetchall() == [(123,)]
+        assert ("observation_batches",) not in conn.execute("SHOW TABLES").fetchall()
 
 
 def test_legacy_v1_0_sqlite_upgrades_safely_with_backup_and_preserves_notes(tmp_path: Path):

@@ -1,9 +1,13 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fetchStockHistory } from "../api/client";
 import { fixed } from "../format";
+import { StockDailySync } from "./StockDailySync";
 import type { AnomalySpaceRow, Stock, StockHistory } from "../types";
 
 const StockChart = lazy(() => import("./StockChart"));
+// Compact views can retain a home snapshot without passing its rows here.
+// A submit may outlive the dialog, so keep this tab's affected codes until page reload.
+const pendingEstimates = new Set<string>();
 
 type Props = {
   stock: Stock; date: string; anomaly?: AnomalySpaceRow; onClose: () => void;
@@ -14,6 +18,7 @@ export function StockChartDialog({ stock, date, anomaly, onClose }: Props) {
   const [history, setHistory] = useState<StockHistory>();
   const [error, setError] = useState("");
   const [attempt, retry] = useState(0);
+  const [submitted, markSubmitted] = useState<string>();
 
   useLayoutEffect(() => {
     const modal = dialog.current!;
@@ -36,7 +41,8 @@ export function StockChartDialog({ stock, date, anomaly, onClose }: Props) {
   }, [date, stock.code, attempt]);
 
   const selected = history?.code === stock.code && history.trade_date === date ? history : undefined;
-  const step = selected?.status === "ready" && anomaly?.status === "ready"
+  const stale = anomaly && (submitted === stock.code || pendingEstimates.has(stock.code));
+  const step = !stale && selected?.status === "ready" && anomaly?.status === "ready"
     ? anomaly.paths.find(path => path.start === 1)?.first : undefined;
   const line = step ? Math.min(step.line_10, step.line_30) : null;
   const unavailable = selected?.reason === "history_unavailable";
@@ -50,6 +56,14 @@ export function StockChartDialog({ stock, date, anomaly, onClose }: Props) {
       </div>
       <div className="stock-body">
         <div className="muted">复盘日 {date}　{selected?.data_date && `末根日线 ${selected.data_date}`}</div>
+        <StockDailySync key={stock.code + "/" + date} code={stock.code} date={date}
+          enabled={!!selected && !unavailable && !error}
+          onConfirm={() => {
+            pendingEstimates.add(stock.code);
+            markSubmitted(stock.code);
+          }}
+          onWritten={() => retry(n => n + 1)} />
+        {stale && <p className="chart-warning">已隐藏本股 T+1 测算线。请在任务结束并保存编辑后刷新浏览器页面再核对。</p>}
         {stock.board_shape && <div className="stock-context">
           <span>{stock.industry} · {stock.board_shape} {stock.limit_stat}</span>
           <span>首封 {stock.first_seal_time || "待核"}　末封 {stock.last_seal_time || "待核"}</span>
@@ -61,7 +75,7 @@ export function StockChartDialog({ stock, date, anomaly, onClose }: Props) {
         {error || unavailable ? <div className="empty" role="alert">
           {error || "历史库暂不可读"}　<button onClick={() => retry(n => n + 1)}>重试</button>
         </div> : !selected ? <div className="empty" role="status">正在读取本地日线…</div> :
-          selected.status === "missing" ? <div className="empty">截至所选日无可核日线，未联网补取。</div> : <>
+          selected.status === "missing" ? <div className="empty">截至所选日无可核日线。</div> : <>
             {selected.status === "partial" && <p className="chart-warning">所选日缺少有效行情，仅展示截至 {selected.data_date} 的历史。</p>}
             {selected.truncated && <p className="chart-warning">存在缺日或无效价格，仅显示可连续复权的区间。</p>}
             <Suspense fallback={<div className="empty">载入日 K 图…</div>}>

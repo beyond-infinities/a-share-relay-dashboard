@@ -21,6 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
         tomllib = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_HTTP_PORT = 18765
 DEFAULT_CONFIG_FILENAME = "config.local.toml"
 DEFAULT_CONFIG_PATH = REPO_ROOT / DEFAULT_CONFIG_FILENAME
 

@@ -1,4 +1,4 @@
-"""Exercise the same price rules as Streamlit without initializing either store on GET."""
+"""Exercise price rules without initializing either store on GET."""
 
 from contextlib import closing
 from http.client import HTTPConnection

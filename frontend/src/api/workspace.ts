@@ -1,4 +1,6 @@
 const messages: Record<string, string> = {
+  unsupported_stock: "单股补齐仅支持数据源可识别的沪深 A 股。",
+  stock_window_unavailable: "暂时无法核对本地日线范围，请检查历史库后重试。",
   calendar_invalid: "日历存档无法核对，已保留原件。",
   calendar_unverified: "本机日历结果未确认，请重读记录。",
   calendar_duplicate: "相同事件已在日历中。",
@@ -6,6 +8,7 @@ const messages: Record<string, string> = {
   defense_unverified: "答辩结果未确认，请重新读取后核对，避免重复提交。",
   busy: "任务未入队，本机可能已有写入任务。请先核对进度。",
   no_sample: "所选区间或日期缺少可核样本，原记录保留。",
+  invalid_archive: "存档依据或原配置无法核对，请检查存档版本、参数和当前样本日期范围。",
   tag_conflict: "此次改动可能改变已打标回合的归属，已回滚。请先核对原回合与心得。",
   invalid_file: "无法解析交割单，请核对文件格式和列名。",
   invalid: "参数无效，请检查输入。", changed: "本地数据已有变化，请刷新并核对后重试。",
@@ -20,6 +23,9 @@ export async function workspace<T>(action: string, args?: object, signal?: Abort
     ...(args && { method: "POST", body: JSON.stringify(args) }),
   });
   const body = await response.json();
+  if (response.status === 409 && body.error === "no_sample" &&
+      (action === "strategy-probe" || action === "strategy-backtest") && typeof body.evidence_note === "string")
+    throw new Error(body.evidence_note + " " + messages.no_sample);
   if (!response.ok || body.kind !== action || body.schema_version !== 1 || body.data == null)
     throw new Error(messages[body.error] || "操作结果未确认，请刷新核对本机数据与任务。");
   return body.data;

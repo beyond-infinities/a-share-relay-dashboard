@@ -21,6 +21,7 @@ def format_probe_markdown(
     phase = market_row.get("emotion_phase", "")
     lines = [
         f"**{td_fmt} 盘后策略探测 · {strategy_title}**",
+        str(market_row.get("research_basis") or "盘后模型重建，历史可得性待核。"),
         f"大盘情绪: {phase}（评分 {emo:.1f}） | 命中候选: {len(signals_df)} 只",
         "",
     ]

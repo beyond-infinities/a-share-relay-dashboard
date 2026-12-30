@@ -6,7 +6,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.strategy_engine import BaseStrategy, ParamSpec
+from src.strategy_contract import BaseStrategy, ParamSpec
 
 
 class RelayMainThemeStrategy(BaseStrategy):
@@ -36,8 +36,8 @@ class RelayMainThemeStrategy(BaseStrategy):
         market_row: dict[str, Any],
         params: dict[str, Any],
     ) -> pd.DataFrame:
-        emo = float(market_row.get("emotion_score") or 50.0)
-        if emo < params["min_emotion"] or emo > params["max_emotion"]:
+        emo = float(market_row["emotion_score"])
+        if not params["min_emotion"] <= emo <= params["max_emotion"]:
             return pd.DataFrame()
 
         df = day_bars[
@@ -67,7 +67,7 @@ class RelayMainThemeStrategy(BaseStrategy):
             lambda r: f"{int(r['lianban_count'])}板 | {r['industry']}(第{int(r['rank_by_zt'])}) | 换手{r['turnover']:.1f}%",
             axis=1,
         )
-        return df.sort_values("score", ascending=False)[
+        return df.sort_values(["score", "code"], ascending=[False, True])[
             ["code", "name", "industry", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "amount", "score", "reason"]
         ].reset_index(drop=True)
 
@@ -95,12 +95,12 @@ class FreezeReversalStrategy(BaseStrategy):
         market_row: dict[str, Any],
         params: dict[str, Any],
     ) -> pd.DataFrame:
-        emo = float(market_row.get("emotion_score") or 50.0)
+        emo = float(market_row["emotion_score"])
         prev_emo = market_row.get("prev_emotion_score")
         prev_emo_val = float(prev_emo) if pd.notna(prev_emo) else emo
 
         if params.get("require_rebound", False):
-            triggered = (prev_emo_val <= params["freeze_threshold"]) and (emo > prev_emo_val)
+            triggered = 0 <= prev_emo_val <= params["freeze_threshold"] and emo > prev_emo_val
         else:
             triggered = emo <= params["freeze_threshold"]
         if not triggered:
@@ -127,7 +127,7 @@ class FreezeReversalStrategy(BaseStrategy):
             lambda r: f"冰点(分{emo:.0f})逆势{int(r['lianban_count'])}板 | {r['industry']}(第{int(r['rank_by_zt'])})",
             axis=1,
         )
-        return df.sort_values("score", ascending=False)[
+        return df.sort_values(["score", "code"], ascending=[False, True])[
             ["code", "name", "industry", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "amount", "score", "reason"]
         ].reset_index(drop=True)
 
@@ -156,8 +156,8 @@ class FirstYinPullbackStrategy(BaseStrategy):
         market_row: dict[str, Any],
         params: dict[str, Any],
     ) -> pd.DataFrame:
-        emo = float(market_row.get("emotion_score") or 50.0)
-        if emo < params["min_emotion"]:
+        emo = float(market_row["emotion_score"])
+        if not params["min_emotion"] <= emo <= 100:
             return pd.DataFrame()
 
         df = day_bars[
@@ -184,7 +184,7 @@ class FirstYinPullbackStrategy(BaseStrategy):
             lambda r: f"昨{int(r['prev_lianban'])}板断板({r['pct_chg']:+.1f}%) | {r['industry']}(第{int(r['rank_by_zt'])})",
             axis=1,
         )
-        return df.sort_values("score", ascending=False)[
+        return df.sort_values(["score", "code"], ascending=[False, True])[
             ["code", "name", "industry", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "amount", "score", "reason"]
         ].reset_index(drop=True)
 
@@ -216,8 +216,8 @@ class DragonInitiativeStrategy(BaseStrategy):
         market_row: dict[str, Any],
         params: dict[str, Any],
     ) -> pd.DataFrame:
-        emo = float(market_row.get("emotion_score") or 50.0)
-        if emo < params["min_emotion"] or emo > params["max_emotion"]:
+        emo = float(market_row["emotion_score"])
+        if not params["min_emotion"] <= emo <= params["max_emotion"]:
             return pd.DataFrame()
         if "dragon_score" not in day_bars.columns:
             return pd.DataFrame()
@@ -248,7 +248,7 @@ class DragonInitiativeStrategy(BaseStrategy):
             ),
             axis=1,
         )
-        return df.sort_values(["score", "dragon_cum_ret"], ascending=[False, False])[
+        return df.sort_values(["score", "dragon_cum_ret", "code"], ascending=[False, False, True])[
             ["code", "name", "industry", "rank_by_zt", "lianban_count", "close", "pct_chg", "turnover", "amount", "score", "reason"]
         ].reset_index(drop=True)
 

@@ -1,6 +1,7 @@
 """Unit and integration tests for trade execution import, FIFO matching, and emotion attribution."""
 
 import pandas as pd
+import pytest
 
 from src import db
 from src.trade_analytics import (
@@ -50,6 +51,92 @@ def test_csv_and_ths_tab_xls_import(tmp_path):
     ins2, dup2 = db.insert_trade_executions(ths_res.records, db_path=db_file)
     assert (ins1, dup1) == (2, 0)
     assert (ins2, dup2) == (0, 2)
+
+
+def test_same_day_exits_share_high_but_use_each_round_trips_price(tmp_path):
+    from src.storage.duckdb_core import get_history_connection, init_history_db
+
+    market, history = tmp_path / "market.db", tmp_path / "history.duckdb"
+    init_history_db(history)
+    with get_history_connection(history) as conn:
+        # Exclude the exit day and fourth following bar.
+        conn.execute("INSERT INTO daily_bars(trade_date,code,high) VALUES "
+                     "('20240109','600001',50),('20240110','600001',11),('20240111','600001',12),"
+                     "('20240112','600001',11),('20240115','600001',14)")
+    rows = [build_execution_record(trade_date="20240109", trade_time=f"09:3{i}:00",
+                                   code="600001", name="样本", side=side, quantity=100, price=price)
+            for i, (side, price) in enumerate([("BUY", 9), ("SELL", 10), ("BUY", 11), ("SELL", 12)])]
+    assert db.insert_trade_executions(rows, db_path=market) == (4, 0)
+    assert refresh_trade_round_trips(market, history) == 2
+    trips = db.load_round_trips(market).set_index("avg_sell_price")
+    assert trips["post_exit_3d_max_pct"].to_dict() == {10: 20, 12: 0}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_refresh_initializes_empty_ledger_but_stale_command_cannot(tmp_path, legacy):
+    import sqlite3
+    from src.trade_ledger import LedgerConflict, read_ledger, write_ledger
+    market, history = tmp_path / "empty.db", tmp_path / "history.duckdb"
+    with pytest.raises(LedgerConflict):
+        write_ledger("trade-clear", "old", db_path=market, history_db_path=history, confirm="清空全部交割单")
+    assert not market.exists()
+    if legacy:
+        with sqlite3.connect(market) as conn:
+            conn.execute("CREATE TABLE legacy_note(note TEXT)")
+            conn.execute("INSERT INTO legacy_note VALUES ('保留')")
+    assert refresh_trade_round_trips(market, history) == 0
+    if legacy:
+        with sqlite3.connect(market) as conn:
+            assert conn.execute("SELECT note FROM legacy_note").fetchone()[0] == "保留"
+    records, trips, rev = read_ledger(market)
+    assert records.empty and trips.empty and rev != "empty" and not history.exists()
+
+
+@pytest.mark.parametrize("backfill", ["earlier_trip", "earlier_buy"])
+def test_ledger_rejects_changed_key_or_membership(tmp_path, backfill):
+    from src.trade_ledger import LedgerConflict, read_ledger, write_ledger
+    market, history = tmp_path / "market.db", tmp_path / "history.duckdb"
+    fields = ["strategy_tag", "mistake_tag", "review_note"]
+    tags = ["策略甲", "偏差乙", "只属于原始成交"]
+
+    def execution(day, side, time="10:00:00"):
+        return build_execution_record(trade_date=day, trade_time=time, code="600001", name="样本",
+                                      side=side, quantity=100, price=10 if side == "BUY" else 11)
+
+    def state():
+        members = {}
+        match_round_trips(db.load_trade_executions(market), memberships=members)
+        trips = db.load_round_trips(market).set_index("trip_key")
+        assert set(members) == set(trips.index)
+        return members, trips
+
+    original = [execution("20240108", "BUY"), execution("20240109", "SELL")]
+    assert db.insert_trade_executions(original, db_path=market) == (2, 0)
+    assert refresh_trade_round_trips(market, history) == 1
+    before, trips = state()
+    key, = before
+    db.update_round_trip_tags(int(trips.loc[key, "id"]), *tags, db_path=market)
+
+    # Control: an unchanged ledger must keep all three personal fields.
+    assert refresh_trade_round_trips(market, history) == 1
+    unchanged, trips = state()
+    assert unchanged == before and trips.loc[key, fields].tolist() == tags
+
+    extra = ([execution("20240104", "BUY"), execution("20240105", "SELL")]
+             if backfill == "earlier_trip" else [execution("20240108", "BUY", "09:40:00")])
+    version = read_ledger(market)[2]
+    with pytest.raises(LedgerConflict, match="tag_conflict"):
+        write_ledger("trade-import", version, db_path=market, history_db_path=history, records=extra)
+    assert read_ledger(market)[2] == version
+    assert state()[0] == before
+
+    # Simulate an older tool that already committed its executions separately.
+    assert db.insert_trade_executions(extra, db_path=market) == (len(extra), 0)
+    stale = read_ledger(market)[2]
+    with pytest.raises(LedgerConflict, match="tag_conflict"):
+        refresh_trade_round_trips(market, history)
+    assert read_ledger(market)[2] == stale
+    assert db.load_round_trips(market).set_index("trip_key").loc[key, fields].tolist() == tags
 
 
 def test_fifo_matching_attribution_and_tag_preservation(tmp_path):
@@ -167,7 +254,8 @@ def test_fifo_matching_attribution_and_tag_preservation(tmp_path):
         ),
     ]
     db.insert_trade_executions(records, db_path=db_file)
-    trip_cnt = refresh_trade_round_trips(db_path=db_file)
+    history = tmp_path / "history.duckdb"
+    trip_cnt = refresh_trade_round_trips(db_path=db_file, history_db_path=history)
     assert trip_cnt == 2
 
     trips_df = db.load_round_trips(db_path=db_file)
@@ -184,7 +272,7 @@ def test_fifo_matching_attribution_and_tag_preservation(tmp_path):
 
     # Tag the round trip and verify refresh_trade_round_trips preserves tags!
     db.update_round_trip_tags(int(closed["id"]), "2进3接力", "无明显失误", "主升期排板成功", db_path=db_file)
-    refresh_trade_round_trips(db_path=db_file)
+    refresh_trade_round_trips(db_path=db_file, history_db_path=history)
     reloaded = db.load_round_trips(db_path=db_file)
     reloaded_closed = reloaded[reloaded["status"] == "CLOSED"].iloc[0]
     assert reloaded_closed["strategy_tag"] == "2进3接力"

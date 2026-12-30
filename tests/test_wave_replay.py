@@ -110,7 +110,8 @@ def test_rollback_then_next_session_closes_expired_wave(market, monkeypatch):
     assert _stored(db) == before
     append(4, 5, counts)
     waves, candidates = _compare(db, 1)
-    assert len(waves) == 1 and not candidates
+    assert len(waves) == 1 and waves[0][5] == "ENDED" and not waves[0][7]
+    assert before[1] and candidates == before[1]  # Days two and three remain observable.
 
 
 def test_old_overlap_is_repaired_with_its_candidates_without_rescoring_unrelated_history(market):

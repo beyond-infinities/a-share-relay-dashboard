@@ -1,126 +1,78 @@
-"""Thread-safe DuckDB connection locking and versioned table initialization for `data/history.duckdb`."""
-
+"""Create and migrate historical tables. Retain the original connection entry points."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
 import threading
-import time
-from typing import Iterator
 
-import duckdb
-
-from src.config import get_default_history_db_path
 from src.migrations import run_duckdb_migrations
-from src.storage.store_locks import reserved_elsewhere, reserved_here
+from src.storage.duckdb_connection import (
+    BUSY_MESSAGE, DEFAULT_HISTORY_DB_PATH, HistoryBusyError, _get_db_lock,
+    get_history_connection, history_read_request, is_history_busy,
+)
 
-DEFAULT_HISTORY_DB_PATH = get_default_history_db_path()
-
-_LOCKS_GUARD = threading.Lock()
-_DB_LOCKS: dict[str, threading.RLock] = {}
-_INITIALIZED_DB_KEYS: set[tuple[str, int]] = set()
-_WRITE_WAIT_SECONDS = 5.0
-BUSY_MESSAGE = "历史库正被其他进程占用，请在占用结束后续跑。"
-
-
-class HistoryBusyError(duckdb.IOException):
-    """A reservation or conflicting DuckDB file handle prevented opening the database."""
-
-
-def is_history_busy(message: str) -> bool:
-    """Recognize current and legacy Windows / POSIX lock diagnostics only."""
-    detail = message.lower()
-    return (
-        BUSY_MESSAGE in message
-        or "conflicting lock is held" in detail
-        or "could not set lock on file" in detail and "resource temporarily unavailable" in detail
-        or "cannot open file" in detail and any(marker in detail for marker in (
-            "file is already open in", "being used by another process", "另一个程序正在使用此文件",
-        ))
-    )
-
-
-def _connect(path: Path, read_only: bool) -> duckdb.DuckDBPyConnection:
-    # New readers yield to a sync in another process. A reader already inside a query
-    # (or an external DuckDB client) may still need time to close its handle.
-    # A worker may need a read-only connection to seed the next write batch.
-    wait = not read_only or reserved_here(path)
-    deadline = time.monotonic() + (_WRITE_WAIT_SECONDS if wait else 0)
-    delay = 0.05
-    while True:
-        if reserved_elsewhere(path):
-            raise HistoryBusyError(BUSY_MESSAGE)
-        try:
-            conn = duckdb.connect(str(path), read_only=read_only)
-        except duckdb.IOException as exc:
-            if not is_history_busy(str(exc)):
-                raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise HistoryBusyError(BUSY_MESSAGE) from exc
-            time.sleep(min(delay, remaining))
-            delay = min(delay * 2, 0.5)
-            continue
-        # A reservation could have started while DuckDB was opening the file.
-        try:
-            if reserved_elsewhere(path):
-                raise HistoryBusyError(BUSY_MESSAGE)
-            return conn
-        except BaseException:
-            conn.close()
-            raise
-
-
-def _get_db_lock(path: Path) -> threading.RLock:
-    key = str(path.resolve())
-    with _LOCKS_GUARD:
-        lock = _DB_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _DB_LOCKS[key] = lock
-        return lock
-
-
-@contextmanager
-def get_history_connection(
-    db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
-    read_only: bool = False,
-) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Yield a thread-safe DuckDB connection serialized per DB file to prevent mixed read/write lock conflicts."""
-    path = Path(db_path)
-    if not read_only:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    lock = _get_db_lock(path)
-    with lock:
-        conn = _connect(path, read_only)
-        try:
-            yield conn
-        finally:
-            conn.close()
+_CACHE_GUARD = threading.Lock()
+_INITIALIZED_DB_KEYS: dict[str, tuple[int, ...]] = {}
 
 
 def reset_history_db_init_cache(db_path: Path | str | None = None) -> None:
-    """Clear cached initialization keys (primarily for tests replacing DB files at the same path)."""
-    with _LOCKS_GUARD:
+    """Drop one file's validated state, or all states when no path is given."""
+    with _CACHE_GUARD:
         if db_path is None:
             _INITIALIZED_DB_KEYS.clear()
         else:
-            target = str(Path(db_path).resolve())
-            _INITIALIZED_DB_KEYS.difference_update({k for k in _INITIALIZED_DB_KEYS if k[0] == target})
+            _INITIALIZED_DB_KEYS.pop(str(Path(db_path).resolve()), None)
+
+
+def _stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    # A concurrent writer may have committed only to the WAL. The main file's
+    # attributes then cannot tell us whether the checked schema is still valid.
+    try:
+        path.with_name(path.name + ".wal").stat()
+    except FileNotFoundError:
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
+    return None
 
 
 def init_history_db(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> None:
-    """Create all DuckDB tables for historical bars, checkpoints, and reconstructed emotion (cached per file)."""
-    path = Path(db_path)
-    if path.exists():
-        try:
-            cache_key = (str(path.resolve()), path.stat().st_ctime_ns)
-            if cache_key in _INITIALIZED_DB_KEYS:
+    """Check the current file, including restores that keep its creation time."""
+    path = Path(db_path).resolve()
+    with _get_db_lock(path):
+        current = _stamp(path)
+        with _CACHE_GUARD:
+            if current is not None and _INITIALIZED_DB_KEYS.get(str(path)) == current:
                 return
-        except OSError:
+        with _initialized_writer(path):
             pass
-    with get_history_connection(db_path) as conn:
-        conn.execute(
+
+
+@contextmanager
+def _initialized_writer(db_path: Path | str):
+    """Only for internal data writes that never change the schema or migration log."""
+    path = Path(db_path).resolve()
+    with _get_db_lock(path):
+        with _CACHE_GUARD:
+            previous = _INITIALIZED_DB_KEYS.pop(str(path), None)
+        with get_history_connection(path) as conn:
+            opened = _stamp(path)
+            if opened is None or opened != previous:
+                _ensure_schema(conn)
+            yield conn
+        # A failed check, transaction or close must leave the next caller uncached.
+        closed = _stamp(path)
+        if opened and closed and opened[:2] == closed[:2]:
+            with _CACHE_GUARD:
+                _INITIALIZED_DB_KEYS[str(path)] = closed
+
+
+def _ensure_schema(conn) -> None:
+    conn.execute(
             """
             CREATE TABLE IF NOT EXISTS stock_meta (
                 code VARCHAR PRIMARY KEY,
@@ -311,11 +263,8 @@ def init_history_db(db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> None:
                 notes VARCHAR NOT NULL DEFAULT ''
             );
             """
-        )
-        run_duckdb_migrations(conn)
-    try:
-        cache_key = (str(path.resolve()), path.stat().st_ctime_ns)
-        with _LOCKS_GUARD:
-            _INITIALIZED_DB_KEYS.add(cache_key)
-    except OSError:
-        pass
+    )
+    run_duckdb_migrations(conn)
+    from src.storage.availability import check_tables
+
+    check_tables(conn)

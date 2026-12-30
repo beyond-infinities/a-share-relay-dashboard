@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import closing
-from hashlib import sha256
 from pathlib import Path
 import re
 import secrets
@@ -18,6 +17,7 @@ from src.review_draft import ReviewDraft, generate_review_draft, load_review_dra
 from src.review_intraday import sync_review_code
 from src.review_plans import PlanConflict, append_plan, read_plans
 from src.review_report import SECTION_TITLES, _valid_date, load_review_report
+from src.storage.sqlite_market import NoteConflict, note_revision as _revision, save_versioned_note
 
 
 def _check(ok, status=400):
@@ -28,10 +28,6 @@ def _check(ok, status=400):
 class JournalError(Exception):
     def __init__(self, status: int):
         self.status = status
-
-
-def _revision(day: str, note: str) -> str:
-    return sha256((day + "\n" + note).encode()).hexdigest()
 
 
 def _brief(day: str, data: dict) -> str:
@@ -111,16 +107,12 @@ class Journal:
 
     def _save(self, day, note, revision):
         _check(isinstance(note, str) and isinstance(revision, str) and re.fullmatch("[a-f0-9]{64}", revision))
-        new_revision = _revision(day, note)
-        # mode=rw never creates an empty database if the file has moved.
-        with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=30)) as conn, conn:
-            conn.execute("PRAGMA busy_timeout=15000")
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT notes FROM daily_summary WHERE trade_date=?", (day,)).fetchone()
-            _check(row, 404)
-            _check(_revision(day, row[0] or "") == revision, 409)
-            changed = conn.execute("UPDATE daily_summary SET notes=? WHERE trade_date=?", (note, day))
-            _check(changed.rowcount == 1, 409)
+        try:
+            new_revision = save_versioned_note(day, note, revision, self.path)
+        except KeyError:
+            raise JournalError(404) from None
+        except NoteConflict:
+            raise JournalError(409) from None
         return dict(status="saved", revision=new_revision)
 
     def _refresh(self, day, args):

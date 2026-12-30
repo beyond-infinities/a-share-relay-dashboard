@@ -182,7 +182,7 @@ def _intraday_snapshot(cfg: LocalConfig, trade_date: str, zt_df: Any) -> tuple[d
 
 
 def _day_attributions(path: Path, day: str, warnings: list[str]) -> pd.DataFrame:
-    """The Streamlit snapshot may contain only the original pool, without subsequent corrections."""
+    """A saved snapshot may contain only the original pool, without subsequent corrections."""
     if path.is_file():
         try:
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:

@@ -79,7 +79,8 @@ def test_readonly_loader_and_http_api_do_not_mutate_database(tmp_path: Path):
     assert loaded and loaded["summary"]["notes"] == "private note"
     assert db.stat().st_mtime_ns == before
 
-    payload = build_api_payload("date=20261219&min_lianban=2&show_first_board=1", db)
+    history = tmp_path / "history.duckdb"
+    payload = build_api_payload("date=20261219&min_lianban=2&show_first_board=1", db, history)
     assert payload["status"] == "ready"
     assert payload["filters"]["show_first_board"] is True
     assert [row["code"] for row in payload["relay"]["ladder"]] == ["600001"]
@@ -87,13 +88,13 @@ def test_readonly_loader_and_http_api_do_not_mutate_database(tmp_path: Path):
     assert [row["code"] for row in payload["relay"]["first_board"]] == ["000002"]
     assert "notes" not in payload["home"]
     assert db.stat().st_mtime_ns == before
-    assert make_handler(db).db_path == db
+    assert make_handler(db, history).db_path == db
 
 
 def test_frontend_shell_and_missing_snapshot_are_safe(tmp_path: Path):
     missing = tmp_path / "missing.db"
     assert "只读独立前端试点" in HTML and "今日高标" in HTML and "当日归因" in HTML and "题材观察" in HTML and "异动空间观察" in HTML and "/api/home-relay" in HTML
-    payload = build_api_payload("date=20261219", missing)
+    payload = build_api_payload("date=20261219", missing, tmp_path / "history.duckdb")
     assert payload["status"] == "missing"
     assert payload["reason"] == "snapshot_missing_or_date_mismatch"
     assert not missing.exists()
@@ -102,7 +103,8 @@ def test_frontend_shell_and_missing_snapshot_are_safe(tmp_path: Path):
 def test_versioned_api_alias_returns_same_readonly_contract(tmp_path: Path):
     db = tmp_path / "market.db"
     _seed_db(db)
-    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+    handler = make_handler(db, tmp_path / "history.duckdb")
+    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -186,7 +188,7 @@ def test_workspace_correction_is_day_bound_and_revisioned(tmp_path):
     rows = load_daily_attributions(scope["date"], db_path=db)
     row = rows[rows.topic == "算力扩散"].iloc[0]
     assert not row.user_correction and len(json.loads(row.correction_history_json)) == 2
-    labels = build_api_payload("date=20261219", db)["relay"]["ladder"][0]["daily_attribution"]
+    labels = build_api_payload("date=20261219", db, cfg.history_db_path)["relay"]["ladder"][0]["daily_attribution"]
     assert labels == ["算力扩散", "液冷服务器"]
 
 
@@ -194,10 +196,9 @@ def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Pat
     import sqlite3
     from contextlib import closing
     from dataclasses import replace
-    import pytest
+    from http.server import ThreadingHTTPServer
     from scripts import experience_frontend
     from src.config import load_local_config
-    from src.experience_workspace import WorkspaceError
 
     db = tmp_path / "market.db"
     _seed_db(db)
@@ -205,71 +206,108 @@ def test_scoped_correction_endpoint_writes_only_attribution_record(tmp_path: Pat
     cfg = replace(load_local_config(), data_dir=tmp_path, market_db_path=db,
                   history_db_path=history, log_dir=tmp_path / "logs")
     monkeypatch.setattr(experience_frontend, "load_local_config", lambda: cfg)
+    monkeypatch.setattr("src.experience_workspace.load_local_config", lambda: cfg)
     handler = make_handler(db, history)
-    server = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        body = json.dumps(
-            {"trade_date": "20261219", "code": "600001", "topic": "算力扩散", "correction": "AI服务器"},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        conn.request("POST", "/api/attribution-corrections", body=body, headers={"Content-Type": "application/json"})
-        response = conn.getresponse()
-        payload = json.loads(response.read().decode("utf-8"))
-        conn.close()
-        assert response.status == 200 and payload["ok"] is True
-        refreshed = build_api_payload("date=20261219&min_lianban=2", db)
-        assert refreshed["relay"]["ladder"][0]["daily_attribution"][0] == "AI服务器"
-        assert "notes" not in refreshed["home"]
-        def classic():
-            conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-            conn.request("POST", "/api/attribution-corrections", body=body, headers={"Content-Type": "application/json"})
-            status = conn.getresponse().status
-            conn.close()
-            return status
+    old = "/api/attribution-corrections"
+    read = "/api/v1/workspace/correction-read"
+    save = "/api/v1/workspace/correction-save"
+    scope = dict(date="20261219", code="600001")
 
-        api = handler.workspace
-        api.config = replace(cfg, forbidden_legacy_paths=(str(tmp_path),), market_db_path=tmp_path / "other.db")
-        before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
-        assert classic() == 403
-        api.config = replace(cfg, forbidden_legacy_paths=(str(tmp_path),))
-        assert classic() == 403
-        assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
-        api.config = cfg
-        for broken in ("[", "{}", "[4]"):
-            with closing(sqlite3.connect(db)) as sql, sql:
-                sql.execute("UPDATE zt_daily_attributions SET correction_history_json=? WHERE topic='算力扩散'", (broken,))
-            assert classic() == 400
-            scope = dict(date="20261219", code="600001")
-            rev = api.request("correction-read", scope)["data"]["revision"]
-            with pytest.raises(WorkspaceError):
-                api.request("correction-save", dict(**scope, topic="算力扩散", correction="新值", revision=rev))
-            with closing(sqlite3.connect(db)) as sql:
-                assert sql.execute("""SELECT correction_history_json,user_correction FROM zt_daily_attributions
-                                      WHERE topic='算力扩散'""").fetchone() == (broken, "AI服务器")
-    finally:
-        server.shutdown()
-        server.server_close()
+    def snapshot():
+        with closing(sqlite3.connect(db)) as sql:
+            return [sql.execute("SELECT * FROM " + table).fetchall()
+                    for table in ("zt_daily_attributions", "daily_summary", "zt_pool")]
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def request(path, expected, body=None):
+            with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+                headers = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{server.server_port}"}
+                if path.startswith("/api/v1/workspace/"):
+                    headers["X-Relay-Workspace"] = "1"
+                if body is None:
+                    conn.request("GET", path)
+                else:
+                    conn.request("POST", path, json.dumps(body, ensure_ascii=False).encode(), headers)
+                response = conn.getresponse()
+                result = json.loads(response.read())
+                assert response.status == expected and response.getheader("Cache-Control") == "no-store"
+                return result
+
+        try:
+            with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+                conn.request("POST", save, b"")
+                response = conn.getresponse()
+                assert response.status == 400 and json.loads(response.read()) == {"error": "invalid"}
+            health = request("/healthz", 200)
+            assert not health["read_only"] and save in health["write_paths"]
+            assert old not in health["write_paths"] and read not in health["write_paths"]
+            first = request(read, 200, scope)["data"]["revision"]
+            change = dict(**scope, topic="算力扩散", correction="AI服务器", revision=first)
+            before = snapshot()
+            assert request(save, 200, change)["data"]["correction"] == "AI服务器"
+            current = request(read, 200, scope)["data"]["revision"]
+            after = snapshot()
+            assert before[0] != after[0] and before[1:] == after[1:]
+            request(save, 409, dict(change, correction="过期提交"))
+            request(save, 400, {k: v for k, v in change.items() if k != "revision"})
+            legacy = dict(trade_date=scope["date"], code=scope["code"], topic="算力扩散", correction="旧窗口")
+            for data in (legacy, dict(legacy, correction=""), dict(legacy, revision=current)):
+                assert request(old, 410, data) == {"error": "classic_read_only"}
+            assert current != first and request(read, 200, scope)["data"]["revision"] == current
+            assert snapshot() == after
+            refreshed = request("/api/home-relay?date=20261219&min_lianban=2", 200)
+            assert refreshed["relay"]["ladder"][0]["daily_attribution"][0] == "AI服务器"
+            assert "notes" not in refreshed["home"]
+
+            change.update(revision=current, correction="新值")
+            for bad in (replace(cfg, market_db_path=tmp_path / "other.db"),
+                        replace(cfg, forbidden_legacy_paths=(str(tmp_path),))):
+                handler.workspace.config = bad
+                assert request(save, 403, change)["error"] == "unpaired"
+            assert not (tmp_path / "other.db").exists() and snapshot() == after
+            handler.workspace.config = cfg
+            for broken in ("[", "{}", "[4]"):
+                with closing(sqlite3.connect(db)) as sql, sql:
+                    sql.execute("UPDATE zt_daily_attributions SET correction_history_json=? WHERE topic='算力扩散'", (broken,))
+                change["revision"] = request(read, 200, scope)["data"]["revision"]
+                assert request(save, 409, change)["error"] == "changed"
+                with closing(sqlite3.connect(db)) as sql:
+                    assert sql.execute("""SELECT correction_history_json,user_correction FROM zt_daily_attributions
+                                          WHERE topic='算力扩散'""").fetchone() == (broken, "AI服务器")
+        finally:
+            server.shutdown()
+            thread.join()
 
 
-def test_classic_corrections_remain_reachable_with_built_assets(tmp_path, monkeypatch):
+def test_classic_is_read_only_with_and_without_built_assets(tmp_path, monkeypatch):
+    from contextlib import closing
     from http.server import ThreadingHTTPServer
     from scripts import experience_frontend
 
     assert "\\`" not in HTML and 'Number.isFinite(value)' in HTML
-    (tmp_path / "index.html").write_text("built", encoding="utf-8")
+    assert "本页只读" in HTML
+    assert all(item not in HTML for item in ("saveCorrection", "save-correction", "correction-code", "POST"))
     monkeypatch.setattr(experience_frontend, "FRONTEND_DIST", tmp_path)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tmp_path / "empty.db"))
+    handler = make_handler(tmp_path / "empty.db", tmp_path / "history.duckdb")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+            conn.request("GET", "/")
+            assert conn.getresponse().read().decode() == HTML
+        with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+            conn.request("POST", "/api/attribution-corrections", b"{}")
+            assert conn.getresponse().status == 410
+        assert not (tmp_path / "empty.db").exists()
+        (tmp_path / "index.html").write_text("built", encoding="utf-8")
         for url, expected in [("/", "built"), ("/?classic=1&trade-date=20261219", HTML)]:
-            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-            conn.request("GET", url)
-            assert conn.getresponse().read().decode("utf-8") == expected
-            conn.close()
+            with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+                conn.request("GET", url)
+                assert conn.getresponse().read().decode("utf-8") == expected
     finally:
         server.shutdown()
         server.server_close()

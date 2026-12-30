@@ -6,6 +6,7 @@ from src.config import load_local_config
 from src.experience_workspace import Workspace, WorkspaceError
 from src.storage import duckdb_concepts as concepts
 from src.storage.duckdb_core import get_history_connection, init_history_db
+from src.storage.store_locks import reserve_stores
 
 
 @pytest.fixture()
@@ -28,6 +29,43 @@ def lib(tmp_path, monkeypatch):
 
     monkeypatch.setattr(api.jobs, "submit_pipeline", submit)
     return api, calls
+
+
+def test_stock_search_reads_only_local_directory(lib):
+    api, calls = lib
+
+    def search(query):
+        return api.request("stock-search", dict(query=query))["data"]
+
+    assert search(" 甲 ") == search("600001") == dict(
+        rows=[dict(code="600001", name="甲")], available=True, more=False)
+    assert not search("%")["rows"] and search("_")["available"]
+    with get_history_connection(api.history) as db:
+        db.executemany("INSERT INTO stock_meta(code,bs_code,name,updated_at) VALUES (?,?,?,?)",
+                       [(str(600100 + i), str(i), "A股样本", "1") for i in range(20)] +
+                       [("600120", "20", "A", "1")])
+    assert search("a")["rows"][0] == dict(code="600120", name="A")
+    page = search("600")
+    assert page["more"] and len(page["rows"]) == 20 and page["rows"][0]["code"] == "600001"
+    for value in ("", "  ", "a" * 33, None, 123):
+        with pytest.raises(WorkspaceError):
+            search(value)
+    api.history = api.history.parent / "absent.duckdb"
+    assert search("乙") == dict(rows=[], available=False, more=False)
+    assert not calls and not api.history.exists() and not api.market.exists()
+
+
+def test_theme_preview_binds_input_and_stock_mapping(lib):
+    api, calls = lib
+    args = dict(name="主题", text="甲")
+    args["revision"] = api.themes("theme-preview", args)["revision"]
+    with pytest.raises(WorkspaceError):
+        api.themes("theme-save", dict(args, text="乙"))
+    with get_history_connection(api.history) as conn:
+        conn.execute("UPDATE stock_meta SET name=CASE code WHEN '600001' THEN '乙' ELSE '甲' END")
+    with pytest.raises(WorkspaceError) as error:
+        api.themes("theme-save", args)
+    assert error.value.status == 409 and not calls and not api.themes("themes", {})["rows"]
 
 
 def test_library_match_save_overlap_replace_and_delete(lib, monkeypatch):
@@ -54,7 +92,7 @@ def test_library_match_save_overlap_replace_and_delete(lib, monkeypatch):
         with pytest.raises(WorkspaceError):
             api.themes("theme-delete", dict(code=code, revision=row["revision"]))
     current = api.themes("themes", {})["rows"][0]
-    api.themes("theme-delete", dict(code=saved["code"], revision=current["revision"]))
+    assert api.themes("theme-delete", dict(code=saved["code"], revision=current["revision"]))["job"] is None
     assert not api.themes("themes", {})["rows"]
     with get_history_connection(api.history, read_only=True) as db:
         assert db.execute("SELECT count(*) FROM stock_concepts").fetchone()[0] == 2
@@ -105,3 +143,51 @@ def test_existing_invalid_config_cannot_fall_back_for_writes(tmp_path, monkeypat
     api = Workspace(cfg.market_db_path, cfg.history_db_path, cfg)
     with pytest.raises(WorkspaceError):
         api.check_write()
+
+
+@pytest.mark.parametrize("action", ["theme-save", "theme-delete"])
+def test_theme_revision_and_members_rollback_together(lib, monkeypatch, action):
+    api, calls = lib
+    code = "CUSTOM_ORIGINAL"
+    concepts.upsert_concept_members(code, "旧题材", ["600001"], db_path=api.history)
+    original = api.themes("themes", {})["rows"]
+    args = dict(name="旧题材", text="乙")
+    if action == "theme-save":
+        args["revision"] = api.themes("theme-preview", args)["revision"]
+    else:
+        args = dict(code=code, revision=original[0]["revision"])
+
+    def history():
+        with get_history_connection(api.history, read_only=True) as db:
+            return db.execute("SELECT * FROM concept_versions WHERE concept_code=?", [code]).fetchall()
+
+    before = history()
+    assert before
+    record = concepts.availability.record_themes
+
+    def fail_after_history(*params):
+        record(*params)
+        raise RuntimeError("after version insert")
+
+    monkeypatch.setattr(concepts.availability, "record_themes", fail_after_history)
+    with pytest.raises(RuntimeError, match="after version insert"):
+        api.request(action, args)
+    assert not calls and history() == before
+    assert api.themes("themes", {})["rows"] == original
+
+
+def test_queue_failure_after_theme_commit_does_not_undo_members(lib, monkeypatch):
+    api, calls = lib
+    args = dict(name="示例", text="甲")
+    preview = api.request("theme-preview", args)["data"]
+
+    def failed_submit(*params, **kwargs):
+        with reserve_stores(api.history):
+            calls.append(api.themes("themes", {})["rows"])
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(api.jobs, "submit_pipeline", failed_submit)
+    saved = api.request("theme-save", dict(args, revision=preview["revision"]))["data"]
+    assert saved == {"code": preview["code"], "job": None}
+    assert len(calls) == 1 and calls[0][0]["members"] == preview["matched"]
+    assert api.request("themes", {})["data"]["rows"] == calls[0]

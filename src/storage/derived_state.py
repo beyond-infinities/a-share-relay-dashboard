@@ -15,6 +15,34 @@ import duckdb
 from src.storage.duckdb_core import get_history_connection
 
 
+# Both EOD strategies and wave divergence need the immediately preceding
+# market session. Lag before discarding sessions missing a derived summary.
+MARKET_WITH_PREVIOUS = """
+    WITH sessions AS (
+        SELECT trade_date FROM daily_bars WHERE trade_date <= ?
+        UNION SELECT trade_date FROM hist_market_daily WHERE trade_date <= ?
+    )
+    SELECT h.*,
+           LAG(emotion_score) OVER (ORDER BY s.trade_date) AS prev_emotion_score,
+           LAG(emotion_phase) OVER (ORDER BY s.trade_date) AS prev_emotion_phase
+    FROM sessions s LEFT JOIN hist_market_daily h USING (trade_date)
+"""
+
+
+def market_totals(traded):
+    """Shared by the historical writer and the evidence check before replacing a probe."""
+    return {
+        "zt_count": int(traded["is_zt"].sum()),
+        "dt_count": int(traded["is_dt"].sum()),
+        "zb_count": int(traded["touched_zt"].sum()),
+        "lianban_count": int((traded["lianban_count"] >= 2).sum()),
+        "max_height": int(traded["lianban_count"].max()) if not traded.empty else 0,
+        "up_count": int((traded["pct_chg"] > 0).sum()),
+        "down_count": int((traded["pct_chg"] < 0).sum()),
+        "total_amount": round(float(traded["amount"].fillna(0.0).sum()), 2),
+    }
+
+
 @contextmanager
 def derived_transaction(db_path):
     with get_history_connection(db_path) as conn:
@@ -80,8 +108,18 @@ def daily_seeds(conn, start: str) -> dict[str, tuple[int, int]]:
     return {code: (zt or 0, height or 0) for code, zt, height in rows.fetchall()}
 
 
+_STOCK_HISTORY = (
+    "SELECT min(observed_at) FROM observation_batches",
+    "SELECT v.*, b.observed_at FROM stock_meta_versions v JOIN observation_batches b USING (revision)",
+)
+_THEME_HISTORY = (
+    "SELECT v.*, b.observed_at FROM concept_versions v JOIN observation_batches b USING (revision)",
+)
+
+
 def daily_window(start: str, cutoff: str, *, repairing: bool = False) -> RefreshWindow:
     sources = (
+        *_STOCK_HISTORY,
         "SELECT * FROM daily_bars WHERE trade_date >= ?" + ("" if repairing else " AND tradestatus = 1"),
         _DAILY_SEEDS,
         "SELECT code, industry FROM stock_meta",
@@ -92,7 +130,7 @@ def daily_window(start: str, cutoff: str, *, repairing: bool = False) -> Refresh
         sources += (
             "SELECT code, arg_max(lianban_count, trade_date) FROM daily_bars WHERE trade_date < ? GROUP BY code",
         )
-    return RefreshWindow("daily", 2, start, cutoff, (), sources, (
+    return RefreshWindow("daily", 4, start, cutoff, (), sources, (
         "SELECT * FROM hist_market_daily WHERE trade_date >= ?",
         "SELECT * FROM hist_industry_daily WHERE trade_date >= ?",
     ))
@@ -129,7 +167,8 @@ def stale_daily_start(conn, target: str) -> str:
 
 
 def concept_window(start: str, min_members: int, max_members: int) -> RefreshWindow:
-    return RefreshWindow("concepts", 1, start, start, (min_members, max_members), (
+    return RefreshWindow("concepts", 2, start, start, (min_members, max_members), (
+        *_STOCK_HISTORY, *_THEME_HISTORY,
         "SELECT trade_date, code, is_zt, lianban_count, touched_zt, pct_chg, amount "
         "FROM daily_bars WHERE trade_date >= ? AND tradestatus = 1 AND is_st = 0",
         "SELECT code, board FROM stock_meta",
@@ -185,7 +224,9 @@ class WaveRefresh(NamedTuple):
 
 
 def wave_window(start: str, cutoff: str, min_launch_zt: int) -> RefreshWindow:
-    return RefreshWindow("waves", 4, start, cutoff, (min_launch_zt,), (
+    return RefreshWindow("waves", 7, start, cutoff, (min_launch_zt,), (
+        *_STOCK_HISTORY, *_THEME_HISTORY,
+        "SELECT DISTINCT trade_date FROM daily_bars WHERE trade_date >= ?",
         "SELECT * FROM hist_market_daily WHERE trade_date >= ?",
         "SELECT * FROM concept_daily WHERE trade_date >= ?",
         "SELECT * FROM stock_concepts",

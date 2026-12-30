@@ -27,7 +27,7 @@ from typing import Any, Callable
 import duckdb
 
 SQLITE_SCHEMA_VERSION = 4
-DUCKDB_SCHEMA_VERSION = 4
+DUCKDB_SCHEMA_VERSION = 5
 SQLITE_BACKUP_KEEP = 3
 
 
@@ -478,6 +478,12 @@ def _duckdb_m4_wave_progress(conn: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
+def _duckdb_m5_observations(conn: duckdb.DuckDBPyConnection) -> None:
+    from src.storage.availability import create_tables
+
+    create_tables(conn)
+
+
 DUCKDB_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -500,6 +506,11 @@ DUCKDB_MIGRATIONS: tuple[MigrationStep, ...] = (
         version=4, name="wave_refresh_progress", compat_class="A",
         notes="Last completed wave session and interrupted scoring window",
         apply_fn=_duckdb_m4_wave_progress,
+    ),
+    MigrationStep(
+        version=5, name="research_observations", compat_class="A",
+        notes="Local observation times for stock, roster, theme and daily bar revisions",
+        apply_fn=_duckdb_m5_observations,
     ),
 )
 
@@ -528,14 +539,18 @@ def run_duckdb_migrations(
     applied: list[int] = []
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for step in pending:
-        step.apply_fn(conn)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, notes)
-            VALUES (?, ?, ?, ?)
-            """,
-            [int(step.version), step.name, now_str, f"[Class {step.compat_class}] {step.notes}"],
-        )
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            step.apply_fn(conn)
+            conn.execute(
+                """INSERT INTO schema_migrations (version, name, applied_at, notes)
+                   VALUES (?, ?, ?, ?)""",
+                [int(step.version), step.name, now_str, f"[Class {step.compat_class}] {step.notes}"],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
         applied.append(int(step.version))
 
     return applied
@@ -554,7 +569,7 @@ def get_duckdb_schema_status(db_path: Path | str) -> SchemaStatus:
             is_up_to_date=False,
         )
     # Use serialized history connection in read_only mode to avoid lock conflicts with active app
-    from src.history_store import get_history_connection
+    from src.storage.duckdb_connection import get_history_connection
 
     with get_history_connection(path, read_only=True) as conn:
         tables = [

@@ -5,7 +5,7 @@ from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 import re
 
-from src.experience_workspace import require
+from src.workspace_contract import require
 from src.position_fields import _clock, _identity, _text, effective_plan
 
 

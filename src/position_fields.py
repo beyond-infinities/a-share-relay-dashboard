@@ -2,7 +2,16 @@
 from datetime import datetime
 import re
 
-from src.experience_workspace import require
+from src.workspace_contract import require
+
+
+def check_day(value):
+    require(isinstance(value, str) and re.fullmatch("[0-9]{8}", value))
+    try:
+        datetime.strptime(value, "%Y%m%d")
+    except ValueError:
+        require(False)
+    return value
 
 
 def _text(value, limit=200):

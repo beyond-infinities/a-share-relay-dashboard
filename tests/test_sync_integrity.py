@@ -134,6 +134,37 @@ def market(tmp_path, monkeypatch):
     return source, db, run
 
 
+def test_bulk_rejects_unknown_st_before_overwriting_confirmed_labels(market):
+    source, db, run = market
+    original = source.query_history_k_data_plus
+    flag = "1"
+
+    def reply(*args, **kwargs):
+        cursor = original(*args, **kwargs)
+        if args[0] == source.codes[0]:
+            cursor.rows[-1][11] = flag
+            cursor.rows[-1][5] = 10.50
+        return cursor
+
+    source.query_history_k_data_plus = reply
+    assert not run().errors
+
+    def read():
+        with get_history_connection(db, read_only=True) as conn:
+            return conn.execute("""
+                SELECT is_st, is_zt, price_revision, revision, last_synced_date
+                FROM daily_bars JOIN daily_bar_availability USING (code,trade_date)
+                JOIN sync_checkpoint USING (code)
+                WHERE code='000001' AND trade_date='20261218'
+            """).fetchone()
+
+    before = read()
+    assert before[:2] == (1, 1)
+    flag = "?"
+    assert run(repair_gaps=True).errors
+    assert read() == before
+
+
 def test_session_disagreement_stops_before_stock_queries(market):
     source, db, run = market
     with pytest.raises(ValueError, match="末日冲突"):

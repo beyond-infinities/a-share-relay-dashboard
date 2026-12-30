@@ -5,10 +5,9 @@ from decimal import Decimal
 import json
 import re
 
-from src.experience_workspace import WorkspaceError, require
+from src.workspace_contract import WorkspaceError, require
 from src.position_assets import build_snapshots
-from src.position_fields import _text, _clock, _identity, effective_plan
-from src.position_review import check_day
+from src.position_fields import _text, _clock, _identity, check_day, effective_plan
 
 
 def _unique(pairs):

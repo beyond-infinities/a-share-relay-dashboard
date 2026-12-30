@@ -71,7 +71,7 @@ def build_result_evidence(trip: dict, evidence: dict) -> dict:
     if any(type(trip.get(k)) is not int or trip[k] != buy_qty for k in ("buy_qty", "sell_qty")):
         return _empty("mismatch")
 
-    # As in trade_analytics._build_trip_record, round profit before the return,
+    # As in trade_matching._build_trip_record, round profit before the return,
     # retaining the full cost basis until the final percentage is calculated.
     pnl = round(sell_amount - buy_amount - fees, 2)
     pct = round(pnl / (buy_amount + fees) * 100.0, 2)

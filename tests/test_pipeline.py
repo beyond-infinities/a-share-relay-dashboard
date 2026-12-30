@@ -370,6 +370,11 @@ def test_pipeline_stage2_today_tx_recent_n_days_active_core_and_invalid_mode(tmp
     assert rep_tx_intra.all_ok is True
     assert any("尚未收盘" in w for w in rep_tx_intra.warnings)
 
+    with patch("src.pipeline.sync_daily_bars_today_tx",
+               return_value=DailyTxSyncReport(target_date="20261211", skipped_reason="intraday_quote_timestamp")):
+        stale = run_unified_sync_pipeline(opts_tx, bypass_proxy=True, db_path=sql_db, history_db_path=duck_db)
+    assert not stale.all_ok and not stale.steps[0].ok
+
     with patch(
         "src.pipeline.sync_daily_bars_today_tx",
         return_value=DailyTxSyncReport(target_date="20261210", skipped_reason="partial_batch_failure", errors=["batch 1 failed"]),

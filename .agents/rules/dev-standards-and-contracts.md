@@ -1,34 +1,25 @@
 ---
 trigger: always_on
-description: Engineering development workflow standards, data model & interface contract changelog obligations, job-logging audit discipline, and performance/caching red lines.
+description: Python 业务边界、数据契约、兼容迁移、性能与缓存约束。
 ---
 
-# Engineering Standards, Data Contracts & Performance Discipline
+# 业务与契约
 
-## 1. Standard Feature Iteration Workflow
+## 职责
 
-Only the registered engineer follows this sequence for features or refactors. Apply [the session role checks](../../docs/AI_COLLABORATION.md#roles) before editing. Other roles hand off engineering needs without changing project files.
+- 依[迭代规则](iteration-discipline.md)分级。业务判定与计算放在 `src/`，保持与界面解耦。HTTP 层负责参数、权限边界、错误与序列化。React 展示服务返回的业务判定。公版代码、测试及构建须可在无私有扩展时独立运行。
+- 先定义兼容范围。增改表、数据模型、结构化文件、外部端点或跨模块接口时，同步更新 [DATA_CONTRACTS.md](../../docs/DATA_CONTRACTS.md) 及其变更记录，核对旧库、调用方和 `tests/test_contracts.py`。保留门面与再导出，移除承诺另行裁决。
+- 在 `tests/` 补离线反例。大重构前后用临时样本核对迁移、黄金结果、用户数据和端到端流程。只有获准接触本机数据时才按授权使用 `src.diagnostics` 核对只读指纹。新增依赖须兼容 GPL-3.0-or-later，维持现有 `pandas<3.0.0` 约束。
 
-1. **Scope, Tier Routing & Session-Split First**: Automatically apply the Turn-1 L1–L4 routing & `safe-iteration` workflow from `.agents/rules/iteration-discipline.md` (no user reminder needed). Before modifying tables, dataclasses, external APIs, or cross-module interfaces, define the exact schema/model/interface contract (and verify backward compatibility with existing local SQLite/DuckDB files). For large features, multi-module refactors, or multi-phase milestones, **explicitly evaluate workload upfront** (touched modules, estimated diff size, test & verification surface) and **propose a concrete Session-Split Plan** whenever the work exceeds a comfortable single-session context budget (~10–15 core code files or multiple decoupled layers such as backend engine + multi-tab UI + full doc refresh), so no single conversation degrades under context compression or overflows (`PITFALL #22`). Each planned session must satisfy its verification scope.
-2. **Modular Implementation**: Keep pure business logic in `src/*.py` (zero Streamlit imports) and presentation/caching orchestration in `ui/*.py` + thin `app.py`.
-3. **Contract Documentation & Changelog**: Update [docs/DATA_CONTRACTS.md](../../docs/DATA_CONTRACTS.md) in the SAME milestone whenever adding/changing any SQLite/DuckDB table, `@dataclass` model, local file format, external endpoint, or cross-module public API, and append a versioned row to its **Contract Changelog**.
-4. **Offline Verification & Guardrails**: Add/update offline unit tests under `tests/`, run `py_compile`, `python -m src.config`, and verify the [required test scope](../../docs/REQUESTS.md#test-scope) with 0 errors and 0 warnings. For full checks run `pytest -v`, ensuring `tests/test_contracts.py`, `tests/test_migrations.py`, `tests/test_ui_navigation.py`, `tests/test_ui_smoke.py`, `tests/test_e2e_pipeline.py`, and `tests/test_golden_regression.py` pass with zero drift. For major refactors, also capture before/after read-only local fingerprints via `python -m src.diagnostics`.
-5. **Living Docs & Real-Data Spot-Check**: Apply `.agents/rules/iteration-discipline.md` to public milestones and read-only spot-checks. Only the authorized sync role records private calibration details in gitignored `STATUS.local.md`.
+## 迁移与审计
 
-## 2. Data Model & Interface Contract Rules
+- 通过 `src/migrations.py` 管理双库版本、`schema_migrations`、SQLite `PRAGMA user_version` 与升级前备份。按 [AGENTS.md](../../AGENTS.md) 保护笔记、成交、主观标签、题材与任务记录。
+- A 类默认采用可兼容增量，如新表、索引、带默认值或可空的列、扩展 JSON 键。B 类只重算派生结果，不改原始行情或个人资产。C 类改主键、删列、改单位等破坏性操作默认禁止，须已批准的 ADR、迁移前备份和 `tests/test_migrations.py` 里的幂等验证。
+- 新增后台同步、维护或按需回写经 `SyncJobManager` 或 `record_standalone_job_log()` 记录 `JobLogRecord`，含 `schema_version`、`db_delta` 与 `extra`。凭据、Webhook 和代理信息脱敏。
 
-- **Single Source of Truth**: [docs/DATA_CONTRACTS.md](../../docs/DATA_CONTRACTS.md) is the authoritative registry of all SQLite tables, DuckDB tables, structured local files, Python `@dataclass` models, external data contracts, and core internal APIs.
-- **Versioned Schema Evolution & Class A/B/C Compatibility Policy**: Every SQLite/DuckDB schema change MUST go through `src/migrations.py` (`schema_migrations` version table + SQLite `PRAGMA user_version` + automatic pre-upgrade backup under `<data_dir>/backups/`):
-  - **Class A (Safe Additive · Default)**: `CREATE TABLE IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN` with defaults/nullable, `CREATE INDEX`, or JSON extension keys (`extra_json`). Existing user databases upgrade in-place with zero loss of `daily_summary.notes`, `trade_executions`, `trade_round_trips` tags, `sync_job_logs`, or `CUSTOM_*` themes.
-  - **Class B (Derived Recomputation)**: Recompute derived analytics tables (`hist_market_daily`, `theme_waves`, `dragon_candidates`) without touching raw bars or user asset tables.
-  - **Class C (Breaking · Prohibited by default)**: Primary key changes, column drops, or unit changes require an approved ADR in `DECISIONS.md`, pre-migration backup, and idempotent migration tests in `tests/test_migrations.py`.
-- **Versioned Extensible Logs**: Any new background sync pipeline, maintenance job, or on-demand write-back action MUST emit a structured `JobLogRecord` (`schema_version` + `db_delta` + `extra`) via `SyncJobManager` or `record_standalone_job_log()` in `src/job_logger.py`, with sensitive fields (`webhook`, `token`, `secret`, `proxy`) automatically masked.
+## 性能与正确性
 
-## 3. Performance & Caching Red Lines
-
-Learned directly from real-DB profiling across 3.7M+ rows of `daily_bars`:
-
-1. **No Uncached Heavy Queries on Streamlit Main Rerun Path**: Any read costing `> 50 ms` (such as `scan_market_severe_anomalies`, `get_history_stats`, `load_f10_stats`, `get_dragon_stats`, or `load_stock_kline_bundle`) MUST be cached via `@st.cache_data` keyed by `ui/common.py::get_db_cache_fingerprint()` (checking SQLite+WAL and DuckDB+WAL `mtime_ns + size` plus manual bust counter), never left uncached on click reruns.
-2. **Single-Connection Batch Reads for Embedded DuckDB**: Opening/closing a 400MB DuckDB file costs ~35 ms per cycle. Consolidate multi-table reads for a single logical view into ONE `get_history_connection(..., read_only=True)` helper (e.g., `load_stock_kline_duckdb_payload`, `load_stocks_preclose_on_date`), and NEVER open DuckDB inside a Python `for` loop over stocks.
-3. **Current-State SQL Pre-Filters**: When pre-filtering multi-million-row windows before Python loops, filter against current-state metrics (e.g., `arg_max(close, trade_date) / MIN(close)` with safe bounds) rather than loose historical highs (`MAX/MIN`) that flood Python loops during bull markets.
-4. **Offline-First Zero-Redundant Network Calls**: Never fire synchronous HTTP requests (e.g., `qt.gtimg.cn`) when local DB data is already fresh (`missing_days == []`) or when viewing historical dates; restrict automatic live top-ups strictly to exact 1-day post-close gaps (`len(missing_days) == 1`) with tight connect/read timeouts and short TTL cache.
+- DuckDB 同一视图的多表读取合并到单次只读连接，批量取数，禁止逐股开库。优化前后在相同输入核对结果、耗时和调用次数。
+- SQL 粗筛须保留所有可能命中的样本，用无预筛结果作对照。核对时间边界、停牌、缺项和除权。无法证明等价时保留精算。
+- 缓存键覆盖请求参数、数据版本与失效条件，核对写后变化和跨日隔离。HTTP 接口不依赖界面缓存。
+- 本地足量或查看历史日时避免重复联网。保留原有单股盘后恰缺一日才自动补齐的限制、连接和读取超时及短期缓存，勿将按需写入隐含在只读查询中。

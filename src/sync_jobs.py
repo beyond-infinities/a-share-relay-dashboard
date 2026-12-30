@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -125,8 +126,7 @@ def _aggregate_step_metrics(report: PipelineReport | None) -> dict[str, Any]:
 class SyncJobManager:
     """Thread-safe single-worker background job manager with optional SQLite + JSONL persistence.
 
-    Prevents concurrent DuckDB/Baostock conflicts while keeping the Streamlit UI completely
-    responsive during long sync jobs, exposing live snapshots for `@st.fragment` polling and
+    Serializes DuckDB/Baostock work while exposing live snapshots for polling and
     recording structured before/after DB change deltas on completion.
     """
 
@@ -497,6 +497,8 @@ class SyncJobManager:
         """Submit a PipelineOptions execution asynchronously on the background thread."""
         eff_db = db_path if db_path is not None else self._db_path
         eff_hist = history_db_path if history_db_path is not None else self._history_db_path
+        # The audit record and deferred runner must describe the same submission.
+        options = deepcopy(options)
         params_dict = {**asdict(options), "bypass_proxy": bool(bypass_proxy)}
         date_args = {"target_date": target_date} if target_date is not None else {}
         params_dict.update(date_args)

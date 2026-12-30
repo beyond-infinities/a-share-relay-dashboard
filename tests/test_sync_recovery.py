@@ -12,7 +12,7 @@ import pytest
 
 from src import history_sync as history, pipeline
 from src.experience_sync import PRESETS
-from src.storage import duckdb_bars, duckdb_core
+from src.storage import duckdb_bars, duckdb_connection, duckdb_core
 from src.sync_jobs import _lock_stores
 
 
@@ -75,14 +75,14 @@ with duckdb.connect(sys.argv[1], read_only=True) as db:
                         reader.communicate("\n", timeout=10)
                     raise
 
-            monkeypatch.setattr(duckdb_core.duckdb, "connect", open_file)
+            monkeypatch.setattr(duckdb_connection.duckdb, "connect", open_file)
             # Keep the file conflict real. Control only the backoff clock so a
             # slow first open under parallel CI cannot exhaust the test budget.
             delays = []
-            monkeypatch.setattr(duckdb_core, "time", SimpleNamespace(
+            monkeypatch.setattr(duckdb_connection, "time", SimpleNamespace(
                 monotonic=lambda: sum(delays), sleep=delays.append,
             ))
-            monkeypatch.setattr(duckdb_core, "_WRITE_WAIT_SECONDS", 0.1)
+            monkeypatch.setattr(duckdb_connection, "_WRITE_WAIT_SECONDS", 0.1)
             with _lock_stores(path):
                 if release:
                     with duckdb_core.get_history_connection(path) as db:
@@ -105,13 +105,13 @@ def test_no_retry_on_invalid_file_or_after_sql_started(tmp_path, monkeypatch):
     path = tmp_path / "bad.duckdb"
     connect = Mock(side_effect=duckdb.IOException("Cannot open file: permission denied"))
     with monkeypatch.context() as m:
-        m.setattr(duckdb_core.duckdb, "connect", connect)
+        m.setattr(duckdb_connection.duckdb, "connect", connect)
         with pytest.raises(duckdb.IOException, match="permission denied"):
             with duckdb_core.get_history_connection(path):
                 pytest.fail("invalid")
     connect.assert_called_once()
     once = Mock(wraps=duckdb.connect)
-    monkeypatch.setattr(duckdb_core.duckdb, "connect", once)
+    monkeypatch.setattr(duckdb_connection.duckdb, "connect", once)
     with pytest.raises(duckdb.IOException, match="held"):
         with duckdb_core.get_history_connection(path):
             raise duckdb.IOException("Conflicting lock is held")
@@ -131,10 +131,10 @@ def market(tmp_path, monkeypatch):
         code = bc.split(".")[1]
         requested.append(code)
         first, last = (kw[k].replace("-", "") for k in ("start_date", "end_date"))
-        return SimpleNamespace(error_code="0", days=[d for d in responses[code] if first <= d <= last])
+        return SimpleNamespace(error_code="0", code=bc, days=[d for d in responses[code] if first <= d <= last])
 
     def table(reply):
-        return pd.DataFrame([dict(date=d, open=10, high=10, low=10, close=10, preclose=10,
+        return pd.DataFrame([dict(date=d, code=reply.code, open=10, high=10, low=10, close=10, preclose=10,
                                   volume=100, amount=1000, turn=1, pctChg=0, isST=0, tradestatus=1)
                              for d in reply.days])
 
@@ -147,13 +147,81 @@ def market(tmp_path, monkeypatch):
     rebuild = Mock(return_value=2)
     monkeypatch.setattr(history, "rebuild_historical_emotion", rebuild)
 
-    def run():
+    def run(path=db):
         return history.sync_baostock_history(
             lookback_days=30, end_date="20261219", batch_size=1,
-            db_path=db, market_db_path=tmp_path / "empty.db",
+            db_path=path, market_db_path=tmp_path / "empty.db",
         )
     return SimpleNamespace(db=db, requested=requested, responses=responses, rebuild=rebuild, run=run,
                            real_rebuild=real_rebuild, codes=codes)
+
+
+@pytest.mark.parametrize("after", [1, 2, 3])
+def test_committed_batch_interruption_resumes_like_clean_replay(market, monkeypatch, after):
+    """A lost acknowledgement is resolved by coverage, never a second download."""
+    original = history._flush_baostock_batch
+    committed = []
+
+    def interrupt(*args, **kwargs):
+        written = original(*args, **kwargs)
+        committed.append(written)
+        if len(committed) == after:
+            raise RuntimeError("lost receipt")
+        return written
+
+    market.rebuild.side_effect = market.real_rebuild
+    with monkeypatch.context() as patch:
+        patch.setattr(history, "_flush_baostock_batch", interrupt)
+        with pytest.raises(RuntimeError, match="lost receipt"):
+            market.run()
+    assert committed == [2] * after and market.requested == market.codes[:after]
+    market.rebuild.assert_not_called()
+    resumed = market.run()
+    assert not resumed.errors and market.requested == market.codes
+    assert resumed.skipped_stocks == after and resumed.bars_written == 2 * (3 - after)
+
+    def facts(path):
+        with duckdb_core.get_history_connection(path, read_only=True) as db:
+            bars = db.execute("SELECT code,trade_date,close,preclose,tradestatus,is_zt,lianban_count "
+                              "FROM daily_bars ORDER BY 1,2").fetchall()
+            daily = db.execute("SELECT trade_date,total_amount,zt_count,emotion_score "
+                               "FROM hist_market_daily ORDER BY 1").fetchall()
+            industries = db.execute("SELECT trade_date,industry,total_amount,zt_count,rank_by_zt "
+                                    "FROM hist_industry_daily ORDER BY 1,2").fetchall()
+        return bars, daily, industries, history.load_sync_checkpoints(path)
+
+    clean = market.db.with_name("clean.duckdb")
+    market.requested.clear()
+    replay = market.run(clean)
+    assert not replay.errors and market.requested == market.codes
+    left, right = facts(market.db), facts(clean)
+    assert len(left[0]) == 6 and len(left[1]) == 2 and left[2] and left == right
+    market.requested.clear()
+    repeat = market.run()
+    assert not repeat.errors and not repeat.bars_written and not market.requested
+    assert facts(market.db) == left
+
+
+def test_recheck_original_roster_even_if_only_one_candidate_needed_fetch(market, monkeypatch):
+    market.responses["000003"] = ["20261217"]
+    assert market.run().errors
+    market.requested.clear()
+    market.responses["000003"] = ["20261217", "20261218"]
+    original = history._flush_baostock_batch
+
+    def lose_previously_complete_row(*args, **kwargs):
+        count = original(*args, **kwargs)
+        with duckdb_core.get_history_connection(market.db) as db:
+            db.execute("DELETE FROM daily_bars WHERE code='000001' AND trade_date='20261217'")
+        return count
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history, "_flush_baostock_batch", lose_previously_complete_row)
+        report = market.run()
+    assert market.requested == ["000003"] and report.errors and report.missing_dates == ["20261217"]
+    market.rebuild.assert_not_called()
+    market.requested.clear()
+    assert not market.run().errors and market.requested == ["000001"]
 
 
 def test_failed_batch_rolls_back_then_resumes_only_missing_stocks(market, monkeypatch):
@@ -241,7 +309,8 @@ def test_explicit_history_window_is_checked_before_recent_limit(market):
 
 
 @pytest.mark.parametrize("target_count", [0, 1, 2])
-def test_partial_tx_after_active_backfill_never_triggers_aggregates(market, monkeypatch, target_count):
+@pytest.mark.parametrize("reason", ["partial_batch_failure", "intraday_quote_timestamp"])
+def test_partial_tx_after_active_backfill_never_triggers_aggregates(market, monkeypatch, target_count, reason):
     duckdb_core.init_history_db(market.db)
     with duckdb_core.get_history_connection(market.db) as db:
         db.executemany("insert into stock_meta (code, bs_code, updated_at) values (?, ?, 'test')",
@@ -251,7 +320,8 @@ def test_partial_tx_after_active_backfill_never_triggers_aggregates(market, monk
         market.responses["000001"] = ["20261217"]
     monkeypatch.setattr(history, "get_recent_trade_dates", lambda **kw: ["20261217", "20261218"])
     monkeypatch.setattr(history, "collect_active_core_codes", lambda **kw: active)
-    tx = Mock(return_value=history.DailyTxSyncReport(skipped_reason="partial_batch_failure", errors=["failed"]))
+    errors = ["failed"] if reason == "partial_batch_failure" else []
+    tx = Mock(return_value=history.DailyTxSyncReport(skipped_reason=reason, errors=errors))
     monkeypatch.setattr(history, "sync_daily_bars_today_tx", tx)
     for name in ("collect_recent_active_codes", "sync_f10_incremental_concepts", "rebuild_concept_daily",
                  "refresh_trade_round_trips"):

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +15,7 @@ from src.db import DEFAULT_DB_PATH, list_synced_dates, save_day_snapshot
 from src.fetcher import fetch_day_pools, fetch_index_series, get_recent_trade_dates
 from src.historical_pools import HistoricalPools
 from src.history_store import DEFAULT_HISTORY_DB_PATH
+from src.sync_target import valid_index_close
 from src.trade_analytics import refresh_trade_round_trips
 
 
@@ -62,11 +62,15 @@ def sync_trade_dates(
     for idx, td in enumerate(to_fetch, start=1):
         if progress_cb:
             progress_cb(idx, total, td)
+        index = index_map.get(td)
+        if not index or not valid_index_close(index.get("sh_index_close")):
+            result.warnings.append(f"{td}: 缺少有效上证收盘价，已跳过当日快照")
+            result.failed_dates.append(td)
+            result.skipped_dates.append(td)
+            continue
         backfill = None
-        index_close = index_map.get(td, {}).get("sh_index_close")
-        if (td not in existing and history_db_path and index_close
-                and isfinite(index_close) and index_close > 0):
-            backfill = HistoricalPools(td, db_path, history_db_path, index_map[td].get("previous_trade_date"))
+        if td not in existing and history_db_path:
+            backfill = HistoricalPools(td, db_path, history_db_path, index.get("previous_trade_date"))
         kwargs = {"backfill": backfill} if backfill else {}
         pools, warnings, has_failure = fetch_day_pools(td, bypass_proxy=bypass_proxy, **kwargs)
         result.warnings.extend(warnings)
@@ -82,12 +86,6 @@ def sync_trade_dates(
         zb_df = pools["zb_pool"]
         dt_df = pools["dt_pool"]
 
-        if td not in index_map and zt_df.empty and prev_zt_df.empty:
-            result.warnings.append(f"{td}: 暂无收盘数据（可能尚未收盘或非交易日），已跳过")
-            result.failed_dates.append(td)
-            result.skipped_dates.append(td)
-            continue
-
         annotated_prev = annotate_prev_zt_promotions(prev_zt_df, zt_df)
         promotions_df = compute_tier_promotions(annotated_prev)
         summary = build_daily_summary(
@@ -96,7 +94,7 @@ def sync_trade_dates(
             zb_df=zb_df,
             dt_df=dt_df,
             promotions_df=promotions_df,
-            index_info=index_map.get(td),
+            index_info=index,
         )
         saved = save_day_snapshot(
             trade_date=td,

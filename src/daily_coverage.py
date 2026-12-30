@@ -30,12 +30,14 @@ def validate_bars(frame: pd.DataFrame, code: str, first: str, last: str, session
     """Reject corrupt responses before replacing any previously valid prices."""
     returned = frame["date"].astype(str).str.replace("-", "", regex=False)
     if (returned.duplicated().any() or not returned.between(first, last).all()
-            or ("code" in frame and not frame.code.eq(code).all())
+            or "code" not in frame or not frame.code.astype(str).eq(code).all()
             or (sessions and not returned.isin(sessions).all())):
         raise ValueError("日线代码、日期或重复行异常")
     status = frame["tradestatus"].astype(str)
     if not status.isin(["0", "1"]).all():
         raise ValueError("日线交易状态缺失或无效")
+    if "isST" not in frame or not frame["isST"].astype(str).isin(["0", "1"]).all():
+        raise ValueError("日线 ST 状态缺失或无效")
     active = frame.loc[status.eq("1"), ["open", "high", "low", "close", "volume", "amount"]]
     values = active.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
     if not np.isfinite(values).all() or (values <= 0).any():
@@ -147,6 +149,12 @@ class DailyWindow:
         for code, first, last in rows:
             result.setdefault(code, []).append((first, last))
         return result
+
+    def download_ranges(self, gaps: dict[str, list[tuple[str, str]]], *, repair_gaps: bool):
+        """Materialize the requested spans once, keeping the original stock order at dispatch."""
+        if repair_gaps:
+            return {code: [(first, self.ends.get(code, self.days[-1]))] for code, first in self.starts.items()}
+        return gaps
 
     def missing_days(self, remaining: dict[str, list[tuple[str, str]]]) -> list[str]:
         spans = {span for gaps in remaining.values() for span in gaps}

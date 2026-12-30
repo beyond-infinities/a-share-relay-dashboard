@@ -19,6 +19,7 @@ type Job = {
   id:string; title:string; started:string; status:"running"|"failed"|"completed"; seconds:number;
   warnings:number; errors:number; partial?:boolean; partial_write?:boolean; delta:[string,string|number,string|number][];
   steps:{stage:string; ok:boolean; skipped:boolean; dates:string[]; warnings:number; seconds:number;
+    daily_write?:{rows:number;through:string};
     issue?:string; missing?:string[];transfer?:string;qfq_incomplete?:boolean;index_incomplete?:boolean;mismatched_dates?:string[]}[];
   unavailable?:string[]; download?:string; audit_failed?:boolean; awaiting_terminal?:boolean;
 };
@@ -51,6 +52,7 @@ function Details({job:j}:{job:Job}) {
     s.stage, !s.ok&&!s.skipped?"失败":s.issue==="date_mismatch"?"有跳过":
       s.index_incomplete||s.qfq_incomplete?"待核":s.skipped?"跳过":"完成",
     s.seconds+" 秒", s.warnings+" 条告警", s.dates.length?"已更新 "+s.dates.map(iso).join("、"):"",
+    s.daily_write && (s.daily_write.rows ? `写入 ${s.daily_write.rows} 行（含覆盖与标签更正），返回末日 ${iso(s.daily_write.through)}` : "未返回日线，原行情保留"),
     s.transfer, issues[s.issue||""], s.qfq_incomplete&&s.issue!=="qfq_incomplete"&&issues.qfq_incomplete,
     s.index_incomplete&&s.issue!=="index_incomplete"&&issues.index_incomplete,
     s.mismatched_dates?.length?"来源错日 "+s.mismatched_dates.map(iso).join("、"):"",

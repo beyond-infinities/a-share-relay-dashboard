@@ -9,11 +9,13 @@ from typing import Any
 import pandas as pd
 
 from src.daily_coverage import bulk_threshold
-from src.storage import duckdb_core
+from src.storage import availability, duckdb_core
+from src.storage.derived_state import derived_transaction
 from src.storage.duckdb_core import DEFAULT_HISTORY_DB_PATH
 
 
-def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB_PATH) -> int:
+def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
+                      *, roster_date: str | None = None, source: str = "directory") -> int:
     """Upsert stock metadata rows into DuckDB."""
     duckdb_core.init_history_db(db_path)
     if df.empty:
@@ -23,7 +25,8 @@ def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB
         payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cols = ["code", "bs_code", "name", "industry", "board", "limit_pct", "updated_at"]
     payload = payload[cols].drop_duplicates(subset=["code"], keep="last")
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with derived_transaction(db_path) as conn:
+        availability.start_tracking(conn)
         conn.register("tmp_meta", payload)
         conn.execute(
             """
@@ -33,6 +36,7 @@ def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB
             FROM tmp_meta t LEFT JOIN stock_meta m ON m.code=t.code
             """
         )
+        availability.record_stocks(conn, roster_date=roster_date, source=source)
         conn.unregister("tmp_meta")
     return len(payload)
 
@@ -40,6 +44,8 @@ def upsert_stock_meta(df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB
 def upsert_daily_bars(
     df: pd.DataFrame, db_path: Path | str = DEFAULT_HISTORY_DB_PATH, *,
     checkpoints: list[tuple[str, str, int]] | None = None,
+    source: str = "daily",
+    label_corrections: pd.DataFrame | None = None,
 ) -> int:
     """Commit a daily batch and its optional resume positions together."""
     duckdb_core.init_history_db(db_path)
@@ -69,9 +75,11 @@ def upsert_daily_bars(
         if col not in payload.columns:
             payload[col] = 0
     payload = payload[cols].drop_duplicates(subset=["trade_date", "code"], keep="last")
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with duckdb_core._initialized_writer(db_path) as conn:
         conn.register("tmp_bars", payload)
         conn.execute("BEGIN TRANSACTION")
+        availability.start_tracking(conn)
+        availability.record_bars(conn, source, cols[2:])
         # Closing the connection rolls back an uncommitted batch on any failure.
         conn.execute(
             f"""
@@ -79,10 +87,25 @@ def upsert_daily_bars(
             SELECT {", ".join(cols)} FROM tmp_bars
             """
         )
+        if label_corrections is not None and not label_corrections.empty:
+            write_bar_labels(conn, label_corrections)
         if checkpoints:
             _write_checkpoints(conn, checkpoints)
         conn.execute("COMMIT")
-    return len(payload)
+    return len(payload) + (len(label_corrections) if label_corrections is not None else 0)
+
+
+def write_bar_labels(conn, corrections):
+    """Update labels in the caller's transaction, without re-observing the cached prices."""
+    conn.register("tmp_labels", corrections)
+    availability.start_tracking(conn)
+    availability.record_bars(conn, "relabel", ["is_zt", "is_dt", "touched_zt", "lianban_count"], labels_only=True)
+    conn.execute("""
+        UPDATE daily_bars AS b SET is_zt=t.is_zt, is_dt=t.is_dt,
+            touched_zt=t.touched_zt, lianban_count=t.lianban_count
+        FROM tmp_labels AS t WHERE b.code=t.code AND b.trade_date=t.trade_date
+    """)
+    conn.unregister("tmp_labels")
 
 
 def update_sync_checkpoints(
@@ -93,7 +116,7 @@ def update_sync_checkpoints(
     if not checkpoints:
         return
     duckdb_core.init_history_db(db_path)
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with duckdb_core._initialized_writer(db_path) as conn:
         _write_checkpoints(conn, checkpoints)
 
 
@@ -205,12 +228,14 @@ def load_hist_context_for_trades(
         ).df()
 
         if clean_codes:
+            availability.install_views(conn)
             c_ph = ", ".join(["?"] * len(clean_codes))
             bar_df = conn.execute(
                 f"""
                 SELECT b.*, COALESCE(m.industry, '') AS industry, COALESCE(m.name, '') AS meta_name
                 FROM daily_bars b
-                LEFT JOIN stock_meta m ON b.code = m.code
+                LEFT JOIN dated_stocks m ON b.code = m.code
+                    AND b.trade_date >= m.valid_from AND b.trade_date < m.valid_to
                 WHERE b.trade_date IN ({d_ph}) AND b.code IN ({c_ph})
                 """,
                 [*clean_dates, *clean_codes],
@@ -268,7 +293,7 @@ def upsert_index_daily_bars(
     payload = payload.dropna(subset=["close"]).drop_duplicates(subset=["trade_date", "index_code"], keep="last")
     if payload.empty:
         return 0
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with duckdb_core._initialized_writer(db_path) as conn:
         conn.register("tmp_idx", payload)
         conn.execute(
             """
@@ -325,7 +350,7 @@ def upsert_recent_qfq_bars(
     payload = payload.dropna(subset=["close"]).drop_duplicates(subset=["trade_date", "code"], keep="last")
     if payload.empty:
         return 0
-    with duckdb_core.get_history_connection(db_path) as conn:
+    with duckdb_core._initialized_writer(db_path) as conn:
         conn.register("tmp_rqfq", payload)
         conn.execute(
             """

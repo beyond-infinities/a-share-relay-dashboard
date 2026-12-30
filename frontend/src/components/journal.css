@@ -32,6 +32,9 @@
 .journal-discussion, .journal-minute { padding: 14px 16px; background: #f5f8fd; border-radius: 8px; }
 .journal-minute { margin-top: 10px; font-size: 13px; }
 .journal-discussion { align-self: start; font-size: 13px; }
+.journal-scope { margin: 0; padding: 10px 16px; background: #f5f8fd; color: #3b506b; font-size: 13px; line-height: 1.6; }
+.journal-discussion details p { white-space: pre-wrap; user-select: all; }
+.journal-discussion > small { display: block; margin-block: 8px; line-height: 1.6; }
 .journal-discussion select { width: 100%; margin-block: 12px; }
 .journal details, .journal-decisions, .journal-intraday { margin-top: 12px; }
 .journal-decisions { padding-top: 10px; border-top: 1px solid #dce6f1; }

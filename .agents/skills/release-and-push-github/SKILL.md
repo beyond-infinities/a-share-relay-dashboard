@@ -1,21 +1,21 @@
 ---
 name: release-and-push-github
-description: >-
-  Use when preparing a milestone commit, verifying privacy exclusions, updating
-  governance docs (STATUS.md / DEVELOPER_CONTEXT.md), and pushing safely to the
-  GitHub origin/main repository on Windows.
+description: 准备里程碑、核对公版隔离、审查提交或按明确授权向 GitHub 推送和发布时使用。日常开发与验收不触发交付动作。
 ---
 
-# Release & Push to GitHub (Skeleton)
+# 提交、推送与发布
 
-> Status: Minimal scaffold — expand with tagging/changelog steps if semantic git tags are adopted later.
+只有登记主写按[角色表](../../../docs/AI_COLLABORATION.md#roles)和本轮授权执行。逐项核对提交、推送和正式发布。只要求检查时不暂存、不改 Git 状态。核对配置、目标分支、远端、收件箱和候选范围，每次交付前做 `audit`。
 
-## Outline
+## 候选与公版隔离
 
-Only the registered engineer may perform an authorized delivery. Follow [the session checks](../../../docs/AI_COLLABORATION.md#roles), inspect `inbox` and run `audit` before each delivery. Reconcile the new HEAD and renew the plan after each commit. Leave private sync records to the sync role.
+1. 按[迭代规则](../../rules/iteration-discipline.md)核对公共里程碑、契约、变更日志和受影响的 README 与用户说明。用 `git status -uall`、暂存与未暂存差异核对文件。推送还需核对将外发的提交范围，发布还需核对实际附件。
+2. 排除数据目录、数据库、虚拟环境、本机配置与交接、`.agent-local/`、交割单、截图和私有研究材料。检查路径、凭据、Webhook、代理端口和实盘信息。按 [ADR-037](../../../DECISIONS.md#governance)核对来源，未经用户明确决定公开的私有研究成果，即使脱敏或通用化也不得随附。边界不明时停止外发。
+3. 正式发布或涉及构建与扩展隔离时，用仅含公开候选的干净环境核对安装、Python 启动、空扩展及前端构建。核对产物目录、静态资源、源码映射及内嵌内容，避免打入私有路径、源文件和配置。发布包与实际验证版本不一致时重新核验。
+4. 按 [diff-review-workflow](../diff-review-workflow/SKILL.md) 核对同一候选的独立复核及未覆盖差异，验证变更 Python 文件语法与配置。里程碑交付前跑完整离线测试，正式发布按[测试计划](../../../docs/REQUESTS.md#test-scope)全新全量验证。记录证据与未验证项。
 
-1. **Local Config & Scope**: Inspect `config.local.toml` via `python -m src.config` for `[git].safe_directory` and `[network].git_push_proxy`. Confirm the requested scope. Perform only the actions explicitly authorized by the user (commit, push, release).
-2. **Governance Docs**: Update `STATUS.md` (public milestone only; keep machine-local DB stats in gitignored `STATUS.local.md`) and `docs/DEVELOPER_CONTEXT.md` (plus `DECISIONS.md` / `docs/PITFALLS.md` / `docs/USER_GUIDE.md` per `.agents/rules/iteration-discipline.md`).
-3. **Privacy Audit**: Run `git status -uall` (passing `-c safe.directory=<REPO_ROOT>` from `config.local.toml` if Windows Git reports dubious ownership) and confirm ZERO files under `data/`, `.venv/`, `config.local.toml`, `STATUS.local.md`, `*.local.*`, or broker exports are staged; scan tracked docs to ensure no hardcoded local drive paths, proxy ports, webhook URLs, or personal trade counts leaked.
-4. **Review & Verification**: For L2/L3, reuse the independent review of the same candidate under [AI_COLLABORATION.md](../../../docs/AI_COLLABORATION.md) §§1–2. Run [diff-review-workflow](../diff-review-workflow/SKILL.md) for any outstanding scope, including documentation. Verify `py_compile` on changed Python modules and full `pytest -v` (0 errors, 0 warnings).
-5. **Commit & Push**: Before committing, compare `git diff --cached` with the verified candidate and run `git diff --cached --check`. Resolve any mismatch first, repeating privacy checks, verification and applicable review for the changed scope. For an authorized push to `origin main`, if direct HTTPS resets, pass `[network].git_push_proxy` from `config.local.toml` or Windows system proxy `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` via `-c http.proxy=...` per command.
+## 仅执行获准动作
+
+- 提交前用 `git diff --cached` 和 `git diff --cached --check` 确认内容逐项匹配已核候选，不夹带其他改动。差异变化时补查隐私、测试及复核。提交后核对新 HEAD 并更新登记计划。
+- 推送前核对实际目标和提交范围。Git 所有权告警按本机配置单次指定 `-c safe.directory`。仅在 GitHub 直连失败时才用本机配置或系统代理单次传入 `-c http.proxy`，不输出参数值、不改全局配置。失败不强推。
+- 分别报告已执行动作、实际提交及远端或发布回执。缺回执保留待核，不擅自重发或创建标签。

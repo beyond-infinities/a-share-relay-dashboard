@@ -37,6 +37,45 @@
 .packs p:last-of-type { margin-bottom: 10px; }
 .tool-body { padding: 16px 18px; }
 .tool-body + .tool-body { border-top: 1px solid var(--line); }
+.strategy-evidence summary, .strategy-params summary { cursor: pointer; }
+.strategy-diff { background: #f7faff; gap: 9px; }
+.strategy-diff summary { cursor: pointer; }
+.strategy-review { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; line-height: 1.6; font-size: 14px; }
+.strategy-review p { margin: 0; }
+.strategy-review small { color: #526981; font-size: 13px; }
+.strategy-paths { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,280px),1fr)); gap: 8px; }
+.strategy-paths > div { padding: 12px; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+.strategy-paths p { color: #435b72; font-size: 13px; margin-top: 4px; }
+.strategy-finding { padding: 7px 12px; border-left: 3px solid #4478ac; background: #eaf2fb; }
+.strategy-performance { display: grid; gap: 10px; min-width: 0; }
+.strategy-performance h3 { font-size: 14px; margin: 0; }
+.strategy-performance dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); gap: 8px; margin: 0; }
+.strategy-performance dl div { background: #f4f7fb; border-radius: 8px; padding: 12px 14px; }
+.strategy-performance dt, .strategy-performance p { color: #526981; font-size: 13px; margin: 0; line-height: 1.6; }
+.strategy-performance dd { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 4px 0 0; }
+.strategy-performance details { min-width: 0; overflow-wrap: anywhere; }
+.tools .strategy-performance summary { cursor: pointer; font-size: 13px; padding: 5px 0; }
+.strategy-performance pre { overflow: auto; max-width: 100%; }
+.strategy-diff details p { max-height: 140px; overflow: auto; margin: 8px 0; }
+.strategy-diff .tool-table td { white-space: normal; }
+.strategy-archives select { width: 100%; }
+.strategy-events { min-width: 0; background: #f7faff; }
+.tools .strategy-events summary { cursor: pointer; padding: 4px 0; }
+.strategy-events .tool-row { margin: 12px 0; align-items: end; }
+.strategy-events p, .strategy-events small { color: #506781; line-height: 1.6; }
+.strategy-events ol { list-style: none; padding: 0; margin: 0; max-height: 460px; overflow: auto; }
+.strategy-events li { display: grid; grid-template-columns: 106px 140px 94px 1fr; gap: 8px; align-items: center;
+  padding: 10px 4px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.strategy-events small { display: block; }
+.strategy-events strong { color: #245787; }
+@media (max-width: 860px) {
+  .strategy-events li { grid-template-columns: 1fr 1fr; align-items: start; }
+  .strategy-events li span:last-child { grid-column: 1/-1; }
+}
+.strategy-evidence .table-wrap { max-height: 340px; margin-top: 12px; }
+.strategy-evidence label { display: inline-flex; align-items: center; gap: 6px; margin-top: 12px; }
+.strategy-evidence .tool-table td:last-child { white-space: normal; min-width: 12em; text-align: left; }
+.strategy-params pre { max-width: min(52vw, 480px); max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tools label { display: grid; gap: 5px; min-width: 0; color: #435873; }
 .tools input, .tools select, .tools button { min-width: 0; max-width: 100%; }
 .tools textarea { font: inherit; line-height: 1.7; resize: vertical; color: #203a54; background: #fbfcff; border: 1px solid #d6dfeb; border-radius: 7px; padding: 12px; width: 100%; }

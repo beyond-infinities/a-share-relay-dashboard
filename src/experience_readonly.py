@@ -1,15 +1,9 @@
-"""Read-only payloads for the first independent frontend experience pilot.
-
-The adapter deliberately accepts the existing ``load_day_data`` result instead of
-opening a database or importing Streamlit. It gives a future frontend a narrow,
-JSON-safe contract for the home summary and the relay ladder while leaving all
-existing write paths in the Streamlit application.
-"""
+"""Read-only, JSON-safe home and relay payloads for the local HTTP service."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
@@ -373,7 +367,7 @@ def build_home_relay_payload(
         }
 
     previous = _frame(data.get("prev_zt_pool"))
-    display_summary = prepare_prev_lianban_display(summary, previous)
+    display_summary = _snapshot_display(data, summary, previous)
     sample_ready = display_summary["prev_lb_sample_status"] == "ready"
     zt_frame = _add_display_fields(
         _frame(data.get("zt_pool")), anomaly_badges, daily_attribution, attribution_details
@@ -442,6 +436,44 @@ def payload_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
+def selected_display(summary, previous):
+    """Only an identifiable, successfully read pool can prove an empty sample."""
+    # A summary-only cycle caller deliberately supplies None. A database query
+    # always supplies a DataFrame, including a columnless one on missing schema.
+    if previous is None:
+        return prepare_prev_lianban_display(summary, None)
+    if not {"code", "yesterday_lianban", "pct_chg", "today_promoted"} <= set(previous.columns):
+        pending = dict(summary, prev_lb_sample_status="pending", prev_lb_sample_count=None)
+        return prepare_prev_lianban_display(pending, None)
+    return prepare_prev_lianban_display(summary, previous)
+
+
+def _snapshot_display(data, summary, previous):
+    prepared = data.get("_selected_display")
+    if prepared is not None and prepared.get("trade_date") == summary.get("trade_date"):
+        return prepared
+    return selected_display(summary, previous)
+
+
+def _raise_unless_missing(exc):
+    # Missing optional legacy schema is supported. Never hide lock or I/O errors.
+    if not str(exc).lower().startswith(("no such table:", "no such column:")):
+        raise exc
+
+
+@contextmanager
+def market_reader(path: Path):
+    """One short read transaction per request, never initialize a missing store."""
+    if not path.is_file():
+        yield None
+        return
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        yield conn
+
+
 def _read_only_frame(
     conn: sqlite3.Connection,
     query: str,
@@ -453,7 +485,8 @@ def _read_only_frame(
     try:
         cursor = conn.execute(query, (trade_date,))
         return pd.DataFrame.from_records(cursor.fetchall(), columns=[c[0] for c in cursor.description])
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        _raise_unless_missing(exc)
         return pd.DataFrame()
 
 
@@ -468,87 +501,90 @@ def load_day_data_readonly(
     missing-snapshot state without creating a new local file.
     """
     path = Path(db_path) if db_path is not None else get_default_market_db_path()
-    if not path.is_file():
-        return None
+    with market_reader(path) as conn:
+        return day_from_reader(conn, trade_date) if conn is not None else None
 
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
+
+def day_from_reader(conn: sqlite3.Connection, trade_date: str, *, context_only: bool = False) -> dict[str, Any] | None:
+    """Use the caller's snapshot, including for prior-day comparisons."""
     try:
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("BEGIN")
-        try:
-            row = conn.execute(
-                "SELECT * FROM daily_summary WHERE trade_date = ?", (trade_date,)
-            ).fetchone()
-        except sqlite3.Error:
-            return None
-        summary = dict(row) if row else {}
-        data: dict[str, Any] = {
-            "summary": summary,
-            "cycle_history": _read_only_frame(
-                conn,
-                "SELECT trade_date, emotion_score, emotion_phase, "
-                + ("total_amount" if "total_amount" in summary else "NULL AS total_amount")
-                + " FROM daily_summary "
-                "WHERE trade_date < ? AND trade_date GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' "
-                "AND strftime('%Y%m%d',substr(trade_date,1,4)||'-'||substr(trade_date,5,2)||'-'||"
-                "substr(trade_date,7,2),'+0 days')=trade_date ORDER BY trade_date DESC LIMIT 29",
-                trade_date,
-            ),
-            "zt_pool": _read_only_frame(
-                conn,
-                "SELECT * FROM zt_pool WHERE trade_date = ? ORDER BY lianban_count DESC, first_seal_time ASC",
-                trade_date,
-            ),
-            "prev_zt_pool": _read_only_frame(
-                conn,
-                "SELECT * FROM prev_zt_pool WHERE trade_date = ? ORDER BY yesterday_lianban DESC, pct_chg DESC",
-                trade_date,
-            ),
-            "zb_pool": _read_only_frame(
-                conn,
-                "SELECT * FROM zb_pool WHERE trade_date = ? ORDER BY pct_chg DESC",
-                trade_date,
-            ),
-            "dt_pool": _read_only_frame(
-                conn,
-                "SELECT * FROM dt_pool WHERE trade_date = ? ORDER BY continuous_dt DESC, seal_amount DESC",
-                trade_date,
-            ),
-            "tier_promotions": _read_only_frame(
-                conn,
-                "SELECT * FROM tier_promotions WHERE trade_date = ? ORDER BY from_tier ASC",
-                trade_date,
-            ),
-            "prior_topics": _read_only_frame(
-                conn,
-                "SELECT * FROM zt_daily_attributions WHERE trade_date = ?",
-                _previous_candidate(trade_date) or "",
-            ),
-            "daily_attributions": _read_only_frame(
-                conn,
-                "SELECT * FROM zt_daily_attributions WHERE trade_date = ? ORDER BY code, rowid",
-                trade_date,
-            ),
-        }
-        # Keep both days in this snapshot. Only request public metrics and member codes.
-        previous = _previous_candidate(trade_date)
-        if previous and summary:
-            fields = ", ".join(k for k in SUMMARY_FIELDS if k in summary)
-            prior = conn.execute(f"SELECT {fields} FROM daily_summary WHERE trade_date = ?",
-                                 (previous,)).fetchone()
-            if prior:
-                data["comparison_prior"] = dict(summary=dict(prior), **{
-                    key + "_pool": _read_only_frame(
-                        conn, f"SELECT code FROM {key}_pool WHERE trade_date = ?", previous
-                    ) for key in POOLS
-                })
-    finally:
-        conn.close()
-
+        row = conn.execute(
+            "SELECT * FROM daily_summary WHERE trade_date = ?", (trade_date,)
+        ).fetchone()
+    except sqlite3.Error as exc:
+        _raise_unless_missing(exc)
+        return None
+    summary = dict(row) if row else {}
+    columns = "code" if context_only else "*"
+    data: dict[str, Any] = {
+        "summary": summary,
+        "zt_pool": _read_only_frame(
+            conn,
+            f"SELECT {columns} FROM zt_pool WHERE trade_date = ? ORDER BY lianban_count DESC, first_seal_time ASC",
+            trade_date,
+        ),
+        "prev_zt_pool": _read_only_frame(
+            conn,
+            "SELECT * FROM prev_zt_pool WHERE trade_date = ? ORDER BY yesterday_lianban DESC, pct_chg DESC",
+            trade_date,
+        ),
+        "zb_pool": _read_only_frame(
+            conn,
+            f"SELECT {columns} FROM zb_pool WHERE trade_date = ? ORDER BY pct_chg DESC",
+            trade_date,
+        ),
+        "dt_pool": _read_only_frame(
+            conn,
+            f"SELECT {columns} FROM dt_pool WHERE trade_date = ? ORDER BY continuous_dt DESC, seal_amount DESC",
+            trade_date,
+        ),
+    }
     for key in ("zt_pool", "prev_zt_pool", "zb_pool", "dt_pool"):
         if "code" not in data[key]:
             data[key] = pd.DataFrame()
+    if context_only:
+        return data
+
+    data.update({
+        "cycle_history": _read_only_frame(
+            conn,
+            "SELECT trade_date, emotion_score, emotion_phase, "
+            + ("total_amount" if "total_amount" in summary else "NULL AS total_amount")
+            + " FROM daily_summary "
+            "WHERE trade_date < ? AND trade_date GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' "
+            "AND strftime('%Y%m%d',substr(trade_date,1,4)||'-'||substr(trade_date,5,2)||'-'||"
+            "substr(trade_date,7,2),'+0 days')=trade_date ORDER BY trade_date DESC LIMIT 29",
+            trade_date,
+        ),
+        "tier_promotions": _read_only_frame(
+            conn,
+            "SELECT * FROM tier_promotions WHERE trade_date = ? ORDER BY from_tier ASC",
+            trade_date,
+        ),
+        "prior_topics": _read_only_frame(
+            conn,
+            "SELECT * FROM zt_daily_attributions WHERE trade_date = ?",
+            _previous_candidate(trade_date) or "",
+        ),
+        "daily_attributions": _read_only_frame(
+            conn,
+            "SELECT * FROM zt_daily_attributions WHERE trade_date = ? ORDER BY code, rowid",
+            trade_date,
+        ),
+    })
+    # Keep both days in this snapshot. Only request public metrics and member codes.
+    previous = _previous_candidate(trade_date)
+    if previous and summary:
+        fields = ", ".join(k for k in SUMMARY_FIELDS if k in summary)
+        prior = conn.execute(f"SELECT {fields} FROM daily_summary WHERE trade_date = ?",
+                             (previous,)).fetchone()
+        if prior:
+            data["comparison_prior"] = dict(summary=dict(prior), **{
+                key + "_pool": _read_only_frame(
+                    conn, f"SELECT code FROM {key}_pool WHERE trade_date = ?", previous
+                ) for key in POOLS
+            })
+
     promotions = data["tier_promotions"]
     if not promotions.empty and "promoted_stocks_json" in promotions.columns:
         promotions["promoted_stocks"] = promotions["promoted_stocks_json"].apply(_parse_history)
@@ -912,7 +948,7 @@ def snapshot_cycle(data: Mapping[str, Any] | None, trade_date: str, themes: list
     rows = []
     if trade_date and summary.get("trade_date") == trade_date:
         rows = _json_value(_frame(data.get("cycle_history")).to_dict(orient="records"))
-        display = prepare_prev_lianban_display(summary, data.get("prev_zt_pool"))
+        display = _snapshot_display(data, summary, data.get("prev_zt_pool"))
         rows.append({"trade_date": trade_date, **_summary(display)})
     def records(key):
         return _json_value(_frame((data or {}).get(key)).to_dict(orient="records"))

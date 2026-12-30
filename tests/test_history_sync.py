@@ -185,6 +185,7 @@ def test_tx_sync_rejects_intraday_clock_intraday_quotes_and_date_mismatch(tmp_pa
             now_dt=datetime(2026, 12, 10, 14, 30, 0),
         )
     assert rep_early.skipped_reason == "intraday_before_close"
+    assert not rep_early.failed
     assert rep_early.bars_written == 0
     assert not mock_fetch.called
 
@@ -200,6 +201,7 @@ def test_tx_sync_rejects_intraday_clock_intraday_quotes_and_date_mismatch(tmp_pa
             now_dt=datetime(2026, 12, 10, 15, 35, 0),
         )
     assert rep_hms.skipped_reason == "intraday_quote_timestamp"
+    assert not rep_hms.failed  # feed guard remains a skip; the pipeline checks close evidence
     assert rep_hms.bars_written == 0
     assert load_stock_kline("000001", db_path=duck_db).empty
 

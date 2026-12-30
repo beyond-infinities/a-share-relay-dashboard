@@ -1,25 +1,21 @@
 ---
 trigger: always_on
-description: Data source selection, zero-cost API constraints, config-driven DB paths, DuckDB/SQLite concurrency locks, and data integrity guards.
+description: 数据源、授权范围、任务调度与双库并发保护。
 ---
 
-# Data & External API Rules
+# 数据与接口
 
-## 1. Approved Zero-Cost Data Sources
+来源、字段和时点查[数据契约](../../docs/DATA_CONTRACTS.md)。来源可用不代表获准拉取、写库或重算。按[角色表](../../docs/AI_COLLABORATION.md#roles)限定账户、日期、动作与目标。在现有只读路径核对覆盖，缺失与真实空值分开。未经授权不自动补跑。
 
-- **Daily EOD Pools (`market.db`)**: Eastmoney `push2ex` via AKShare (`zt`, `prev_zt`, `zb`, `dt` pools), with `_verify_eastmoney_qdate()` pre-open guard and strict abort on partial transient failure (never overwrite DB with `dt_count=0` on timeout).
-- **Market & Severe-Anomaly Benchmark Indices**: Tencent `ak.index_zh_daily_tx` primary, Sina `ak.index_zh_daily_sina` fallback. Never rely on Eastmoney `push2his` for indices (`Push2RateLimitError`).
-  - Official severe-anomaly benchmarks: 沪主板→`sh000002` (上证A指), 深主板→`sz399107` (深证A指), 创业板→`sz399102` (创业板综), 科创板→`sh000688` (科创50).
-- **Historical Daily OHLCV & Pruned 5m Bars**: Baostock (`adjustflag="3"` unadjusted for `daily_bars` limit-up/down fidelity; `adjustflag="2"` forward-adjusted for `recent_qfq_bars`; `frequency="5"` for pruned divergence days). Use `baostock_session` for serialized SDK access, with a 15–20 second timeout on each SDK socket. Keep the process default unchanged. Close failed connections and limit retries to recoverable reads.
-- **Same-Day Spot Close Top-Up**: 1-shot batched `https://qt.gtimg.cn/q=...` (50 stocks per request, zero WAF).
-- **Modern Concept Multi-Label Tagging**: Eastmoney F10 `https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax?code={SH/SZ}{code}` (`IS_PRECISE is not None` filter + `stock_f10_checkpoint` incremental cache) + user-curated `CUSTOM_*` Kaipanla themes.
+## 取数
 
-## 2. Hard Prohibitions
+- 盘后池经 AKShare 读取东财，核对目标日和各池响应。部分失败不能以空池或零值覆盖已知结果。指数腾讯优先、新浪回退。监管四指数映射以契约为准。
+- 日线区分不复权与前复权。Baostock 通过 `baostock_session` 串行访问，只为 SDK 套接字设置超时，失败关闭连接，仅重试可恢复的读取。腾讯同日行情分批查询，禁止并发请求 `web.ifzq.gtimg.cn` 的单股历史前复权 K 线接口，见[既有排查记录](../../docs/PITFALLS.md)。
+- 东财 F10 多标签按检查点增量处理，保留自定义 `CUSTOM_*` 与重叠标签。禁止使用付费接口、逆向私有 App 加密协议或批量抓取受限的东财概念及同花顺成分页。
 
-- **No paid APIs** (e.g., Tushare Pro 5000-pt endpoints) and **no reverse-engineering** of private app encryption/auth.
-- **Never bulk-scrape Eastmoney `push2` concept endpoints** (rate-limited after page 4) or Tonghuashun constituent pages (HTTP 403).
-- **Never hit `web.ifzq.gtimg.cn` with concurrent thread pools** (triggers Tencent WAF HTTP 501).
-- **Never mutate global `os.environ` inside worker threads**: for thread-safe direct-connect proxy bypass in `requests`, always use a per-request `sess = requests.Session(); sess.trust_env = not bypass_proxy`.
-- **Never hardcode database paths or machine-local proxy preferences**: always resolve default SQLite/DuckDB paths via `DEFAULT_DB_PATH` (`src/db.py`) / `DEFAULT_HISTORY_DB_PATH` (`src/history_store.py`) and default proxy behavior via `get_default_bypass_proxy()` (`src/config.py`), so `config.local.toml` overrides work uniformly across UI, pipelines, and CLI scripts.
-- **Never run multi-process concurrent DuckDB writers**: all DuckDB connections in `src/history_store.py` MUST go through `get_history_connection()` (which acquires the per-file `threading.RLock`), and SQLite connections in `src/db.py` MUST keep WAL mode + `timeout=30.0` + `busy_timeout=15000`.
-- **Never block the UI with long syncs**: all sync/rebuild actions belong in `src/pipeline.py` and execute asynchronously via `SyncJobManager` (`src/sync_jobs.py`), with Stage 4 (wave rebuild / pruned 5m) kept decoupled from daily 15:35 fast sync and defaulting to the 30-day incremental window.
+## 写入与调度
+
+- 默认路径、代理从 `src/config.py` 和存储层读取。不要在工作线程修改全局环境变量、套接字默认超时或代理。使用独立会话按配置设置 `trust_env`。
+- 经 `src/storage/` 及其门面复用连接管理。DuckDB 使用 `get_history_connection()` 的按文件可重入锁，禁止多进程并发写。SQLite 保留 WAL、连接超时与忙等待设置。跨入口核对写入者，进程内锁不覆盖其他进程。
+- 长任务复用现有管线与 `SyncJobManager`，避免阻塞页面。任务提交、实际执行、持久化及数据覆盖分别核对。断点只按已验证的连续覆盖推进。互斥失败不删锁、不另起并发任务。
+- [盘后快同步](../skills/quick-sync/SKILL.md)与波段重算、五分钟线下载、[成交导入](../skills/sync-tzzb-trades/SKILL.md)分别授权。不得从快同步或查看进度推导出其他动作。

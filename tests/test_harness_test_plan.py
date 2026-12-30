@@ -59,6 +59,21 @@ def test_document_style_web_and_mixed_contracts(checkout):
     assert plans.select([css], public)["suite"] == "full"
 
 
+@pytest.mark.parametrize("component", ["WorkbenchExtension", "StrategyPage"])
+def test_each_extension_entry_selects_isolation_and_web_checks(component):
+    page = f"frontend/src/components/{component}.tsx"
+    isolation = "tests/test_workbench_extension.py"
+    required = {isolation, plans.FRONTEND, plans.CONTRACT, "tests/test_experience_frontend.py"}
+    # For TSX the selector uses only public manifest membership, not source contents.
+    public = dict.fromkeys(required | {page}, "0" * 64)
+    plan = plans.select([page], public)
+    assert plan["suite"] == "targeted" and plan["frontend"]
+    assert required <= set(plan["tests"])
+    del public[isolation]
+    fallback = plans.select([page], public)
+    assert fallback["suite"] == "full" and fallback["frontend"]
+
+
 @pytest.mark.parametrize(("name", "test"), [
     ("README.md", "tests/test_config.py"),
     ("docs/AI_COLLABORATION.md", "tests/test_agent_coordination.py"),
@@ -72,8 +87,13 @@ def test_file_readers_are_included_without_imports(checkout, name, test):
     assert plans.select([name], public)["suite"] == "full"
 
 
-@pytest.mark.parametrize("name", ["src/experience_trades.py", "src/experience_workspace.py"])
-def test_direct_data_writes_remain_critical_even_with_a_peer_test(checkout, name):
+@pytest.mark.parametrize("name", [
+    "src/experience_trades.py", "src/experience_workspace.py", "src/workspace_contract.py",
+    "src/experience_corrections.py", "src/experience_themes.py",
+    "src/strategy_contract.py", "src/research_trace.py", "src/research_runs.py",
+    "src/trade_matching.py", "src/trade_ledger.py",
+])
+def test_critical_paths_require_full_validation_even_with_a_peer_test(checkout, name):
     peer = name.replace("src/", "tests/test_")
     plan = plans.select([name], {p: source(p) for p in (name, peer, plans.CONTRACT)})
     assert plan == plans.full("critical")

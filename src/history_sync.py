@@ -31,8 +31,10 @@ from src.common.stock_codes import (
 )
 from src.common.tx_quotes import daily_snapshot_rows, fetch_tx_spot_bars_batch
 from src.config import get_default_bypass_proxy
+from src.storage import availability
+from src.storage.duckdb_bars import write_bar_labels
 from src.storage.derived_state import (
-    daily_seeds, daily_window, derived_transaction, prior_daily_dates_match, stale_daily_start,
+    daily_seeds, daily_window, derived_transaction, market_totals, prior_daily_dates_match, stale_daily_start,
 )
 from src.db import DEFAULT_DB_PATH
 from src.daily_coverage import DailyWindow, SmartRecovery, bulk_threshold, trading_window, validate_bars
@@ -255,6 +257,132 @@ def _label_corrections(conn, start: str) -> pd.DataFrame:
     return correct.loc[changed, ["code", "trade_date", *_BAR_LABELS]]
 
 
+def summarize_traded_bars(bars: pd.DataFrame, seeds: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Derive the market and industry frames from code/date-ordered active bars."""
+    bars = bars.copy()
+    bars["prev_is_zt"] = bars.groupby("code")["is_zt"].shift(1).fillna(0).astype(int)
+    bars["prev_lianban"] = bars.groupby("code")["lianban_count"].shift(1).fillna(0).astype(int)
+    if seeds:
+        # The warm-up is measured in market sessions. A suspension can be longer.
+        first = ~bars["code"].duplicated()
+        bars.loc[first, ["prev_is_zt", "prev_lianban"]] = np.asarray(
+            [seeds.get(code, (0, 0)) for code in bars.loc[first, "code"]], dtype=int,
+        )
+
+    # 1. Industry daily strength + rank_by_zt
+    bars["is_lianban"] = bars["lianban_count"] >= 2
+    ind_daily = (
+        bars.groupby(["trade_date", "industry"], as_index=False)
+        .agg(
+            zt_count=("is_zt", "sum"),
+            lianban_count=("is_lianban", "sum"),
+            max_height=("lianban_count", "max"),
+            avg_pct=("pct_chg", "mean"),
+            total_amount=("amount", "sum"),
+        )
+    )
+    ind_daily["avg_pct"] = ind_daily["avg_pct"].fillna(0.0).round(2)
+    ind_daily["total_amount"] = ind_daily["total_amount"].fillna(0.0)
+    ind_daily = ind_daily.sort_values(
+        ["trade_date", "zt_count", "lianban_count", "avg_pct", "industry"],
+        ascending=[True, False, False, False, True],
+    )
+    ind_daily["rank_by_zt"] = ind_daily.groupby("trade_date").cumcount() + 1
+
+    # 2. Market daily summary
+    mkt_rows: list[dict[str, Any]] = []
+    ind_top_map: dict[str, list[dict[str, Any]]] = {}
+    for td, grp in ind_daily[ind_daily["zt_count"] > 0].groupby("trade_date"):
+        top5 = grp.head(5)
+        ind_top_map[str(td)] = [
+            {"industry": str(r["industry"]), "zt_count": int(r["zt_count"]), "lianban_count": int(r["lianban_count"])}
+            for _, r in top5.iterrows()
+        ]
+
+    for td, day_df in bars.groupby("trade_date", sort=True):
+        td_str = str(td)
+        totals = market_totals(day_df)
+        denom = totals["zt_count"] + totals["zb_count"]
+        zb_rate = round(totals["zb_count"] / denom * 100.0, 1) if denom > 0 else 0.0
+
+        prev_zt = day_df[day_df["prev_is_zt"] == 1]
+        prev_zt_avg_pct = round(float(prev_zt["pct_chg"].mean()), 2) if not prev_zt.empty else 0.0
+        prev_zt_win_rate = round(float((prev_zt["pct_chg"] > 0).mean() * 100.0), 1) if not prev_zt.empty else 0.0
+
+        prev_lb = day_df[day_df["prev_lianban"] >= 2]
+        if not prev_lb.empty:
+            prev_lb_avg_pct = round(float(prev_lb["pct_chg"].mean()), 2)
+            promo_lb_rate = round(float((prev_lb["is_zt"] == 1).mean() * 100.0), 1)
+        else:
+            prev_lb_avg_pct = prev_zt_avg_pct
+            promo_lb_rate = None
+
+        t1 = day_df[day_df["prev_lianban"] == 1]
+        promo_12 = round(float((t1["is_zt"] == 1).mean() * 100.0), 1) if not t1.empty else None
+        t2 = day_df[day_df["prev_lianban"] == 2]
+        promo_23 = round(float((t2["is_zt"] == 1).mean() * 100.0), 1) if not t2.empty else None
+
+        metrics = {
+            "max_height": totals["max_height"],
+            "zt_count": totals["zt_count"],
+            "dt_count": totals["dt_count"],
+            "zb_rate": zb_rate,
+            "prev_lb_avg_pct": prev_lb_avg_pct,
+            "promo_lb_rate": promo_lb_rate,
+            "promo_1_to_2_rate": promo_12,
+        }
+        score, phase = compute_emotion_score_and_phase(metrics)
+
+        mkt_rows.append(
+            {
+                "trade_date": td_str,
+                **totals,
+                "zb_rate": zb_rate,
+                "prev_zt_avg_pct": prev_zt_avg_pct,
+                "prev_lb_avg_pct": prev_lb_avg_pct,
+                "prev_zt_win_rate": prev_zt_win_rate,
+                "promo_1_to_2_rate": promo_12,
+                "promo_2_to_3_rate": promo_23,
+                "promo_lb_rate": promo_lb_rate,
+                "emotion_score": score,
+                "emotion_phase": phase,
+                "top_industries_json": json.dumps(ind_top_map.get(td_str, []), ensure_ascii=False),
+            }
+        )
+
+    mkt_df = pd.DataFrame(mkt_rows).sort_values("trade_date").reset_index(drop=True)
+    mkt_df["amount_ma5"] = mkt_df["total_amount"].rolling(5, min_periods=1).mean().round(2)
+    mkt_df["amount_ratio_ma5"] = (
+        (mkt_df["total_amount"] / mkt_df["amount_ma5"]).where(mkt_df["amount_ma5"] > 0, 1.0).round(2)
+    )
+
+    cols_mkt = [
+        "trade_date",
+        "zt_count",
+        "lianban_count",
+        "dt_count",
+        "zb_count",
+        "zb_rate",
+        "max_height",
+        "up_count",
+        "down_count",
+        "total_amount",
+        "amount_ma5",
+        "amount_ratio_ma5",
+        "prev_zt_avg_pct",
+        "prev_lb_avg_pct",
+        "prev_zt_win_rate",
+        "promo_1_to_2_rate",
+        "promo_2_to_3_rate",
+        "promo_lb_rate",
+        "emotion_score",
+        "emotion_phase",
+        "top_industries_json",
+    ]
+    mkt_df = mkt_df[cols_mkt]
+    return mkt_df, ind_daily
+
+
 def rebuild_historical_emotion(
     db_path: Path | str = DEFAULT_HISTORY_DB_PATH,
     *,
@@ -309,13 +437,15 @@ def rebuild_historical_emotion(
             corrections = _label_corrections(conn, start)
 
         seeds = daily_seeds(conn, load_start_td) if load_start_td else {}
+        availability.install_views(conn)
         bars = conn.execute(
             """
             SELECT b.trade_date, b.code, b.close, b.preclose, b.amount, b.pct_chg,
                    b.tradestatus, b.is_zt, b.is_dt, b.touched_zt, b.lianban_count,
                    COALESCE(NULLIF(m.industry, ''), '未分类') AS industry
             FROM daily_bars b
-            LEFT JOIN stock_meta m ON b.code = m.code
+            LEFT JOIN dated_stocks m ON b.code = m.code
+                AND b.trade_date >= m.valid_from AND b.trade_date < m.valid_to
             WHERE b.tradestatus = 1 AND b.trade_date >= ?
             ORDER BY b.code ASC, b.trade_date ASC
             """, [load_start_td or ""],
@@ -339,140 +469,7 @@ def rebuild_historical_emotion(
         bars.loc[changed, _BAR_LABELS] = labels.loc[changed, _BAR_LABELS].to_numpy(dtype=np.int32)
         bars = bars.reset_index()
 
-    bars["prev_is_zt"] = bars.groupby("code")["is_zt"].shift(1).fillna(0).astype(int)
-    bars["prev_lianban"] = bars.groupby("code")["lianban_count"].shift(1).fillna(0).astype(int)
-    if seeds:
-        # The warm-up is measured in market sessions. A suspension can be longer.
-        first = ~bars["code"].duplicated()
-        bars.loc[first, ["prev_is_zt", "prev_lianban"]] = np.asarray(
-            [seeds.get(code, (0, 0)) for code in bars.loc[first, "code"]], dtype=int,
-        )
-
-    # 1. Industry daily strength + rank_by_zt
-    bars["is_lianban"] = bars["lianban_count"] >= 2
-    ind_daily = (
-        bars.groupby(["trade_date", "industry"], as_index=False)
-        .agg(
-            zt_count=("is_zt", "sum"),
-            lianban_count=("is_lianban", "sum"),
-            max_height=("lianban_count", "max"),
-            avg_pct=("pct_chg", "mean"),
-            total_amount=("amount", "sum"),
-        )
-    )
-    ind_daily["avg_pct"] = ind_daily["avg_pct"].fillna(0.0).round(2)
-    ind_daily["total_amount"] = ind_daily["total_amount"].fillna(0.0)
-    ind_daily = ind_daily.sort_values(
-        ["trade_date", "zt_count", "lianban_count", "avg_pct"],
-        ascending=[True, False, False, False],
-    )
-    ind_daily["rank_by_zt"] = ind_daily.groupby("trade_date").cumcount() + 1
-
-    # 2. Market daily summary
-    mkt_rows: list[dict[str, Any]] = []
-    ind_top_map: dict[str, list[dict[str, Any]]] = {}
-    for td, grp in ind_daily[ind_daily["zt_count"] > 0].groupby("trade_date"):
-        top5 = grp.head(5)
-        ind_top_map[str(td)] = [
-            {"industry": str(r["industry"]), "zt_count": int(r["zt_count"]), "lianban_count": int(r["lianban_count"])}
-            for _, r in top5.iterrows()
-        ]
-
-    for td, day_df in bars.groupby("trade_date", sort=True):
-        td_str = str(td)
-        zt_count = int(day_df["is_zt"].sum())
-        lianban_count = int((day_df["lianban_count"] >= 2).sum())
-        dt_count = int(day_df["is_dt"].sum())
-        zb_count = int(day_df["touched_zt"].sum())
-        denom = zt_count + zb_count
-        zb_rate = round(zb_count / denom * 100.0, 1) if denom > 0 else 0.0
-        max_height = int(day_df["lianban_count"].max()) if not day_df.empty else 0
-        up_count = int((day_df["pct_chg"] > 0).sum())
-        down_count = int((day_df["pct_chg"] < 0).sum())
-        total_amount = float(day_df["amount"].fillna(0.0).sum())
-
-        prev_zt = day_df[day_df["prev_is_zt"] == 1]
-        prev_zt_avg_pct = round(float(prev_zt["pct_chg"].mean()), 2) if not prev_zt.empty else 0.0
-        prev_zt_win_rate = round(float((prev_zt["pct_chg"] > 0).mean() * 100.0), 1) if not prev_zt.empty else 0.0
-
-        prev_lb = day_df[day_df["prev_lianban"] >= 2]
-        if not prev_lb.empty:
-            prev_lb_avg_pct = round(float(prev_lb["pct_chg"].mean()), 2)
-            promo_lb_rate = round(float((prev_lb["is_zt"] == 1).mean() * 100.0), 1)
-        else:
-            prev_lb_avg_pct = prev_zt_avg_pct
-            promo_lb_rate = None
-
-        t1 = day_df[day_df["prev_lianban"] == 1]
-        promo_12 = round(float((t1["is_zt"] == 1).mean() * 100.0), 1) if not t1.empty else None
-        t2 = day_df[day_df["prev_lianban"] == 2]
-        promo_23 = round(float((t2["is_zt"] == 1).mean() * 100.0), 1) if not t2.empty else None
-
-        metrics = {
-            "max_height": max_height,
-            "zt_count": zt_count,
-            "dt_count": dt_count,
-            "zb_rate": zb_rate,
-            "prev_lb_avg_pct": prev_lb_avg_pct,
-            "promo_lb_rate": promo_lb_rate,
-            "promo_1_to_2_rate": promo_12,
-        }
-        score, phase = compute_emotion_score_and_phase(metrics)
-
-        mkt_rows.append(
-            {
-                "trade_date": td_str,
-                "zt_count": zt_count,
-                "lianban_count": lianban_count,
-                "dt_count": dt_count,
-                "zb_count": zb_count,
-                "zb_rate": zb_rate,
-                "max_height": max_height,
-                "up_count": up_count,
-                "down_count": down_count,
-                "total_amount": round(total_amount, 2),
-                "prev_zt_avg_pct": prev_zt_avg_pct,
-                "prev_lb_avg_pct": prev_lb_avg_pct,
-                "prev_zt_win_rate": prev_zt_win_rate,
-                "promo_1_to_2_rate": promo_12,
-                "promo_2_to_3_rate": promo_23,
-                "promo_lb_rate": promo_lb_rate,
-                "emotion_score": score,
-                "emotion_phase": phase,
-                "top_industries_json": json.dumps(ind_top_map.get(td_str, []), ensure_ascii=False),
-            }
-        )
-
-    mkt_df = pd.DataFrame(mkt_rows).sort_values("trade_date").reset_index(drop=True)
-    mkt_df["amount_ma5"] = mkt_df["total_amount"].rolling(5, min_periods=1).mean().round(2)
-    mkt_df["amount_ratio_ma5"] = (
-        (mkt_df["total_amount"] / mkt_df["amount_ma5"]).where(mkt_df["amount_ma5"] > 0, 1.0).round(2)
-    )
-
-    cols_mkt = [
-        "trade_date",
-        "zt_count",
-        "lianban_count",
-        "dt_count",
-        "zb_count",
-        "zb_rate",
-        "max_height",
-        "up_count",
-        "down_count",
-        "total_amount",
-        "amount_ma5",
-        "amount_ratio_ma5",
-        "prev_zt_avg_pct",
-        "prev_lb_avg_pct",
-        "prev_zt_win_rate",
-        "promo_1_to_2_rate",
-        "promo_2_to_3_rate",
-        "promo_lb_rate",
-        "emotion_score",
-        "emotion_phase",
-        "top_industries_json",
-    ]
-    mkt_df = mkt_df[cols_mkt]
+    mkt_df, ind_daily = summarize_traded_bars(bars, seeds)
 
     if target_start_td is not None:
         mkt_df = mkt_df[mkt_df["trade_date"] >= target_start_td].reset_index(drop=True)
@@ -483,18 +480,13 @@ def rebuild_historical_emotion(
         try:
             receipt.require_current(conn, inputs)
             if not corrections.empty:
-                conn.register("tmp_labels", corrections)
-                conn.execute("""
-                    UPDATE daily_bars AS b SET is_zt=t.is_zt, is_dt=t.is_dt,
-                        touched_zt=t.touched_zt, lianban_count=t.lianban_count
-                    FROM tmp_labels AS t WHERE b.code=t.code AND b.trade_date=t.trade_date
-                """)
-                conn.unregister("tmp_labels")
+                write_bar_labels(conn, corrections)
             if target_start_td is not None:
                 conn.execute("DELETE FROM hist_market_daily WHERE trade_date >= ?", [target_start_td])
             else:
                 conn.execute("DELETE FROM hist_market_daily")
             conn.register("tmp_mkt", mkt_df)
+            cols_mkt = list(mkt_df.columns)
             conn.execute(
                 f"INSERT INTO hist_market_daily ({', '.join(cols_mkt)}) SELECT {', '.join(cols_mkt)} FROM tmp_mkt"
             )
@@ -550,6 +542,7 @@ def sync_stock_meta(
                 ind_map[str(r.code)] = (str(getattr(r, "code_name", "")), str(r.industry))
 
         meta_rows: list[dict[str, Any]] = []
+        roster_date = None
         if codes:
             bs_codes = sorted({to_bs_code(c) for c in codes if str(c or "").strip()})
             for bc in bs_codes:
@@ -563,9 +556,11 @@ def sync_stock_meta(
             probe_day = target_end_dt.strftime("%Y-%m-%d")
 
             def roster_query():
+                nonlocal roster_date
                 result = bs.query_all_stock(day=probe_day)
                 if result.error_code == "0" and getattr(result, "day", probe_day) != probe_day:
                     raise ValueError("股票名单日期与目标交易日不符。")
+                roster_date = probe_day.replace("-", "") if getattr(result, "day", None) == probe_day else None
                 return result
 
             all_df = read_with_retry(bs, roster_query)
@@ -589,7 +584,8 @@ def sync_stock_meta(
         meta_df = pd.DataFrame(meta_rows).drop_duplicates(subset=["code"]).reset_index(drop=True)
         if not codes:
             meta_df.attrs["market_date"] = probe_day.replace("-", "")
-        upsert_stock_meta(meta_df, db_path=db_path)
+        upsert_stock_meta(meta_df, db_path=db_path, roster_date=roster_date,
+                          source="baostock_targeted" if codes else "baostock_directory")
         return meta_df
 
     if bs_client is not None:
@@ -959,7 +955,8 @@ def sync_daily_bars_today_tx(
             else:
                 report.checkpoints_held_due_to_gap += 1
 
-    report.bars_written = upsert_daily_bars(annotated, db_path=db_path, checkpoints=cps_to_advance)
+    report.bars_written = upsert_daily_bars(annotated, db_path=db_path, checkpoints=cps_to_advance,
+                                            source="tx_daily")
     report.checkpoints_advanced = len(cps_to_advance)
 
     # 9. Fast incremental emotion rebuild
@@ -988,6 +985,7 @@ def _flush_baostock_batch(
     report: HistorySyncReport,
     end_ymd: str,
     db_path: Path | str,
+    source: str = "baostock_refresh",
 ) -> int:
     """Annotate and upsert a Baostock batch with exact prior-day lianban seeding and tail-bar re-annotation.
 
@@ -1053,11 +1051,15 @@ def _flush_baostock_batch(
 
     annotated = annotate_bars_limit_and_lianban(merged_raw, prev_lianban_map=prev_lb_map or None)
     # Only rewrite a cached tail row if the new predecessor changed its labels.
+    corrections = None
     if len(merged_raw) > len(remote):
         cached = tail_df.set_index(keys)[_BAR_LABELS].reindex(annotated.set_index(keys).index)
         changed = annotated[_BAR_LABELS].ne(cached.reset_index(drop=True)).any(axis=1)
-        annotated = annotated.loc[changed | cached.index.isin(remote)]
-    return upsert_daily_bars(annotated, db_path=db_path, checkpoints=batch_cps)
+        fetched = cached.index.isin(remote)
+        corrections = annotated.loc[changed & ~fetched, [*keys, *_BAR_LABELS]]
+        annotated = annotated.loc[fetched]
+    return upsert_daily_bars(annotated, db_path=db_path, checkpoints=batch_cps,
+                             source=source, label_corrections=corrections)
 
 
 def _valid_bs_symbol(code: object) -> bool:
@@ -1194,7 +1196,8 @@ def sync_baostock_history(
                 bs_code, fields, start_date=start_d, end_date=end_d, frequency="d", adjustflag="3",
             ), reader=_fetch_bs_table)
 
-        pending = meta_df[meta_df["code"].isin(window.starts if repair_gaps else holes)]
+        planned = window.download_ranges(holes, repair_gaps=repair_gaps)
+        pending = meta_df[meta_df["code"].isin(planned)]
         report.skipped_stocks = report.total_stocks - len(pending)
         if progress_cb and report.skipped_stocks:
             progress_cb(report.skipped_stocks, report.total_stocks, "已核对日线覆盖")
@@ -1203,10 +1206,7 @@ def sync_baostock_history(
             short_c = str(row.code)
             bc = str(row.bs_code)
             last_done = checkpoints.get(short_c, "")
-            if repair_gaps:
-                spans = [(window.starts[short_c], window.ends.get(short_c, end_ymd))]
-            else:
-                spans = holes[short_c]
+            spans = planned[short_c]
             ranges = [(pd.Timestamp(a).strftime("%Y-%m-%d"), pd.Timestamp(b).strftime("%Y-%m-%d")) for a, b in spans]
             if progress_cb and (idx % 10 == 0 or idx == 1 or idx == report.total_stocks):
                 progress_cb(idx, report.total_stocks, f"拉取 {short_c} {row.name}")
@@ -1533,11 +1533,13 @@ def sync_recent_gap_smart(
         )
         report.tx_bars_written = tx_rep.bars_written
         report.errors.extend(tx_rep.errors)
-        if tx_rep.skipped_reason.startswith("intraday"):
-            report.strategy_tier = "skipped_intraday"
-            report.warnings.append(f"行情时间戳尚未收盘（{tx_rep.skipped_reason}），已拒绝写入当日日K。")
-            return report
         if tx_rep.skipped_reason:
+            if tx_rep.skipped_reason.startswith("intraday"):
+                report.strategy_tier = "skipped_intraday"
+                if not tx_rep.failed and tx_rep.skipped_reason != "intraday_quote_timestamp":
+                    report.warnings.append("尚未收盘，已跳过当日日K同步。")
+                    return report
+            # Preserve any committed backfill and recheck its actual coverage.
             report.errors.append(f"当日腾讯快照跳过: {tx_rep.skipped_reason}")
 
     # Recompute post-sync coverage status

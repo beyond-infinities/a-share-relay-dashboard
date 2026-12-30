@@ -16,6 +16,8 @@ class Example(Workspace):
         self.writes.add("example")
 
     def request(self, action, args):
+        if action == "demo-view":
+            return {"kind": "demo-view"}
         if action == "example":
             return {"kind": "example"}
         return super().request(action, args)
@@ -35,19 +37,32 @@ def serve(handler):
             thread.join()
 
 
-def test_handlers_cannot_activate_or_share_extensions(tmp_path):
+def test_handlers_cannot_activate_or_share_extensions(tmp_path, monkeypatch):
     root = tmp_path / "assets"
-    root.mkdir()
-    (root / "index.html").write_text("demo", encoding="utf-8")
+    public = tmp_path / "standard"
+    monkeypatch.setattr("scripts.experience_frontend.FRONTEND_DIST", public)
+    for directory, label in [(public, "standard"), (root, "demo")]:
+        (directory / "assets").mkdir(parents=True)
+        (directory / "index.html").write_text(label, encoding="utf-8")
+        (directory / "assets/main.js").write_text(label, encoding="utf-8")
     paths = (tmp_path / "market.db", tmp_path / "history.duckdb")
     custom = make_handler(*paths, workspace_type=Example, asset_root=root)
     standard = make_handler(*paths)
+    custom.workspace.jobs.on_success = lambda: None
+    assert standard.workspace.jobs.on_success is None
     assert "demo-view" not in standard.workspace.reads
     assert not ({"example"} & (Workspace.posts | Workspace.writes))
     with serve(custom) as (client, origin), serve(standard) as (other, other_origin):
         for conn, host, enabled in [(other, other_origin, False), (client, origin, True)]:
-            conn.request("GET", "/?extension=example")
-            assert (conn.getresponse().read() == b"demo") is enabled
+            for route in ("/?extension=example", "/assets/main.js?extension=example"):
+                conn.request("GET", route)
+                response = conn.getresponse()
+                assert response.status == 200
+                assert response.read() == (b"demo" if enabled else b"standard")
+            conn.request("GET", WORKSPACE + "demo-view", headers={"X-Relay-Workspace": "1"})
+            response = conn.getresponse()
+            assert response.status == (200 if enabled else 404)
+            assert (b"demo-view" in response.read()) is enabled
             conn.request("GET", "/healthz")
             assert (b"workspace/example" in conn.getresponse().read()) is enabled
             headers = {"Origin": host, "X-Relay-Workspace": "1", "Content-Type": "application/json"}

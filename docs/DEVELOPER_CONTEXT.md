@@ -1,5 +1,21 @@
 # Developer & AI Handoff Context
 
+### Home page read performance
+
+The HTTP home route opens a lazy `history_read_request` after closing SQLite. Each reader uses a separate DuckDB cursor and closes its own transaction. Keep the scope synchronous and short. The file lock spans the DuckDB portion of one request. Re-run `python -B -m tests.benchmark_baseline` for a same-process comparison with independent opens.
+
+### Pipeline execution
+
+The unified pipeline copies its options at entry and resolves the calendar before dispatch. Stage results follow the planned order even if a dependency fails. Preserve the separate business and audit outcomes. Test restart behavior by reading committed coverage before deciding which intervals to download. See [the plan and recovery contract](DATA_CONTRACTS.md#sync-plan).
+
+### Read-only snapshots
+
+Use `experience_context.read_snapshot` for navigation and selected-day detail. The read transaction ends before DuckDB enrichment. Reuse the prepared public summary within this request only. Preserve the two independent emotion timelines and report unavailable sources separately. See [market reads](DATA_CONTRACTS.md#market-reader).
+
+### Personal writes
+
+Both interactive clients use `save_versioned_note` and `src/trade_ledger.py`. Capture the version when displaying the editable data. On a conflict keep the draft and require reconciliation. Background attribution takes its snapshot after acquiring the SQLite write transaction. A failed membership check leaves the existing trips untouched. See [limits and regression cases](REFACTOR_BASELINE.md).
+
 ### Daily history recovery
 
 The full-market planner in `src/daily_coverage.py` checks the calendar, listing windows and missing stock sessions on both sides of a run. It uses the end-date roster. Scope historical studies separately for stocks that have already delisted. Only explicit maintenance reconciles cached price-limit labels. The normal incremental path restores rollups from the beginning of the requested window, including earlier batches committed before an interruption.
@@ -29,59 +45,16 @@ BaoStock stores its session at module scope. Serialize access in `src/common/bao
 
 ---
 
-## 2. Verified Runtime & Dependency Versions
+## 2. Runtime and dependencies
 
-Verified in `.venv` on Windows on `2026-12-01`:
+See [source setup](../README.md#source-launch) and [light installation](LIGHT_INSTALL.md). Both use Python 3.10+ and a built React frontend. Use `requirements.txt` for source development, `scripts/requirements-light.txt` for the packaged runtime and `frontend/package-lock.json` for UI builds.
 
-| Component | Exact Observed Version | Notes |
-| :--- | :--- | :--- |
-| **OS** | Windows | Local desktop environment |
-| **Python** | `3.12.3` | Local `.venv` (Python 3.10+ supported) |
-| **SQLite** | `3.45.1` | Built-in `sqlite3` module |
-| **akshare** | `1.20.70` | Note function renames in `1.20.44+` (see Section 5) |
-| **streamlit** | `1.67.0` | Dark theme configured in `.streamlit/config.toml` |
-| **pandas** | `2.3.3` | Pinned `<3.0.0` in `requirements.txt` to avoid pip dependency backtracking against `3.1.2` |
-| **plotly** | `7.2.0` | Used via `st.plotly_chart` |
-| **pytest** | `9.2.0` | Unit & integration test runner |
-| **requests / urllib3** | `2.34.2` / `2.8.0` | Used internally by AKShare |
+## 3. Architecture and module map
 
----
+- `run.bat` uses `scripts/source_launcher.py` to check the configuration and frontend build. The ZIP uses `scripts/light_launcher.py`. Both start a loopback service.
+- `frontend/src/App.tsx` renders the selected page. The HTTP layer in `scripts/experience_frontend.py` delegates to read-only queries, the journal and the workspace. See [contracts](DATA_CONTRACTS.md).
+- `src/` owns business calculations and synchronization. `src/storage/` owns SQLite and DuckDB access. Personal files and extensions are outside the public build.
 
-## 3. Architecture & Module Map
-
-```text
-[ AKShare (Eastmoney / Sina) ]
-            │
-            ▼
-     src/fetcher.py        (Retry + optional NO_PROXY="*" bypass + schema normalization)
-            │
-            ▼
-    src/analytics.py       (Promotion rates, board shapes, emotion score, daily brief)
-            │
-            ▼
-      src/sync.py          (Batch/single-day orchestration, skips unsettled/non-trading dates)
-            │
-            ▼
-       src/db.py           (SQLite persistence in data/market.db; preserves user notes)
-            │
-            ▼
-        app.py             (Streamlit 4-tab UI + Plotly charts)
-```
-
-### File Inventory
-- `src/config.py` + `config.local.example.toml`: Optional machine-local TOML configuration loader (`tomllib`, zero extra deps; gitignored `config.local.toml` overrides `data_dir`, `market_db`, `history_db`, `bypass_proxy`, `webhook_url`, Git `safe_directory`/`git_push_proxy`, and Agent guardrails; CLI check via `python -m src.config`).
-- `AGENTS.md` + `GEMINI.md` + `.agents/rules/*.md` (`trigger: always_on`) + `.agents/skills/*/SKILL.md`: Project agent constitution, Gemini bridge, auto-loaded domain rules, and workflow runbooks.
-- `LICENSE`: Official GNU General Public License v3.0 (`GPL-3.0-or-later`).
-- `app.py`: Streamlit entrypoint. Sidebar sync controls, 6-card KPI header, 4 tabs (`连板梯队与接力台`, `情绪周期与冰点监控`, `题材梯队与轮动`, `每日复盘笔记`).
-- `src/db.py`: SQLite schema initialization (`init_db`), atomic per-day snapshot writes (`save_day_snapshot`), note updates (`update_daily_note`), and query helpers (`list_synced_dates`, `load_daily_summaries`, `load_day_data`, `load_recent_zt_industries`).
-- `src/fetcher.py`: Trading calendar (`get_recent_trade_dates`), index series (`fetch_index_series`), and 4 pool fetchers (`fetch_day_pools`) with normalization (`normalize_zt_pool`, `normalize_prev_zt_pool`, `normalize_zb_pool`, `normalize_dt_pool`).
-- `src/analytics.py`: `classify_board_shape`, `enrich_zt_pool`, `annotate_prev_zt_promotions`, `compute_tier_promotions`, `compute_emotion_score_and_phase`, `build_daily_summary`, `build_broken_high_boards`, `generate_daily_brief`.
-- `src/sync.py`: `sync_trade_dates` and `sync_latest_n_days` returning `SyncResult`.
-- `tests/test_analytics.py` & `tests/test_db_sync.py`: Automated tests covering analytics math, edge cases, and SQLite sync/note preservation.
-- `.streamlit/config.toml`: Dark theme (`#0b0f17` background, `#ef4444` primary) and headless server setting.
-- `run.bat`: Windows one-click launcher.
-
----
 
 ## 4. SQLite Database Schema (`data/market.db`)
 
@@ -116,7 +89,7 @@ All `trade_date` values are stored as 8-digit strings (`YYYYMMDD`).
 ### 5.2 Proxy Handling Note
 On Windows, `requests` honors registry proxy settings (`urllib.request.getproxies()`), which may point to a local proxy port (e.g., `http://127.0.0.1:<port>`) and cause SSL handshake `ReadTimeout` against `push2ex.eastmoney.com`.
 - `fetcher.py` provides `_proxy_context(bypass_proxy=True)` setting `NO_PROXY="*"` during calls.
-- `app.py` defaults the sidebar checkbox `直连模式 (绕过系统代理)` to `True`.
+- Network defaults come from `src/config.py`. Workspace choices apply to the current tab.
 
 ---
 
@@ -142,39 +115,14 @@ Phase cutoffs:
 
 ---
 
-## 7. Commands for Development & Verification
+## 7. Development and verification
 
-```powershell
-# Inspect resolved local configuration (masked)
-.\.venv\Scripts\python.exe -m src.config
+Follow the [collaboration procedure](AI_COLLABORATION.md) before running project commands. Use [source setup](../README.md#source-launch) for the frontend build and preflight. Validate with isolated public copies and synthetic stores. See [regression coverage](REFACTOR_BASELINE.md).
 
-# Run automated test suite (mocked network, temp SQLite, plus config/rules/license guardrails)
-.\.venv\Scripts\python.exe -m pytest -v
+## 8. Roadmap
 
-# Syntax verification
-.\.venv\Scripts\python.exe -m py_compile app.py src\db.py src\fetcher.py src\analytics.py src\sync.py
+See [current directions](ROADMAP.md). The following entries describe the versions in which the changes were made.
 
-# CLI backfill (bypassing system proxy)
-.\.venv\Scripts\python.exe -c "from src.sync import sync_latest_n_days; print(sync_latest_n_days(days=10, bypass_proxy=True))"
-
-# Launch Streamlit UI
-.\.venv\Scripts\python.exe -m streamlit run app.py --server.port 8501 --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false
-```
-
----
-
-## 8. Roadmap / Suggested Next Extensions (Phase 2)
-
-1. **Deepen `题材轮动` (Theme Rotation)**:
-   - Currently uses Eastmoney's single `所属行业` tag from `zt_pool`. Next step: add a `stock_concepts` or `concept_daily` table using `ak.stock_board_concept_name_em()` / `ak.stock_board_concept_hist_em()` (or Tonghuashun concept tags) so multi-concept leaders (e.g., AI + 华为 + 机器人) map to all active themes rather than one industry.
-2. **Deepen `情绪冰点` (Freeze-Point Signals)**:
-   - Add full-market `涨跌家数比` (up/down count across all ~5,000 A-shares) and `跌停封单额 / 核按钮指数` (`prev_zt` stocks opening or closing `<= -9%`), plus `微盘股 / 中证2000` benchmark overlay in Tab 2.
-3. **龙虎榜 & 游资席位 (`lhb_detail`)**:
-   - Add a post-17:30 optional sync for `ak.stock_lhb_detail_em()` to annotate high-board relay stocks in Tab 1 with notable seat net buy/sell (`席位净买入`).
-4. **Individual Stock K-line Drawer**:
-   - Use `ak.stock_zh_a_hist()` on click/selection in Tab 1 to plot the recent 30-day candlestick + volume chart of any selected relay leader.
-
----
 
 ## 9. Iteration Log
 
@@ -259,4 +207,27 @@ Phase cutoffs:
 | `v1.16.0-dev` | 2026-12-20 | D16d 在快照与日线重建之间核对方向、分项贡献、存量标记和成员。主评分继续使用原公式及舍入顺序。 | `src/cycle_comparison.py`, `src/analytics.py`, `frontend/src/components/CycleComparison.tsx`, `tests/test_cycle_comparison.py` |
 | `v1.16.0-dev` | 2026-12-20 | Harness 按差异和反向依赖选测，复用同版选测证据，关键改动和发版完整回归。 | `scripts/harness_test_plan.py`, `scripts/harness_test_evidence.py`, `scripts/harness_validation.py`, `tests/test_harness_test_plan.py` |
 | `v1.16.0-dev` | 2026-12-24 | 统一晚间回溯的收盘日，按输入与输出校验复用日线汇总和波段评分。跨窗修复保留完整波段，任务历史区分启动、终态和归档结果。 | `src/storage/derived_state.py`, `src/theme_wave_state.py`, `src/history_sync.py`, `src/sync_jobs.py`, `tests/` |
+| `v1.16.0-dev` | 2026-12-25 | 阶段 −1 整理工程规约和九项技能。按 [ADR-035 至 038](../DECISIONS.md#governance)维护入口与隔离边界。Streamlit 列入计划退役，运行方式不变。 | `AGENTS.md`, `.agents/`, `docs/`, `DECISIONS.md`, `STATUS.md`, `tests/` |
+| `v1.16.0-dev` | 2026-12-25 | [阶段 0](REFACTOR_BASELINE.md)建立四组行为对照和合成性能样本，验证公版独立构建、扩展实例隔离及两条前端选测路径。 | `tests/`, `scripts/harness_test_plan.py`, `docs/REFACTOR_BASELINE.md`, `STATUS.md` |
+| `v1.16.0-dev` | 2026-12-25 | [阶段 1–2](REFACTOR_BASELINE.md)统一笔记版本与交易写入事务。按日截断策略和异动预筛对照确认三处待裁决问题，生产判定未变。 | `src/trade_ledger.py`, `src/storage/sqlite_market.py`, `src/experience_*.py`, `src/trade_analytics.py`, `ui/`, `tests/` |
+| `v1.16.0-dev` | 2026-12-25 | [阶段 3–4](REFACTOR_BASELINE.md)统一首页与情绪样本，隔离提交与执行选项，按命名阶段核对依赖、日线覆盖和提交后恢复。 | `src/experience_*.py`, `src/pipeline.py`, `src/sync_jobs.py`, `src/history_sync.py`, `src/daily_coverage.py`, `tests/` |
+| `v1.16.0-dev` | 2026-12-25 | [阶段 5](REFACTOR_BASELINE.md)首页历史库按请求复用只读连接并逐次隔离事务。核对旧端替代能力，保留原入口。 | `scripts/experience_frontend.py`, `src/storage/duckdb_core.py`, `tests/`, `docs/`, `STATUS.md` |
+| `v1.16.0-dev` | 2026-12-25 | 落实 ADR-039 至 041，四策略逐日核对、失败波段观察保留、跌停开盘不成交、异动全样本精算，标记重建时点限制。 | `src/strategy_engine.py`, `src/theme_engine.py`, `src/anomaly_monitor.py`, `src/storage/`, 两端策略页与离线测试 |
+| `v1.16.0-dev` | 2026-12-25 | DuckDB v5 [历史可得性](DATA_CONTRACTS.md#historical-availability)，按观察时间保存目录、名单、成员和日线版本。两端策略按信号日取标签。 | `src/storage/availability.py`、同步与重建、策略、迁移和离线对照 |
+| `v1.16.0-dev` | 2026-12-25 | [盘后选股依据分级](DATA_CONTRACTS.md#selection-evidence)复用日汇总，分开日终证据、近似重建与缺证，存档保留原判断。 | `src/research_evidence.py`、策略引擎、两端展示和离线对照 |
+| `v1.16.0-dev` | 2026-12-26 | [回测复跑与存档对照](DATA_CONTRACTS.md#backtest-replay)按实际模拟日和证据日分别核对差异，保留旧档。 | `src/research_runs.py`、策略引擎、存储、工作台与两端回归 |
+| `v1.16.0-dev` | 2026-12-26 | [公版研究流程验收](RESEARCH_WALKTHROUGH.md)用合成正例、反例和三个条件对照核验信号、估值及复跑。 | `tests/test_research_journey.py`、本机 HTTP 服务与公版宽窄屏检查，未改业务逻辑 |
+| `v1.16.0-dev` | 2026-12-26 | [回测指标可信表达](DATA_CONTRACTS.md#metric-display)保留原始数值，新增盈亏样本与夏普条件，分开展示参考价和模拟成本。 | 策略引擎、`src/research_metrics.py`、运行摘要 v2、工作台、两端报告与对照 |
+| `v1.16.0-dev` | 2026-12-26 | [回测执行过程](DATA_CONTRACTS.md#execution-events)记录执行范围内候选、时点、持仓及估值来源，按需保存和查看。 | 引擎、`src/research_events.py`、运行摘要 v3、只读分页与两端界面 |
+| `v1.16.0-dev` | 2026-12-26 | [存档对照与复跑](DATA_CONTRACTS.md#comparison-review)分开输入、首次操作差异、后续记录与账户结果。只在可比的单笔模拟中检查涨停续持反例。 | `src/research_comparison.py`、`src/research_runs.py`、两端与合成用例，无存档迁移 |
+| `v1.16.0-dev` | 2026-12-27 | [架构重构阶段 6](DATA_CONTRACTS.md#workspace-contract)解除业务对工作区分派器的反向依赖，分离归因纠正和精选题材事务，保留旧入口。 | `src/workspace_contract.py`、`src/experience_corrections.py`、`src/experience_themes.py`、仓位校验与关键路径全量回归 |
+| `v1.16.0-dev` | 2026-12-27 | [架构重构阶段 7–9](DATA_CONTRACTS.md#module-boundaries)解除历史库、研究与账本的循环导入。新增导入图与独立加载检查，沿用全量验证。 | `duckdb_connection`、`strategy_contract`、`research_trace`、`trade_matching` 及原调用入口 |
+| `v1.16.0-dev` | 2026-12-27 | [阶段 10](DATA_CONTRACTS.md#stock-daily-sync)将手动补单股日线接入工作区和任务调度，分开查看、预览、确认和回执。 | `StockChartDialog`、`StockDailySync`、`experience_sync`、`kline_engine` 与日线写入 |
+| `v1.16.0-dev` | 2026-12-27 | [阶段 11](DATA_CONTRACTS.md#light-package)增加 Windows 公版构建、环境引导和[部署说明](LIGHT_INSTALL.md)。[FreeHand 评估](HARNESS_REVIEW.md)保留现有授权和验收流程。 | `build_light`、`light_launcher` 与 `experience_frontend` |
+| `v1.16.0-dev` | 2026-12-27 | [阶段 12](../DECISIONS.md#adr-044)明确轻量版与源码的逐题接续约定，补空清单、写入边界与打包检查。 | `JournalReview`、复盘接口和[轻量版说明](LIGHT_INSTALL.md#review-handoff) |
+| `v1.16.0-dev` | 2026-12-27 | [阶段 13](../DECISIONS.md#adr-045)停用兼容页归因写入，旧精选题材复用新版版本检查和事务。 | `Workspace`、Streamlit 题材与[兼容接口](DATA_CONTRACTS.md#classic-read-only) |
+| `v1.16.0-dev` | 2026-12-29 | [阶段 14](../DECISIONS.md#adr-046)源码默认打开 React，增加构建校验和显式回退。 | `run.bat`、`scripts/source_launcher.py`、`frontend/vite.config.ts` 和[契约](DATA_CONTRACTS.md#source-launch) |
+| `v1.16.0-dev` | 2026-12-29 | [阶段 15](../DECISIONS.md#adr-047)退役 Streamlit，增加个股快查和复盘写入配置检查。 | `frontend/`、`src/experience_kline.py`、`scripts/experience_frontend.py` |
+| `v1.16.0-dev` | 2026-12-30 | 上证收盘价缺失时跳过当日快照，保留已有记录，历史库文件状态变化后重新核验迁移。修复频次统计与回测保存回执，按报告隔离日 K 弹窗，保护交割单与归因纠正的未保存内容。缩小策略排序和非首页日期读取范围，见[合成对照](REFACTOR_BASELINE.md)。 | `src/`、`scripts/experience_frontend.py`、`frontend/src/`、`tests/` 和[数据契约](DATA_CONTRACTS.md) |
+| `v1.16.0-dev` | 2026-12-30 | 本机 HTTP 服务默认端口改为 18765，开发代理、启动提示和访问地址保持一致。Windows 禁止重复绑定同一服务端口。 | `src/config.py`、`scripts/`、`frontend/vite.config.ts`、启动测试与说明 |
 

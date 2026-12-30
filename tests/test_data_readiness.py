@@ -29,7 +29,6 @@ from src.history_sync import (
 from src.pipeline import VALID_HISTORY_MODES, run_unified_sync_pipeline
 from src.sync import SyncResult
 from src.theme_engine import Sync5mReport
-from ui.common import VIEW_LABELS
 
 
 def _weekdays(count: int, end: date = date(2026, 12, 10)) -> list[str]:
@@ -252,7 +251,7 @@ def test_missing_db_files_return_empty_without_creating_files(tmp_path: Path):
     assert report.is_cold_start is True
     assert report.recommended_pack_id == "quick_start"
     assert report.total_view_count == 11
-    assert set(report.view_hints.keys()) == set(ALL_VIEW_IDS) == set(VIEW_LABELS.keys())
+    assert set(report.view_hints.keys()) == set(ALL_VIEW_IDS)
 
     assert report.get_hint("usage_settings").status == "ready"
     assert report.get_hint("trades").status == "ready"

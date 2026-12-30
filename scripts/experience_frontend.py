@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import socket
 import sqlite3
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -17,12 +19,11 @@ from src.short_feedback import load_short_feedback
 from src.experience_radar import load_radar_day_readonly, load_radar_readonly
 from src.experience_rotation import load_rotation_readonly
 from src.experience_kline import load_stock_chart_readonly
-from src.config import get_default_history_db_path, get_default_market_db_path, load_local_config
+from src.config import DEFAULT_HTTP_PORT, LocalConfig, get_default_history_db_path, get_default_market_db_path, load_local_config
 from src.experience_journal import Journal, JournalError
 from src.experience_workspace import Workspace, WorkspaceError
 from src.review_report import _unique_fields
-from src.storage.sqlite_market import record_daily_attribution_correction
-from src.sync_jobs import _lock_stores
+from src.storage.duckdb_core import history_read_request
 from src.experience_context import read_snapshot
 from src.experience_study import load_study
 from src.experience_readonly import (
@@ -74,7 +75,7 @@ HTML = r"""<!doctype html>
 <main>
   <header>
     <div><div class="muted">D16 · 首页与连板梯队</div><h1>A股短线复盘台</h1></div>
-    <div><span class="badge">只读独立前端试点 · 当日归因可调</span><div id="data-meta" class="muted" style="margin-top:8px">正在读取本地快照…</div></div>
+    <div><span class="badge">只读独立前端试点 · 兼容页</span><div id="data-meta" class="muted" style="margin-top:8px">正在读取本地快照…</div></div>
   </header>
   <section class="toolbar" aria-label="筛选条件">
     <label>复盘日期<input id="trade-date" inputmode="numeric" maxlength="8" placeholder="YYYYMMDD"></label>
@@ -90,7 +91,7 @@ HTML = r"""<!doctype html>
   <section class="panel"><h2>双层周期观察</h2><div class="muted" style="margin-bottom:10px">市场大周期与题材新旧周期分开，主升需持续性证据。</div><div id="cycle-observation" class="scroll"></div></section>
   <section class="panel"><h2>高标异动空间观察</h2><div class="muted" style="margin-bottom:10px">盘中和收盘显示原始距离与回落幅度，不做自动评级。</div><div id="anomaly-space" class="scroll"></div></section>
   <section class="panel"><h2>今日高标</h2><div id="high-board" class="scroll"></div></section>
-  <section class="panel"><h2>当日归因纠正</h2><div class="muted" style="margin-bottom:10px">只改指定交易日、股票和题材，原始行情与长期概念不变。</div><div class="toolbar" style="padding:0;border:0;margin:0;background:transparent;grid-template-columns:repeat(4,minmax(120px,1fr))"><label>股票代码<input id="correction-code" inputmode="numeric" maxlength="6" placeholder="600001"></label><label>原题材<input id="correction-topic" placeholder="原始题材"></label><label>纠正为<input id="correction-value" placeholder="可留空清除纠正"></label><div><label>&nbsp;</label><button id="save-correction" type="button">保存纠正</button></div></div><div id="correction-status" class="muted" style="margin-top:8px"></div></section>
+  <section class="panel"><h2>当日归因</h2><div class="muted">本页只读。需要纠正时，请在新版「行情总览」中核对股票和原题材后保存。</div></section>
   <div class="grid">
     <section class="panel"><h2>连板梯队</h2><div id="ladder" class="scroll"></div><div class="section"><h2>晋级漏斗</h2><div id="funnel" class="scroll"></div></div></section>
     <section class="panel"><h2>风险池</h2><div id="risk"></div><div class="section"><h2>首板</h2><div id="first-board" class="scroll"></div></div></section>
@@ -168,7 +169,7 @@ async function load() {
     if (payload.trade_date && !$("trade-date").value) $("trade-date").value = payload.trade_date;
     $("data-meta").textContent = payload.trade_date ? `数据日 ${payload.trade_date} · ${payload.read_only ? "只读" : "未知"}` : "未找到本地快照";
     if (payload.status === "missing") { $("status").textContent = `暂无 ${payload.trade_date || "目标日"} 快照，接口保留页面外壳。`; $("status").className = "status missing"; $("cards").innerHTML = ""; renderThemeObservation(payload.theme_observation); renderCycleObservation(payload.cycle_observation); renderAnomalySpace(payload.anomaly_space); renderRelay({ladder: [], funnel: [], first_board: [], risk: {}}); return; }
-    $("status").textContent = "已加载本地日快照，可对指定当日归因做轻量纠正。"; renderCards(payload.home || {}); renderThemeObservation(payload.theme_observation); renderCycleObservation(payload.cycle_observation); renderAnomalySpace(payload.anomaly_space); renderRelay(payload.relay || {});
+    $("status").textContent = "已加载本地日快照，归因仅供查看。"; renderCards(payload.home || {}); renderThemeObservation(payload.theme_observation); renderCycleObservation(payload.cycle_observation); renderAnomalySpace(payload.anomaly_space); renderRelay(payload.relay || {});
   } catch (error) {
     if (current !== revision) return;
     for (const id of ["cards", "ladder", "first-board", "high-board", "risk", "funnel", "theme-observation", "cycle-observation", "anomaly-space"]) {
@@ -177,22 +178,8 @@ async function load() {
     $("data-meta").textContent = "快照待核";
     $("status").textContent = `读取失败：${error.message}`; $("status").className = "status missing"; }
 }
-async function saveCorrection() {
-  const tradeDate = $("trade-date").value.trim();
-  const code = $("correction-code").value.trim();
-  const topic = $("correction-topic").value.trim();
-  const correction = $("correction-value").value.trim();
-  $("correction-status").textContent = "正在保存…";
-  try {
-    const response = await fetch("/api/attribution-corrections", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({trade_date: tradeDate, code, topic, correction})});
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || "保存失败");
-    $("correction-status").textContent = "已保存当前范围的纠正，并保留历史记录。";
-    await load();
-  } catch (error) { $("correction-status").textContent = `保存失败：${error.message}`; }
-}
 const query = new URLSearchParams(location.search); ["trade-date", "concept", "industry", "board-shape"].forEach((key) => { const value = query.get(key) || query.get({"trade-date":"date","board-shape":"board_shape"}[key] || key); if (value) $(key).value = value; }); if (query.get("min_lianban")) $("min-lianban").value = query.get("min_lianban"); $("show-first-board").checked = query.get("show_first_board") === "1";
-$("reload").addEventListener("click", load); $("save-correction").addEventListener("click", saveCorrection); ["min-lianban", "concept", "industry", "board-shape", "show-first-board"].forEach((id) => $(id).addEventListener("change", load)); $("trade-date").addEventListener("keydown", (event) => { if (event.key === "Enter") load(); }); load();
+$("reload").addEventListener("click", load); ["min-lianban", "concept", "industry", "board-shape", "show-first-board"].forEach((id) => $(id).addEventListener("change", load)); $("trade-date").addEventListener("keydown", (event) => { if (event.key === "Enter") load(); }); load();
 </script>
 </body>
 </html>"""
@@ -242,13 +229,14 @@ def build_api_payload(
     requested_date = params.get("date", [""])[0].strip()
     context, data = read_snapshot(path, requested_date)
     trade_date = context["trade_date"]
-    data = _attach_concept_tags(data, concept_path)
-    theme_observation = load_theme_observations_readonly(trade_date, concept_path)
-    cycle_observation = snapshot_cycle(data, trade_date, theme_observation.get("rows", []), concept_path)
-    candidate_rows = []
-    if data is not None and hasattr(data.get("zt_pool"), "to_dict"):
-        candidate_rows = data["zt_pool"].to_dict(orient="records")
-    anomaly_space = load_anomaly_space_readonly(trade_date, candidate_rows, concept_path)
+    with history_read_request(concept_path):
+        data = _attach_concept_tags(data, concept_path)
+        theme_observation = load_theme_observations_readonly(trade_date, concept_path)
+        cycle_observation = snapshot_cycle(data, trade_date, theme_observation.get("rows", []), concept_path)
+        candidate_rows = []
+        if data is not None and hasattr(data.get("zt_pool"), "to_dict"):
+            candidate_rows = data["zt_pool"].to_dict(orient="records")
+        anomaly_space = load_anomaly_space_readonly(trade_date, candidate_rows, concept_path)
     return build_home_relay_payload(
         data,
         trade_date,
@@ -272,6 +260,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
     journal: Journal
     workspace: Workspace
     asset_root: Path | None = None
+    checked_assets: dict[str, bytes] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -294,17 +283,40 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         self._send(payload_json(payload).encode("utf-8"), "application/json; charset=utf-8", status)
 
     def _send_frontend_asset(self, path: str) -> bool:
-        root = (self.asset_root or FRONTEND_DIST).resolve()
-        candidate = (root / path.lstrip("/")).resolve()
-        if not candidate.is_relative_to(root) or not candidate.is_file():
-            return False
+        name = path.lstrip("/")
+        if self.checked_assets is not None:
+            body = self.checked_assets.get(name)
+            if body is None:
+                return False
+            suffix = Path(name).suffix
+        else:
+            root = (self.asset_root or FRONTEND_DIST).resolve()
+            candidate = (root / name).resolve()
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                return False
+            body = candidate.read_bytes()
+            suffix = candidate.suffix
         content_types = {
             ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
             ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
         }
-        self._send(candidate.read_bytes(), content_types.get(candidate.suffix.lower(), "application/octet-stream"))
+        self._send(body, content_types.get(suffix.lower(), "application/octet-stream"))
         return True
+
+    def _post_body(self, limit_mb: int) -> bytes | None:
+        # Drain bounded bodies even before rejecting a route. Unread bytes can
+        # reset the connection on Windows and hide the error from old clients.
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if (len(self.headers.get_all("Content-Length", [])) != 1
+                    or self.headers.get("Transfer-Encoding") or not 0 < length <= limit_mb * 1024 * 1024):
+                return None
+            self.connection.settimeout(10)
+            body = self.rfile.read(length)
+            return body if len(body) == length else None
+        except (ValueError, OSError):
+            return None
 
     def _private_request(self, action: str, query: str, *, workspace: bool = False) -> None:
         header = "X-Relay-Workspace" if workspace else "X-Relay-Journal"
@@ -313,20 +325,9 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         origins = self.headers.get_all("Origin", [])
         write = self.command == "POST"
         port = self.server.server_port
-        # Drain a bounded request before returning 403/400. On Windows, closing
-        # with unread body bytes can reset the socket and lose the rejection.
         if write:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                limit = 32 if workspace and action == "trade-import" else 1
-                if (len(self.headers.get_all("Content-Length", [])) != 1
-                        or self.headers.get("Transfer-Encoding") or not 0 < length <= limit * 1024 * 1024):
-                    raise ValueError
-                self.connection.settimeout(10)
-                body = self.rfile.read(length)
-                if len(body) != length:
-                    raise ValueError
-            except (ValueError, OSError):
+            body = self._post_body(32 if workspace and action == "trade-import" else 1)
+            if body is None:
                 self._send_json({"error": invalid}, 400)
                 return
         if (host not in {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1:5173"}
@@ -348,11 +349,21 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": invalid}, 400)
             return
         try:
+            if write and (not workspace or action in self.workspace.writes):
+                # Custom launchers can use make_handler without run_server.
+                if self.workspace.config != self.workspace._startup:
+                    raise WorkspaceError("unpaired", 403)
+                if not workspace:
+                    self.workspace.check_write()
             service = self.workspace if workspace else self.journal
             payload = service.request(action, args)
             body = payload_json(payload).encode("utf-8")
         except WorkspaceError as exc:
-            self._send_json({"error": exc.code}, exc.status)
+            error = {"error": exc.code}
+            if (workspace and action in ("strategy-probe", "strategy-backtest")
+                    and exc.code == "no_sample" and exc.evidence_note):
+                error["evidence_note"] = exc.evidence_note
+            self._send_json(error, exc.status)
         except JournalError as exc:
             self._send_json({"error": "journal_rejected"}, exc.status)
         except Exception:
@@ -381,7 +392,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "read_only": False,
                     "kind": "home_relay_readonly",
-                    "write_paths": ["/api/attribution-corrections", *JOURNAL_WRITES,
+                    "write_paths": [*JOURNAL_WRITES,
                                     *(WORKSPACE + key for key in sorted(self.workspace.writes))],
                 }
             )
@@ -464,7 +475,7 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
                 params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=1, strict_parsing=True)
                 if set(params) - {"date"}:
                     raise ValueError
-                result, _ = read_snapshot(self.db_path, params.get("date", [""])[0])
+                result, _ = read_snapshot(self.db_path, params.get("date", [""])[0], context_only=True)
             elif parsed.path in {"/api/home-relay", "/api/v1/home-relay"}:
                 result = build_api_payload(parsed.query, self.db_path, self.history_db_path)
             else:
@@ -485,41 +496,11 @@ class ExperienceRequestHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith(WORKSPACE) and parsed.path[len(WORKSPACE):] in self.workspace.posts and not parsed.params:
             self._private_request(parsed.path[len(WORKSPACE):], parsed.query, workspace=True)
             return
-        if parsed.path != "/api/attribution-corrections":
-            self._send_json({"error": "not_found"}, 404)
+        if parsed.path == "/api/attribution-corrections":
+            self._post_body(1)
+            self._send_json({"error": "classic_read_only"}, 410)
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 1024 * 1024:
-                raise ValueError
-            body = self.rfile.read(length)
-            host = self.headers.get("Host", "")
-            port = self.server.server_port
-            if (host not in {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1:5173"}
-                    or self.headers.get_all("Host") != [host]
-                    or self.headers.get_content_type() != "application/json"
-                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
-                    or self.headers.get_all("Origin") not in (None, [f"http://{host}"])):
-                self._send_json({"error": "forbidden"}, 403)
-                return
-            payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
-            if not isinstance(payload, dict) or set(payload) != {"trade_date", "code", "topic", "correction"}:
-                raise ValueError
-            self.workspace.check_write()
-            scope = dict(date=payload["trade_date"], code=payload["code"])
-            with _lock_stores(self.db_path):
-                self.workspace.correction("correction-read", scope)
-                record = record_daily_attribution_correction(**payload, db_path=self.db_path)
-        except WorkspaceError as exc:
-            self._send_json({"error": exc.code}, exc.status)
-            return
-        except (ValueError, TypeError, RecursionError):
-            self._send_json({"error": "invalid_correction"}, 400)
-            return
-        except Exception:
-            self._send_json({"error": "correction_unavailable"}, 503)
-            return
-        self._send_json({"ok": True, "record": record}, 200)
+        self._send_json({"error": "not_found"}, 404)
 
 
 def make_handler(
@@ -533,28 +514,65 @@ def make_handler(
     class BoundExperienceRequestHandler(ExperienceRequestHandler):
         pass
 
-    BoundExperienceRequestHandler.db_path = Path(db_path) if db_path is not None else get_default_market_db_path()
+    config = load_local_config()
+    BoundExperienceRequestHandler.db_path = Path(db_path) if db_path is not None else config.market_db_path
     BoundExperienceRequestHandler.history_db_path = (
-        Path(history_db_path) if history_db_path is not None else get_default_history_db_path()
+        Path(history_db_path) if history_db_path is not None else config.history_db_path
     )
-    paths = (BoundExperienceRequestHandler.db_path, BoundExperienceRequestHandler.history_db_path, load_local_config())
+    paths = (BoundExperienceRequestHandler.db_path, BoundExperienceRequestHandler.history_db_path, config)
     BoundExperienceRequestHandler.journal = Journal(*paths)
     BoundExperienceRequestHandler.workspace = workspace_type(*paths)
     BoundExperienceRequestHandler.asset_root = asset_root.resolve(strict=True) if asset_root else None
     return BoundExperienceRequestHandler
 
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """Prevent two Windows dashboard processes from listening at the same address."""
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32":
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def run_server(
     host: str = "127.0.0.1",
-    port: int = 8765,
+    port: int = DEFAULT_HTTP_PORT,
     db_path: Path | str | None = None,
     history_db_path: Path | str | None = None,
+    *,
+    open_browser: bool = False,
+    checked_assets: dict[str, bytes] | None = None,
+    checked_config: LocalConfig | None = None,
 ) -> None:
     if host not in {"127.0.0.1", "localhost"}:
         raise ValueError("D16 frontend only binds to localhost")
-    server = ThreadingHTTPServer((host, port), make_handler(db_path, history_db_path))
-    print(f"Local experience frontend: http://{host}:{server.server_address[1]}/")
+    handler = make_handler(db_path, history_db_path)
+    # The ZIP and direct development server also take two startup snapshots.
+    if handler.workspace.config != handler.workspace._startup:
+        raise ValueError("configuration changed")
+    if checked_config is not None:
+        if handler.workspace.config != checked_config:
+            raise ValueError("configuration changed")
+        try:
+            handler.workspace.check_write()
+        except WorkspaceError as exc:
+            raise ValueError("unpaired startup paths") from exc
+    if checked_assets is not None:
+        if not checked_assets.get("index.html"):
+            raise ValueError("missing checked frontend")
+        handler.checked_assets = dict(checked_assets)
+    server = LoopbackHTTPServer((host, port), handler)
     try:
+        url = f"http://{host}:{server.server_address[1]}/"
+        print(f"Local experience frontend: {url}", flush=True)
+        if open_browser:
+            import webbrowser
+            try:
+                webbrowser.open(url)
+            except (OSError, webbrowser.Error):
+                print("请在浏览器打开上方本机地址。", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
@@ -565,9 +583,9 @@ def run_server(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--db", type=Path, default=get_default_market_db_path())
-    parser.add_argument("--history-db", type=Path, default=get_default_history_db_path())
+    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--history-db", type=Path)
     args = parser.parse_args(argv)
     run_server(args.host, args.port, args.db, args.history_db)
     return 0

@@ -1,6 +1,8 @@
 # A股短线连板接力盘后复盘台 — Project Agent Constitution
 
-本仓库 (`a-share-relay-dashboard`) 是一个基于 **GNU GPL-3.0-or-later** 开源协议的纯 Python 本地 A 股短线量化复盘 Web App（聚焦**连板接力 / 情绪周期 / 多标签现代题材 / 交割单归因 / 3年全市场回测 / 龙头雷达 / 严重异动监管**），计划长期持续迭代。
+本项目是基于 **GNU GPL-3.0-or-later** 的本地 A 股短线交易复盘和研究平台。目标是帮助使用者检验判断、改进交易行为并持续提升交易认知和能力。
+
+**研究可以自由发散，工程必须持续收敛。** 按[演进原则](DECISIONS.md#governance)主动质疑需求、给出独立判断，最终取舍交用户。公版须能独立运行，私有研究成果默认不公开。
 
 ## 新任务启动
 
@@ -18,7 +20,7 @@
 - **数据结构、模型与接口契约（单一事实来源）**：[docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md)（完整登记全部 SQLite/DuckDB 表结构、Dataclass 模型、外部/内部接口及版本留痕；改动任意结构或接口必须同步更新并过 `tests/test_contracts.py` 校验）
 - **本机可选配置**：如仓库根目录存在 `config.local.toml`（被 `.gitignore` 忽略，模板见 [config.local.example.toml](config.local.example.toml)），优先按其中的本机路径、禁止回写目录、代理及 Git 参数执行命令
 - **关键架构与业务决策 (ADR)**：[DECISIONS.md](DECISIONS.md)（了解为何选型、为何放弃某些方案，避免走回头路）
-- **历史踩坑与排雷百科**：[docs/PITFALLS.md](docs/PITFALLS.md)（改动爬虫、并发、DuckDB、Plotly、Streamlit 或 PowerShell 命令前必查）
+- **历史踩坑与排雷百科**：[docs/PITFALLS.md](docs/PITFALLS.md)（改动爬虫、并发、DuckDB、React、本机 HTTP 服务 或 PowerShell 命令前必查）
 - **中长期演进规划**：[docs/ROADMAP.md](docs/ROADMAP.md)
 - **详细技术架构与版本日志**：[docs/DEVELOPER_CONTEXT.md](docs/DEVELOPER_CONTEXT.md)
 - **协作、复核与交接**：[docs/AI_COLLABORATION.md](docs/AI_COLLABORATION.md)
@@ -43,12 +45,9 @@
 
 ## 3. 技术栈与代码结构地图
 
-- **运行环境**：`<REPO_ROOT>/.venv`（Python 3.10+，推荐 3.12 + Streamlit + DuckDB + SQLite WAL + Pandas `<3.0.0` + Plotly + AKShare + Baostock + Pytest）；Git 远端通过 `git remote -v` 查看（默认 `origin/main`）。
-- [app.py](app.py)：精简入口壳（页面配置、全局 CSS、侧边栏、顶部异步进度横幅、懒加载顶层导航、左侧动态目录索引）。
-- `ui/`：按页面与组件拆分的展示层模块（`common.py`、`stock_viewer.py`、`components/`、`tab_relay.py`、`tab_anomaly.py`、`tab_emotion.py`、`tab_theme.py`、`tab_journal.py`、`tab_dragon.py`、`tab_trades.py`、`tab_strategy.py`、`tab_sync.py` + 兼容门面 `tab_market.py`）。
-- `src/`：纯 Python 业务与数据引擎（公共底座 `common/`、双库存储子模块 `storage/` + 兼容门面 `db.py`/`history_store.py`、治理工具 `config.py`/`migrations.py`/`diagnostics.py`，以及 `fetcher.py`、`analytics.py`、`sync.py`、`history_sync.py`、`concept_sync.py`、`theme_engine.py`、`anomaly_monitor.py`、`kline_engine.py`、`job_logger.py`、`trade_importer.py`、`trade_analytics.py`、`strategy_engine.py`、`strategies.py`、`pipeline.py`、`sync_jobs.py`、`notifier.py`）。
-- `scripts/`：可选的 Windows 命令行批处理同步脚本（根目录保留双击启动入口 `run.bat`）。
-- `tests/`：全离线可重复运行的 `pytest` 单元测试套件（含配置模板、规则 frontmatter 与许可证防回归自检）。
+- Python 服务和业务计算在 `src/`，双库存储在 `src/storage/`。解释器以本机配置或项目 `.venv` 为准。结构和接口查[数据契约](docs/DATA_CONTRACTS.md)。
+- 界面在 `frontend/`，使用 React + TypeScript 和本机 HTTP 接口。源码 `run.bat` 启动[已校验的 React 构建](README.md#source-launch)。内嵌兼容页只读。[退役和回退说明](docs/ROADMAP.md#streamlit)记录旧版边界。
+- `scripts/` 提供工程与运维入口，`tests/` 提供离线验证。协作权限查[角色表](docs/AI_COLLABORATION.md#roles)，需求和验收查[需求流程](docs/REQUESTS.md)，技能只说明各自操作。
 
 ## 4. 不可破坏的核心红线
 

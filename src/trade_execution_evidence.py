@@ -9,7 +9,7 @@ import re
 
 import pandas as pd
 
-from src.trade_analytics import match_round_trips
+from src.trade_matching import match_round_trips
 
 
 _SIGNATURE = ("entry_date", "status", "exit_date", "buy_qty", "sell_qty",

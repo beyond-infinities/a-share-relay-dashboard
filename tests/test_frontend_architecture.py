@@ -55,6 +55,23 @@ def test_relay_feedback_and_on_demand_daily_chart_use_market_only_contract():
     assert "POST" not in client and "fetch(" not in chart
 
 
+def test_stock_sync_is_separate_from_chart_reads_and_tracks_the_submitted_job():
+    components = ROOT / "frontend/src/components"
+    dialog = (components / "StockChartDialog.tsx").read_text(encoding="utf-8")
+    control = (components / "StockDailySync.tsx").read_text(encoding="utf-8")
+    assert 'key={stock.code + "/" + date}' in dialog and "onWritten=" in dialog
+    assert '"sync-launch"' not in dialog
+    assert "pendingEstimates.has(stock.code)" in dialog and "pendingEstimates.add(stock.code)" in dialog
+    assert "if (anomaly)" not in dialog.split("onConfirm=", 1)[1].split("onWritten=", 1)[0]
+    assert control.index("onConfirm();") < control.index('"sync-launch"')
+    assert "未联网补取" not in dialog
+    assert 'onClick={() => void act(plan)}' in control and control.count('"sync-launch"') == 1
+    assert '"sync-stock-plan"' in control and 'task: "stock"' in control
+    assert "latest?.id === id" in control and "job.id === id" in control
+    assert "request.current?.abort()" in control and 'job.status !== "completed"' in control
+    assert 'if (write.rows) onWritten()' in control
+
+
 def test_emotion_is_loaded_on_demand_with_distinct_timelines():
     src = ROOT / "frontend/src"
     app = (src / "App.tsx").read_text(encoding="utf-8")
@@ -129,6 +146,19 @@ def test_journal_private_actions_are_lazy_and_separate_from_market_reads():
     assert "journal" not in (src / "api/client.ts").read_text(encoding="utf-8")
 
 
+def test_journal_handoff_is_a_locator_without_consent_or_private_text():
+    component = (ROOT / "frontend/src/components/JournalReview.tsx").read_text(encoding="utf-8")
+    prompt = component.split("const prompt =", 1)[1].split("return <aside", 1)[0]
+    for token in ("${date}", "${chosen.section}", "${chosen.id}", "${d.revision}", "目标数据目录", "保持只读"):
+        assert token in prompt
+    for token in ("title", ".body", ".minutes", ".summary", ".thread", "我想追加", "授权保存"):
+        assert token not in prompt
+    assert "请先读取当日清单" in prompt and "接续语" in component
+    assert "轻量版" in component and "不同的数据目录" in component
+    assert 'thread && <a' in component and '"codex://threads/" + thread' in component
+    assert '<JournalPage key={date}' in (ROOT / "frontend/src/App.tsx").read_text(encoding="utf-8")
+
+
 def test_cycle_comparison_is_bound_to_selected_day_and_both_pages_use_the_panel():
     src = ROOT / "frontend/src"
     for module in ("App.tsx", "components/EmotionPage.tsx"):
@@ -155,10 +185,43 @@ def test_workspace_pages_share_private_transport_and_leave_home_readonly():
     assert all(name not in handbook for name in ("dangerouslySetInnerHTML", "localStorage", "console.", ".local.md"))
     correction = (src / "components/Correction.tsx").read_text(encoding="utf-8")
     assert "revision:match.revision" in correction and "r.date!==date" in correction
+    assert all(s in correction for s in ("usePageLeaveGuard(dirty, dirty && pending,", "discard()",
+                                        "m.revision!==match.revision", "choose(e.target.value,true)", "write && review"))
+    assert "if (!savedMessage && !canNavigate())" in (src / "App.tsx").read_text(encoding="utf-8")
+    assert "value!==current || custom" in correction
+    assert "!select(day)) event.preventDefault()" in (src / "components/MarketToolbar.tsx").read_text(encoding="utf-8")
     assert "workspace" not in (src / "api/client.ts").read_text(encoding="utf-8")
     trades = (src / "components/TradesPage.tsx").read_text(encoding="utf-8")
-    assert 'useState(trip.review_note ?? "")' in trades and 'value={note}' in trades
+    assert 'note:trip.review_note ?? ""' in trades and 'value={fields.note}' in trades
     assert 'fields.get("note")' not in trades and '交易心得<textarea' in trades
+
+
+def test_backtest_chart_belongs_to_one_report_and_pending_save_protects_the_page():
+    components = ROOT / "frontend/src/components"
+    strategy = (components / "StrategyPage.tsx").read_text(encoding="utf-8")
+    guard = (components / "MarketToolbar.tsx").read_text(encoding="utf-8")
+    assert '<Results key={test.token||test.savedId} rows={test.rows}' in strategy
+    assert 'usePageLeaveGuard(!!test?.token, pending==="save",' in strategy
+    assert '},"save")}>{test.token?' in strategy and "setPending(kind)" in strategy
+    assert 'setTest({...test,token:"",savedId:receipt.run_id})' in strategy
+    assert 'useUnsavedWarning(dirty || pending)' in guard
+    assert 'pending || !window.confirm(message)' in guard and 'event.preventDefault()' in guard
+    assert 'addEventListener("relay-before-navigate", guard)' in guard
+    assert 'removeEventListener("relay-before-navigate", guard)' in guard
+
+
+def test_ledger_retains_revision_scoped_drafts_and_locks_related_controls():
+    folder = ROOT / "frontend/src/components"
+    page = (folder / "TradesPage.tsx").read_text(encoding="utf-8")
+    forms = (folder / "TradeEditor.tsx").read_text(encoding="utf-8")
+    defense = (folder / "TradeDefense.tsx").read_text(encoding="utf-8")
+    assert all(key in page for key in ('data.revision+":"+trip.id', 'drafts[draftKey]', 'd.note',
+                                       'canLeaveReview()', 'usePageLeaveGuard(dirty, busy,', 'defense.saving', 'result.inserted>0'))
+    assert 'relay-before-navigate' in (folder.parent / "App.tsx").read_text(encoding="utf-8")
+    assert 'disabled={busy}' in forms and '<fieldset' in forms and 'setReading(true)' in forms
+    assert 'locked' in defense and 'track({dirty:open&&dirty,saving})' in defense
+    for source in (page, forms, defense):
+        assert all(k not in source for k in ('localStorage', 'sessionStorage', 'dangerouslySetInnerHTML', 'console.'))
 
 
 def test_trip_review_distinguishes_selected_fills_from_stock_chart():

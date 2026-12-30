@@ -129,26 +129,15 @@ def test_crash_after_index_write_is_not_acknowledged(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("started_only", [True, False])
-def test_legacy_download_buttons_use_only_safe_fields(tmp_path, monkeypatch, started_only):
-    from inspect import unwrap
-    from tests.test_ui_smoke import _DummyStreamlit
-    from ui import tab_sync
-
+def test_history_projects_only_safe_fields(tmp_path, started_only):
     rec = JobLogRecord("abcde12345", "private", "running" if started_only else "failed", "2025-01-10 15:00:00",
                        steps=[dict(stage="1. private", ok=False, summary="private", warnings=["private"])],
                        logs=["private"], errors=["private"], extra={"private": "private", "audit_failed": True})
-    buttons = []
-    ui = _DummyStreamlit()
-    monkeypatch.setattr(ui, "download_button", lambda *a, **kw: buttons.append(kw))
-    monkeypatch.setattr(tab_sync, "st", ui)
-    monkeypatch.setattr(tab_sync, "load_local_config", lambda: SimpleNamespace(log_dir=tmp_path))
-    monkeypatch.setattr(tab_sync, "get_sync_job_manager", lambda: SimpleNamespace(get_history=lambda: []))
-    monkeypatch.setattr(tab_sync, "load_persisted_job_logs", lambda **kw: [rec])
-    unwrap(tab_sync._render_live_job_history)()
+    db = tmp_path / "test.db"
     if started_only:
-        assert not buttons and "无库体量变化" not in str(ui.messages)
-        assert "写入范围待核" in str(ui.messages)
+        persist_job_start(rec, db_path=db)
     else:
-        assert len(buttons) == 2 and "private" not in str(buttons)
-        assert json.loads(buttons[0]["data"])["audit_failed"]
-        assert "任务日志未完整确认" in buttons[1]["data"]
+        persist_job_log(rec, db_path=db, log_dir=tmp_path / "logs")
+    entry, = history(tmp_path)
+    assert entry["awaiting_terminal"] is started_only
+    assert "private" not in json.dumps(entry)

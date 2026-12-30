@@ -4,7 +4,7 @@ import pytest
 from src.experience_workspace import Workspace, WorkspaceError
 from src.config import load_local_config
 from src.storage.duckdb_concepts import upsert_concept_members
-from src.experience_trades import analytics
+from src import trade_analytics as analytics, trade_ledger
 
 
 @pytest.fixture()
@@ -36,6 +36,10 @@ def test_ledger_overlap_closed_metrics_and_version(account):
     first = open_view["trips"][0]
     note = "第一行\r\n第二行\n尾行  "
     write(account, "trade-tags", id=first["id"], strategy="test", mistake="", note=note)
+    protected = call(account)
+    with pytest.raises(WorkspaceError) as conflict:
+        call(account, "trade-clear", revision=open_view["revision"], confirm="清空全部交割单")
+    assert conflict.value.status == 409 and call(account)["revision"] == protected["revision"]
     with pytest.raises(WorkspaceError):
         call(account, "trade-tags", revision=open_view["revision"], id=first["id"], strategy="", mistake="", note="")
     write(account, **dict(BUY, trade_date="2024-01-09", price=12, side="SELL"))
@@ -60,7 +64,7 @@ def test_trade_import_delete_clear_and_rollback(account, monkeypatch):
         write(account, "trade-clear", confirm="yes")
     write(account, "trade-clear", confirm="清空全部交割单")
     assert call(account)["executions"] == []
-    monkeypatch.setattr(analytics, "_enrich_trips", lambda *a, **k: 1/0)
+    monkeypatch.setattr(trade_ledger, "_enrich_trips", lambda *a, **k: 1/0)
     with pytest.raises(ZeroDivisionError):
         write(account, **BUY)
     assert not call(account)["executions"]
@@ -90,6 +94,44 @@ def test_already_stale_tag_cannot_be_reassigned(account):
     with pytest.raises(WorkspaceError):
         write(account, **dict(BUY, code="600002"))
     assert call(account)["revision"] == original["revision"]
+
+
+@pytest.mark.parametrize("operation", ["add", "delete", "refresh"])
+def test_failure_after_replacing_trips_restores_both_tables_and_tags(account, monkeypatch, operation):
+    from src.storage import sqlite_trades
+    write(account, **BUY)
+    key = call(account)["trips"][0]["id"]
+    write(account, "trade-tags", id=key, strategy="甲", mistake="乙", note="丙")
+    write(account, **dict(BUY, code="600002"))
+    original = call(account)
+    replace_trips = sqlite_trades._replace_trips
+
+    def fail(conn, trips):
+        replace_trips(conn, trips)
+        raise RuntimeError("after replace")
+
+    monkeypatch.setattr(sqlite_trades, "_replace_trips", fail)
+    with pytest.raises(RuntimeError, match="after replace"):
+        if operation == "add":
+            write(account, **dict(BUY, code="600003"))
+        elif operation == "delete":
+            row_id = original["executions"][-1]["id"]
+            write(account, "trade-delete", id=row_id, confirm=str(row_id))
+        else:
+            analytics.refresh_trade_round_trips(account.market, account.history)
+    assert call(account) == original
+
+
+def test_first_tag_checks_matching_ledger_and_rejects_missing_members(account):
+    import sqlite3
+    write(account, **BUY)
+    with sqlite3.connect(account.market) as conn:
+        conn.execute("DELETE FROM trade_executions")
+    view = call(account)
+    with pytest.raises(WorkspaceError) as exc:
+        write(account, "trade-tags", id=view["trips"][0]["id"], strategy="甲", mistake="", note="")
+    assert (exc.value.status, exc.value.code) == (409, "tag_conflict")
+    assert call(account) == view
 
 
 def test_column_override_trim_or_reject(account):
@@ -122,8 +164,8 @@ def test_post_exit_batch_uses_one_connection_for_100_trips(account, monkeypatch)
     def counted(*a, **kw):
         calls.append(1)
         return get_history_connection(*a, **kw)
-    monkeypatch.setattr(analytics, "get_history_connection", counted)
-    trips = analytics._enrich_trips(pd.DataFrame(rows), {}, {}, account.history)
+    monkeypatch.setattr(trade_ledger, "get_history_connection", counted)
+    trips = trade_ledger._enrich_trips(pd.DataFrame(rows), {}, {}, account.history)
     assert len(calls) == 1 and len(trips) == 100
     assert trips[0]["post_exit_3d_max_pct"] == 20 and trips[1]["post_exit_3d_max_pct"] is None
 

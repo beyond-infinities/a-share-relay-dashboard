@@ -26,6 +26,7 @@ const Correction = lazy(() => import("./components/Correction"));
 const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达",
   "#anomaly": "严重异动扫描", "#journal": "简报与笔记" };
 const currentAnchor = () => window.location.hash || "#overview";
+const canNavigate = () => window.dispatchEvent(new Event("relay-before-navigate",{cancelable:true}));
 const shapes = ["一字板", "T字板", "早盘秒板", "烂板回封", "分歧回封", "尾盘偷袭", "换手封板"];
 export default function App() {
   const [stock, openStock] = useState<Stock | null>(null);
@@ -47,25 +48,33 @@ export default function App() {
 
   useEffect(() => {
     function navigate() {
+      const next = currentAnchor();
+      const staysHome = !tool && page === "home" && !selectedTool(next)
+        && !Object.prototype.hasOwnProperty.call(pages, next);
+      if (next !== anchor && !staysHome && !canNavigate()) {
+        window.history.replaceState(window.history.state,"",anchor);
+        return;
+      }
       openStock(null);
       report("");
-      const next = currentAnchor();
       if (next !== anchor && next !== "#handbook" && next !== "#events") void workspace("usage-view", {page:next.slice(1)}).catch(()=>{});
       setAnchor(next);
     }
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
-  }, [anchor]);
+  }, [anchor, page, tool]);
 
   useEffect(() => {
     if (page !== "home" || tool || anchor === "#overview") window.scrollTo(0, 0);
     else if (payload) document.getElementById(anchor.slice(1))?.scrollIntoView();
   }, [page, anchor, payload?.trade_date, tool]);
 
-  function load(next: typeof initial) {
-    report("");
+  function load(next: typeof initial, savedMessage="") {
+    if (!savedMessage && !canNavigate()) return false;
+    report(savedMessage);
     openStock(null);
     reload(next);
+    return true;
   }
   const ready = payload?.status === "ready";
   const filtering = query.concept || query.industry || query.board_shape || query.min_lianban !== 2;
@@ -99,7 +108,7 @@ export default function App() {
         <Suspense fallback={<div className="notice">正在载入…</div>}><tool.Page selected={date} /></Suspense>
       </> : <>
       <MarketToolbar title={page === "home" ? "盘后总览" : pages[page]} date={date}
-        snapshot={payload} select={value => load({ ...query, date: value })} pending={pending}/>
+        snapshot={payload} open={openStock} select={value => load({ ...query, date: value })} pending={pending}/>
       {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query, date })}>重试</button></div>}
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
       {payload?.status === "missing" && <div className="notice">{(radar || scan) && date
@@ -157,7 +166,7 @@ export default function App() {
             {payload.filters.show_first_board && <RelayLadderTable open={openStock} firstBoard rows={payload.relay.first_board} />}
             <Suspense fallback={null}>
               <Correction date={date} key={date} saved={message=>{
-                load({...query,date});report(message);
+                load({...query,date},message);
               }}/>
             </Suspense>
           </section>
@@ -169,8 +178,8 @@ export default function App() {
         <CycleObservationPanel observation={payload.cycle_observation} linkToHistory />
         <PositionReview date={date} summary />
       </>}
-      {ready && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
-        anomaly={page === "home" && "relay" in payload ? payload.anomaly_space.rows.find(row => row.code === stock.code) : undefined} />}
+      {date && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
+        anomaly={ready && page === "home" && "relay" in payload ? payload.anomaly_space.rows.find(row => row.code === stock.code) : undefined} />}
       <footer>本地行情快照 · {page !== "home" ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
         {ready && <a className="accent" target="_blank" rel="noopener noreferrer"
           href={`/?classic=1&trade-date=${date}`}>　兼容页 ↗</a>}

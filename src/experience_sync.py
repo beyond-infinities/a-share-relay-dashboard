@@ -1,16 +1,21 @@
 """Bounded sync submissions, redacted job projections and local usage aggregates."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 import json
 import re
 import sqlite3
 
+import duckdb
+
+from src.common.stock_codes import is_a_share_bs_code, to_bs_code
 from src.data_readiness import evaluate_data_readiness, get_starter_pack, get_starter_packs
-from src.experience_workspace import require
+from src.experience_readonly import market_reader
+from src.workspace_contract import require
 from src.history_sync import rebuild_historical_emotion
 from src.job_logger import JOB_TYPE_LABELS, _METRIC_LABELS, checked_delta
+from src.kline_engine import SingleStockGap, single_stock_window, sync_single_stock_recent_bars
 from src.pipeline import PipelineOptions, PipelineReport, PipelineStepResult, VALID_HISTORY_MODES, quick_sync_options, run_single_day_refresh
 from src.review_report import _valid_date
 from src.storage.duckdb_core import is_history_busy
@@ -76,8 +81,51 @@ def _maintain(api, key, date, direct, cb):
                           [] if ok else [summary])
 
 
+def _stock_plan(api, code):
+    require(isinstance(code, str) and re.fullmatch(r"[0-9]{6}", code) and
+            is_a_share_bs_code(to_bs_code(code)), "unsupported_stock")
+    api.check_write()
+    require(not api.jobs.is_running(), "busy", 409)
+    try:
+        start, end = single_stock_window(code, api.history)
+    except (OSError, ValueError, duckdb.Error):
+        require(False, "stock_window_unavailable", 409)
+    return dict(code=code, start=start, end=end)
+
+
+def _submit_stock(api, args):
+    require(set(args) == {"task", "code", "start", "end"})
+    plan = _stock_plan(api, args["code"])
+    require(all(plan[k] == args[k] for k in plan), "changed", 409)
+    title = JOB_TYPE_LABELS["single_stock_kline"]
+
+    def run(cb):
+        cb(title, 0.2, "")
+        try:
+            api.check_write()
+            count, last = sync_single_stock_recent_bars(
+                plan["code"], db_path=api.history, expected_window=(plan["start"], plan["end"]))
+        except SingleStockGap as gap:
+            step = PipelineStepResult(title, False, str(gap), metrics={"missing_dates": gap.dates})
+            return PipelineReport([step], errors=[str(gap)])
+        except Exception:
+            message = "单股日线操作未确认，请核对回查范围、行情和任务记录。"
+            return PipelineReport([PipelineStepResult(title, False, message)], errors=[message])
+        metrics = dict(bars_written=count, last_returned=last if count else "")
+        summary = f"写入 {count} 行（含覆盖和标签更正）" if count else "未返回日线，未更新行情。"
+        warnings = [] if count else [summary]
+        return PipelineReport([PipelineStepResult(title, True, summary, warnings, metrics)], warnings)
+
+    ok, job = api.jobs.submit_task(title, run, job_type="single_stock_kline",
+                                   trigger_source="workspace_stock", params=plan)
+    require(ok, "busy", 409)
+    return dict(job=job.job_id)
+
+
 def _submit(api, args):
     key, direct = args.get("task"), args.get("direct")
+    if key == "stock":
+        return _submit_stock(api, args)
     packs = {p.pack_id for p in get_starter_packs()}
     require(type(direct) is bool and isinstance(key, str) and (key in NAMES or key in packs))
     extra = {"day": {"date"}, "minutes": {"days"}, "custom": {"options"}}.get(key, set())
@@ -125,7 +173,7 @@ def _stage(stage):
     match = re.match(r"([1-5])\.", str(stage))
     if match:
         return STAGES[int(match[1]) - 1]
-    return stage if stage in NAMES.values() or stage == "交易日历" else "任务步骤"
+    return stage if stage in NAMES.values() or stage in ("交易日历", JOB_TYPE_LABELS["single_stock_kline"]) else "任务步骤"
 
 
 def _mismatched_dates(step):
@@ -207,6 +255,10 @@ def _job(record):
                           issue=issue, missing=missing, transfer=transfer_label(metrics),
                           skipped=skipped or issue in {"history_blocked", "concepts_blocked"},
                           dates=dates, seconds=float(step.get("elapsed_sec", 0)), warnings=len(step.get("warnings", []))))
+        if source == "stock" and record["job_type"] == "single_stock_kline" and step.get("ok") is True:
+            count, last = metrics.get("bars_written"), metrics.get("last_returned")
+            if type(count) is int and (count == 0 or count > 0 and _valid_date(last)):
+                steps[-1]["daily_write"] = dict(rows=count, through=last if count else "")
     # A failed after-snapshot can produce zero counts. Never label a drop as a write.
     has_writes |= any(type(a) is int and type(b) is int and 0 <= a < b for _, a, b in delta)
     extra = record.get("extra") or {}
@@ -239,26 +291,32 @@ def _latest(api):
                 stage=_stage(snap.stage))
 
 
-def _read(api, table, query, args=()):
-    if not api.market.is_file():
-        return []
-    with closing(sqlite3.connect(api.market.as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
-            return []
-        return [dict(r) for r in conn.execute(query, args)]
+@contextmanager
+def _table_reader(api, table):
+    with market_reader(api.market) as db:
+        if db is None or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone():
+            yield None
+        else:
+            yield db
+
+
+def _read(conn, query, args):
+    return [] if conn is None else [dict(r) for r in conn.execute(query, args)]
 
 
 def _history(api, args):
     require(set(args) == {"kind", "status", "limit"})
     kind, status, limit = args["kind"], args["status"], args["limit"]
     require(kind in ("", *JOB_TYPE_LABELS) and status in ("", "completed", "failed") and limit in (20, 50, 100))
-    rows = _read(api, "sync_job_logs", """
-        SELECT job_id,job_type,trigger_source,status,started_at,elapsed_sec,steps_json,
-               warnings_json,errors_json,db_delta_json,extra_json FROM sync_job_logs
-        WHERE (?='' OR job_type=?) AND (?='' OR status=?)
-        ORDER BY started_at DESC,rowid DESC LIMIT ?
-    """, (kind, kind, status, status, limit))
+    with _table_reader(api, "sync_job_logs") as db:
+        rows = _read(db, """
+            SELECT job_id,job_type,trigger_source,status,started_at,elapsed_sec,steps_json,
+                   warnings_json,errors_json,db_delta_json,extra_json FROM sync_job_logs
+            WHERE (?='' OR job_type=?) AND (?='' OR status=?)
+            ORDER BY started_at DESC,rowid DESC LIMIT ?
+        """, (kind, kind, status, status, limit))
     jobs = []
     for row in rows:
         partial = False
@@ -282,15 +340,16 @@ def _usage(api, days):
     today = datetime.now().date()
     limits = (str(today - timedelta(days=days - 1)), str(today))
     view = " FROM ui_usage_events WHERE event_date BETWEEN ? AND ?"
-    pages = _read(api, "ui_usage_events", """
-        SELECT page_name AS page,sum(action_name='page_view') AS views,
-               sum(action_name!='page_view') AS actions,count(DISTINCT event_date) AS days,max(event_time) AS recent
-        """ + view + " GROUP BY page_name ORDER BY count(*) DESC,recent DESC", limits)
-    actions = _read(api, "ui_usage_events", """
-        SELECT page_name AS page,action_name AS action,count(*) AS n,max(event_time) AS recent
-        """ + view + """ AND action_name!='page_view' GROUP BY page_name,action_name
-        ORDER BY n DESC,recent DESC LIMIT 25""", limits)
-    totals = _read(api, "ui_usage_events", "SELECT count(*) AS total,count(DISTINCT event_date) AS active" + view, limits)
+    with _table_reader(api, "ui_usage_events") as db:
+        pages = _read(db, """
+            SELECT page_name AS page,sum(action_name='page_view') AS views,
+                   sum(action_name!='page_view') AS actions,count(DISTINCT event_date) AS days,max(event_time) AS recent
+            """ + view + " GROUP BY page_name ORDER BY count(*) DESC,recent DESC", limits)
+        actions = _read(db, """
+            SELECT page_name AS page,action_name AS action,count(*) AS n,max(event_time) AS recent
+            """ + view + """ AND action_name!='page_view' GROUP BY page_name,action_name
+            ORDER BY n DESC,recent DESC LIMIT 25""", limits)
+        totals = _read(db, "SELECT count(*) AS total,count(DISTINCT event_date) AS active" + view, limits)
     cfg = api.config
     target = "/".join(_text(v, r"[a-zA-Z0-9_.-]{1,50}") for v in (cfg.git_remote_name, cfg.git_default_branch))
     return dict(pages=pages, actions=actions, direct=cfg.bypass_proxy, configured=cfg.config_loaded,
@@ -313,6 +372,9 @@ def _record(api, page, action):
 
 
 def sync(api, action, args):
+    if action == "sync-stock-plan":
+        require(set(args) == {"code"})
+        return _stock_plan(api, args["code"])
     if action == "sync-launch":
         return _submit(api, args)
     if action == "sync-history":

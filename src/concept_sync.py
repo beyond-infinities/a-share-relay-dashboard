@@ -17,6 +17,7 @@ import pandas as pd
 from src.common.http_client import DEFAULT_BROWSER_HEADERS, http_session, request_failure
 from src.common.stock_codes import to_em_secucode as _to_em_secucode
 from src.config import get_default_bypass_proxy
+from src.storage import availability
 from src.storage.derived_state import concept_window, derived_transaction
 from src.fetcher import _proxy_context
 from src.history_store import (
@@ -174,17 +175,23 @@ def rebuild_concept_daily(
         # Mark overly broad/tiny boards as noise automatically (preserve CUSTOM_ curated themes if >= 2 stocks)
         conn.execute(
             """
-            UPDATE concept_meta
-            SET is_noise = CASE
+            CREATE TEMP TABLE changed_boards AS
+            SELECT concept_code, CASE
                 WHEN ? AND starts_with(concept_code, 'gn_') THEN 1
                 WHEN concept_code LIKE 'CUSTOM_%' THEN CASE WHEN member_count >= 2 THEN 0 ELSE 1 END
                 WHEN is_noise = 1 THEN 1
                 WHEN member_count < ? OR member_count > ? THEN 1
                 ELSE 0
-            END
+            END AS next_noise FROM concept_meta WHERE next_noise != is_noise
             """,
             [bool(disable_legacy), int(min_members), int(max_members)],
         )
+        if conn.execute("SELECT 1 FROM changed_boards LIMIT 1").fetchall():
+            availability.start_tracking(conn)
+            conn.execute("""UPDATE concept_meta m SET is_noise=b.next_noise FROM changed_boards b
+                            WHERE m.concept_code=b.concept_code""")
+            availability.record_themes(conn, "theme_rules")
+        availability.install_views(conn)
 
         cutoff_date: str | None = None
         if incremental_days is not None and int(incremental_days) > 0:
@@ -222,7 +229,7 @@ def rebuild_concept_daily(
             WITH agg AS (
                 SELECT
                     b.trade_date,
-                    sc.concept_code,
+                    cm.concept_code,
                     cm.concept_name,
                     cm.member_count,
                     SUM(b.is_zt) AS zt_count,
@@ -235,11 +242,12 @@ def rebuild_concept_daily(
                     ROUND(AVG(CASE WHEN b.pct_chg > 0 THEN 1.0 ELSE 0.0 END), 3) AS up_ratio,
                     ROUND(SUM(CAST(COALESCE(b.amount, 0.0) AS DECIMAL(24,6))), 2) AS total_amount
                 FROM daily_bars b
-                INNER JOIN stock_concepts sc ON b.code = sc.code
-                INNER JOIN concept_meta cm ON sc.concept_code = cm.concept_code AND cm.is_noise = 0
-                LEFT JOIN stock_meta sm ON b.code = sm.code
+                INNER JOIN dated_members cm ON b.code = cm.code
+                    AND b.trade_date >= cm.valid_from AND b.trade_date < cm.valid_to
+                LEFT JOIN dated_stocks sm ON b.code = sm.code
+                    AND b.trade_date >= sm.valid_from AND b.trade_date < sm.valid_to
                 WHERE b.tradestatus = 1 AND b.is_st = 0 {date_filter_sql}
-                GROUP BY b.trade_date, sc.concept_code, cm.concept_name, cm.member_count
+                GROUP BY b.trade_date, cm.concept_code, cm.concept_name, cm.member_count
             ),
             scored AS (
                 SELECT

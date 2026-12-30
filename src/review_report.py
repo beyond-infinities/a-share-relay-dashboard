@@ -92,7 +92,7 @@ def load_review_report(trade_date: str, *, data_dir: Path | None = None) -> Revi
             body = data[key]
             if not isinstance(body, str) or not body.strip() or "\x00" in body:
                 return ReviewReport("invalid")
-            # JSON escapes can introduce lone surrogates that Streamlit cannot send.
+            # JSON escapes can introduce lone surrogates that cannot be encoded as UTF-8.
             body.encode("utf-8")
             sections.append((title, body.strip()))
         return ReviewReport("ready", tuple(sections), hashlib.sha256(raw).hexdigest(), trade_date)

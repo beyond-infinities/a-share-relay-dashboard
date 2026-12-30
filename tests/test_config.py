@@ -1,7 +1,11 @@
 """Unit tests for machine-local configuration (`src/config.py`), AI rules metadata, and GPLv3 license guardrails."""
 
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+import posixpath
 import re
+from unittest.mock import patch
+
+import pytest
 
 from src.config import REPO_ROOT, format_config_summary, load_local_config
 
@@ -154,8 +158,62 @@ def test_agent_skills_have_valid_frontmatter():
     for skill_file in skill_files:
         fm = _extract_frontmatter(skill_file.read_text(encoding="utf-8"))
         assert fm, f"{skill_file} missing YAML frontmatter"
-        assert re.search(r"^name:\s*\S+", fm, flags=re.MULTILINE), f"{skill_file} missing name"
-        assert re.search(r"^description:", fm, flags=re.MULTILINE), f"{skill_file} missing description"
+        names = re.findall(r"^name:[ \t]*(\S+)[ \t]*$", fm, re.MULTILINE)
+        assert names == [skill_file.parent.name], f"{skill_file} must match its directory"
+        # Support both inline and indented YAML descriptions without a runtime YAML dependency.
+        descriptions = re.findall(r"^description:[ \t]*(.*(?:\n[ \t]+.*)*)", fm, re.MULTILINE)
+        assert len(descriptions) == 1 and descriptions[0].strip(" \t\n>|-+"), skill_file
+
+
+def _check_guidance_path(relative: PurePath) -> None:
+    if not relative.parts or relative.parts[0].lower() in {"..", "data", ".agent-local"}:
+        raise ValueError(relative)
+    if relative.as_posix() != "config.local.example.toml" and any(".local." in p.lower() for p in relative.parts):
+        raise ValueError(relative)
+
+
+def _guidance_target(source: Path, path: str) -> Path:
+    # Reject rooted paths, shares and traversal before any filesystem lookup.
+    if PureWindowsPath(path).anchor or PurePosixPath(path).anchor or ":" in path:
+        raise ValueError(path)
+    base = source.parent.relative_to(REPO_ROOT).as_posix()
+    relative = PurePosixPath(posixpath.normpath(posixpath.join(base, path.replace("\\", "/"))))
+    _check_guidance_path(relative)
+    target = (REPO_ROOT / relative).resolve()
+    # A link with a public name can still point outside the project or to a private handoff.
+    _check_guidance_path(target.relative_to(REPO_ROOT))
+    return target
+
+
+def test_invalid_guidance_paths_are_rejected_before_resolving():
+    source = REPO_ROOT / "AGENTS.md"
+    with patch.object(Path, "resolve") as resolve:
+        for path in ("//host/share/doc.md", r"\\host\share\doc.md", "/doc.md", "Z:doc.md",
+                     "../doc.md", "docs/../../doc.md", "data/doc.md", "STATUS.local.md"):
+            with pytest.raises(ValueError):
+                _guidance_target(source, path)
+        resolve.assert_not_called()
+
+
+def test_guidance_links_cannot_resolve_to_private_files():
+    for destination in (REPO_ROOT / "STATUS.local.md", REPO_ROOT / "data/doc.md", REPO_ROOT.parent / "doc.md"):
+        with patch.object(Path, "resolve", return_value=destination), pytest.raises(ValueError):
+            _guidance_target(REPO_ROOT / "AGENTS.md", "docs/guide.md")
+
+
+def test_agent_guidance_links_resolve_inside_project():
+    agents = REPO_ROOT / ".agents"
+    sources = [REPO_ROOT / "AGENTS.md", *agents.glob("rules/*.md"), *agents.glob("skills/*/SKILL.md")]
+    for source in sources:
+        for link in re.findall(r"\]\(([^()\s]+)\)", source.read_text(encoding="utf-8")):
+            if "://" in link or link.startswith(("mailto:", "#")):
+                continue
+            path, _, anchor = link.partition("#")
+            target = _guidance_target(source, path)
+            assert target.exists(), (source, link)
+            # These links use stable explicit anchors, independent of heading slug conventions.
+            if anchor and target.suffix == ".md":
+                assert f'<a id="{anchor}"></a>' in target.read_text(encoding="utf-8"), (source, link)
 
 
 def test_gplv3_license_present_and_documented():

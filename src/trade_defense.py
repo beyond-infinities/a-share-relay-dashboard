@@ -8,7 +8,7 @@ import sqlite3
 
 from src.experience_handbook import read_handbook
 from src.experience_trades import _snapshot
-from src.experience_workspace import WorkspaceError, require, version
+from src.workspace_contract import WorkspaceError, require, version
 from src.review_files import read_json, review_path, write_json
 from src.sync_jobs import _lock_stores
 from src.trade_execution_evidence import build_execution_evidence, matched_execution_rows

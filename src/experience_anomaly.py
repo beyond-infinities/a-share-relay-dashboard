@@ -14,7 +14,6 @@ from src.anomaly_monitor import (
     AnomalyScanResult, BENCHMARK_INDICES, _evaluate_candidates, _merge_overlay_bars, _scan_bars,
 )
 from src.experience_emotion import _valid_date
-from src.common.stock_codes import get_benchmark_for_code
 from src.experience_readonly import _json_value, concept_tags_for_codes
 from src.history_store import get_history_connection
 
@@ -94,7 +93,7 @@ def _coverage(conn, days, date, tables, market_days):
     return idx, calendar, coverage
 
 
-def _supplement(conn, days, date, calendar, overlay, min10, min30, tables):
+def _supplement(conn, days, date, calendar, overlay, tables):
     cache = pd.DataFrame()
     if "recent_qfq_bars" in tables:
         cache = conn.execute("""
@@ -103,10 +102,7 @@ def _supplement(conn, days, date, calendar, overlay, min10, min30, tables):
             ORDER BY code, trade_date
         """, [days[0], date]).df()
         cache = cache[cache["trade_date"].isin(calendar)]
-    extra = set(cache["code"]) if not cache.empty else set()
-    if not overlay.empty:
-        extra.update(overlay["code"])
-    bars = _scan_bars(conn, days[0], days[-1], min10, min30, sorted(extra))
+    bars = _scan_bars(conn, days[0], days[-1])
     eligible = set(bars["code"])
     # Status rows beyond the last usable close still govern eligibility.
     statuses = conn.execute("""
@@ -143,20 +139,6 @@ def _supplement(conn, days, date, calendar, overlay, min10, min30, tables):
                 continue
             qfq[code] = group
     return bars, qfq, suspended
-
-
-def _has_daily_pair(conn, calendar, idx):
-    """A flat market can have no SQL candidates. Verify comparability before reporting zero."""
-    previous, latest = calendar[-2:]
-    usable = {code for code, quotes in idx.items() if previous in quotes and latest in quotes}
-    if not usable:
-        return False
-    stocks = conn.execute("""
-        SELECT code FROM daily_bars
-        WHERE trade_date IN (?, ?) AND is_st = 0 AND tradestatus = 1 AND isfinite(close) AND close > 0
-        GROUP BY code HAVING count(DISTINCT trade_date) = 2
-    """, [previous, latest]).fetchall()
-    return any((rule := get_benchmark_for_code(code)) and rule[0] in usable for code, in stocks)
 
 
 def _alert_rows(conn, alerts, pool):
@@ -208,7 +190,7 @@ def load_anomaly_readonly(trade_date: str, db_path: str | Path, history_db_path:
             coverage.update(pool_status=pool_status, blended_dates=blended)
             if len(days) < 2 or not any(len(series) >= 2 for series in idx.values()):
                 return base | dict(coverage=coverage)
-            bars, qfq, suspended = _supplement(conn, days, trade_date, calendar, overlay, min10, min30, tables)
+            bars, qfq, suspended = _supplement(conn, days, trade_date, calendar, overlay, tables)
             coverage["qfq_date"] = max((g.trade_date.iloc[-1] for g in qfq.values()), default=None)
             scanned = conn.execute("""
                 SELECT COUNT(DISTINCT code) FROM daily_bars
@@ -216,7 +198,7 @@ def load_anomaly_readonly(trade_date: str, db_path: str | Path, history_db_path:
             """, [days[-1]]).fetchone()[0]
             result = _evaluate_candidates(AnomalyScanResult(), bars, qfq, idx, min10, min30,
                                           calendar=calendar, suspended=suspended)
-            if not result.scanned_stocks and not _has_daily_pair(conn, calendar, idx):
+            if not result.scanned_stocks:
                 return base | dict(coverage=coverage)
             rows = _alert_rows(conn, result.alerts_df, pool)
             totals = dict(scanned=scanned, near10=result.near_10d_count, near30=result.near_30d_count,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from datetime import datetime
 from itertools import islice
 import math
@@ -12,9 +11,9 @@ import sqlite3
 from typing import Any
 
 import duckdb
-import pandas as pd
 
 from src.analytics import prepare_prev_lianban_display
+from src.experience_readonly import _read_only_frame, market_reader, selected_display
 from src.market_breadth import MarketBreadth, load_market_breadth
 
 
@@ -61,19 +60,13 @@ def _breadth(date: str, path: Path) -> dict[str, Any]:
 
 def _history_row(conn: sqlite3.Connection, row: dict[str, Any], date: str) -> dict[str, Any]:
     # Only the selected day has a detail pool in the legacy emotion view.
-    previous = None
     if row["trade_date"] == date:
-        try:
-            cursor = conn.execute(
-                "SELECT yesterday_lianban, pct_chg, today_promoted FROM prev_zt_pool WHERE trade_date = ?",
-                (date,),
-            )
-            previous = pd.DataFrame.from_records(cursor.fetchall(), columns=[c[0] for c in cursor.description])
-        except sqlite3.Error:
-            # A failed query is not a verified empty pool or a reason to trust an old count.
-            row["prev_lb_sample_status"] = "pending"
-            row["prev_lb_count"] = None
-    display = prepare_prev_lianban_display(row, previous)
+        previous = _read_only_frame(
+            conn, "SELECT code, yesterday_lianban, pct_chg, today_promoted FROM prev_zt_pool WHERE trade_date = ?", date
+        )
+        display = selected_display(row, previous)
+    else:
+        display = prepare_prev_lianban_display(row, None)
     metrics = {}
     for name in _METRICS:
         value = display.get(name)
@@ -88,11 +81,9 @@ def _history_row(conn: sqlite3.Connection, row: dict[str, Any], date: str) -> di
 
 def _history(date: str, path: Path) -> dict[str, Any]:
     try:
-        if not path.is_file():
-            return {"status": "missing", "rows": []}
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("BEGIN")
+        with market_reader(path) as conn:
+            if conn is None:
+                return {"status": "missing", "rows": []}
             available = {column["name"] for column in conn.execute("PRAGMA table_info(daily_summary)")}
             if "trade_date" not in available:
                 return {"status": "missing", "rows": []}

@@ -13,7 +13,7 @@ import pandas as pd
 
 from src.config import DEFAULT_CONFIG_FILENAME, load_local_config
 from src.experience_handbook import read_handbook
-from src.experience_workspace import WorkspaceError, version
+from src.workspace_contract import WorkspaceError, version
 from src.review_files import _safe_entry
 from src.review_report import _valid_date
 from src.trade_defense import _archive, _instance, _read

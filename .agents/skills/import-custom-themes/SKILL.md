@@ -1,20 +1,13 @@
 ---
 name: import-custom-themes
-description: >-
-  Use when importing curated theme constituent lists (e.g. from Kaipanla
-  screenshots or stock lists) into DuckDB CUSTOM_* concepts without overwriting
-  existing EM_* F10 tags or duplicating daily bars.
+description: 处理截图或清单中的精选题材、预览成员匹配、核对同名覆盖以及获准保存 CUSTOM_* 题材时使用。仅查询未匹配项时止于预览。
 ---
 
-# Import Custom Curated Themes (Skeleton)
+# 精选题材导入
 
-Apply [the session roles](../../../docs/AI_COLLABORATION.md#roles). Only the authorized sync role may import or rebuild. Read-only requests stop at preview. Route engineering changes through `request sync`.
+按[角色表](../../../docs/AI_COLLABORATION.md#roles)区分查看、保存与重算。只读时只提供预览结果。工程问题由同步角色用 `request sync` 脱敏提报。
 
-> Status: Minimal scaffold — expand with OCR/parsing helpers if recurring screenshot imports are automated later.
-
-## Outline
-
-1. **Extract Constituent Tokens**: Parse Chinese stock names or 6-digit codes from user screenshots/text.
-2. **Resolve & Persist**: Save via `save_custom_theme(theme_name, tokens)` in `src/history_store.py` (prefix `CUSTOM_*`, preserved across all automatic F10 syncs).
-3. **Verify Unmatched Names**: Report any unmatched/delisted/non-A-share tokens back to the user.
-4. **Incremental Rebuild**: Run `rebuild_concept_daily(incremental_days=60)` and `build_theme_waves_and_dragons(incremental_days=60)` (or trigger async via `SyncJobManager`) and verify top dragon ranking in Tab 7.
+1. **预览**　保留六位代码、原名称和来源，标记截图不清、重名和非目标证券。按[接口契约](../../../docs/DATA_CONTRACTS.md)用 `GET themes` 查既有成员，用 `POST theme-preview` 提交 `name`、`text`，核对 `code`、`matched`、`unmatched` 和 `revision`。同名时对照预览中的 `previous.members`，若与读取结果不符则重新核对。不要为预览调用会初始化库的 `resolve_stock_tokens()`。缺股票元数据时停止，不自动下载。
+2. **核对覆盖**　同名保存会替换成员。比对新增、保留、移除和未匹配项，尤其检查局部清单是否会覆盖原有完整清单。覆盖意图不清、同名冲突或版本过期时不写，重新预览或请用户决定。不得用删除再新增规避冲突。
+3. **保存**　同步角色核对写入授权和并发。`theme-save` 会在成员提交后自动尝试提交波段重算，仅当授权覆盖两步时使用。沿用预览输入和版本，核对返回的 `code` 及实际成员，保留其他 `CUSTOM_*`、F10 标签和底层行情。只获准保存时不得触发附带重算。
+4. **验收**　分别报告成员是否已保存、是否取得 `job`、任务是否完成及派生结果是否已验证。成功回执中 `job=null` 表示重算未入队。字段缺失或没有回执时标为待核，先查成员和队列，禁止重复保存。任务失败保留已确认的成员结果，按授权处理待重算范围。不得附带五分钟线下载。

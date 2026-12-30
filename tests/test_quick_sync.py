@@ -2,6 +2,8 @@
 
 from contextlib import nullcontext
 import json
+from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -110,6 +112,86 @@ def offline(monkeypatch):
     return calls
 
 
+def test_nonfinite_prices_do_not_prove_stored_index_coverage(cfg):
+    from src.sync_target import read_target_evidence
+
+    _seed(cfg)
+    with get_connection(cfg.market_db_path) as conn:
+        conn.execute("UPDATE daily_summary SET sh_index_close=?", (float("inf"),))
+    with get_history_connection(cfg.history_db_path) as conn:
+        conn.execute("UPDATE index_daily_bars SET close='NaN'")
+    snapshot = read_target_evidence(DAY, cfg.market_db_path, cfg.history_db_path)["eod"]
+    assert snapshot["snapshot"] and not snapshot["sh_index"]
+    assert snapshot["missing_benchmarks"] == sorted(BENCHMARK_INDICES)
+
+
+def test_enqueued_options_and_audit_cannot_diverge(cfg, monkeypatch):
+    from dataclasses import asdict
+    from src import sync_jobs
+
+    manager = _manager(cfg)
+    options = quick_sync_options()
+    submitted = asdict(options)
+    queued = {}
+
+    def delay(title, run, **kwargs):
+        queued.update(run=run, params=kwargs["params"])
+        return True, "queued"
+
+    execute = Mock(return_value=PipelineReport())
+    monkeypatch.setattr(manager, "submit_task", delay)
+    monkeypatch.setattr(sync_jobs, "run_unified_sync_pipeline", execute)
+    assert manager.submit_pipeline("offline", options, target_date=DAY, bypass_proxy=False)[0]
+    options.sync_5m = options.rebuild_waves = True
+    options.history_mode = "none"
+    options.refresh_trades = False
+    queued["run"](None)
+    execute.assert_called_once()
+    actual = execute.call_args.args[0]
+    args = execute.call_args.kwargs
+    assert actual is not options and not actual.sync_5m and asdict(actual) == submitted
+    assert queued["params"] == {**submitted, "target_date": DAY, "bypass_proxy": False}
+    assert args["target_date"] == DAY and not args["bypass_proxy"]
+
+
+def test_quick_plan_freezes_options_keeps_order_and_never_enables_minutes(cfg, offline, monkeypatch):
+    from src import pipeline
+
+    _seed(cfg)
+    rebuild_historical_emotion(db_path=cfg.history_db_path)
+    options = quick_sync_options()
+    observed = []
+    names = ("sync_trade_dates", "sync_benchmark_indices", "sync_anomaly_candidates_qfq",
+             "sync_recent_gap_smart", "sync_f10_incremental_concepts", "refresh_trade_round_trips")
+
+    def tracked(name, call):
+        def run(*args, **kwargs):
+            observed.append(name)
+            if name == "sync_trade_dates":
+                assert kwargs["dates"] == [DAY] and not kwargs["refresh_trades"]
+            if name == "sync_recent_gap_smart":
+                assert kwargs["target_date"] == DAY
+            return call(*args, **kwargs)
+        return run
+
+    for name in names:
+        monkeypatch.setattr(pipeline, name, tracked(name, getattr(pipeline, name)))
+
+    def mutate_original(*args):
+        options.sync_5m = options.rebuild_waves = True
+        options.refresh_trades = options.sync_concepts = False
+
+    report = pipeline.run_unified_sync_pipeline(
+        options, db_path=cfg.market_db_path, history_db_path=cfg.history_db_path,
+        target_date=DAY, status_cb=mutate_original, bypass_proxy=False,
+    )
+    assert options.sync_5m and report.all_ok and len(report.steps) == 4
+    assert observed == list(names)
+    offline["pipeline.sync_pruned_5m_bars"].assert_not_called()
+    offline["pipeline.build_theme_waves_and_dragons"].assert_not_called()
+    _assert_preserved(cfg)
+
+
 def test_skill_and_sidebar_match_stages_preset_and_audit(cfg, offline, capsys):
     _seed(cfg)
     # Both entry points must start with the same rollups. Otherwise the first
@@ -153,9 +235,31 @@ def _assert_preserved(cfg):
     assert load_custom_themes(db_path=cfg.history_db_path).iloc[0].concept_name == "样本题材"
 
 
-def test_failed_attribution_preserves_verified_market_and_user_data(cfg, offline, capsys):
+@pytest.mark.parametrize("series", [
+    {}, {DAY: {"sh_index_close": None}}, {DAY: {"sh_index_close": float("inf")}},
+    {DAY: {"sh_index_close": 0}},
+])
+def test_missing_index_does_not_replace_snapshot_or_mark_synced(cfg, offline, capsys, series):
     _seed(cfg)
-    with patch("src.pipeline.refresh_trade_round_trips", side_effect=RuntimeError("private_detail")):
+    with get_connection(cfg.market_db_path) as conn:
+        conn.execute("UPDATE daily_summary SET sh_index_close=3210.5 WHERE trade_date=?", (DAY,))
+    offline["sync.fetch_index_series"].return_value = series
+    code, result = _invoke(capsys)
+    assert code == 1 and result["job_status"] == "failed"
+    step = result["steps"][0]
+    assert not step["ok"] and step["metrics"]["synced_dates"] == []
+    assert step["metrics"]["failed_dates"] == [DAY] and "eod_refresh" in result["missing"]
+    assert step["metrics"]["target_eod"]["sh_index"] and "sh_index" not in result["missing"]
+    with get_connection(cfg.market_db_path) as conn:
+        row = conn.execute("SELECT sh_index_close,synced_at FROM daily_summary WHERE trade_date=?", (DAY,)).fetchone()
+        assert tuple(row) == (3210.5, "old")
+    _assert_preserved(cfg)
+
+
+@pytest.mark.parametrize("fault", [RuntimeError, SystemExit])
+def test_failed_attribution_preserves_verified_market_and_user_data(cfg, offline, capsys, fault):
+    _seed(cfg)
+    with patch("src.pipeline.refresh_trade_round_trips", side_effect=fault("private_detail")):
         code, result = _invoke(capsys)
     assert code == 1 and result["job_status"] == "failed"
     assert result["missing"] == [] and result["warnings"] == ["attribution_failed"]
@@ -306,6 +410,27 @@ def test_audit_failure_keeps_market_evidence_and_reports_no_local_trips(cfg, off
     assert code == 1 and result["missing"] == []
     assert result["warnings"] == ["audit_failed", "no_local_trips"]
     assert not result["imported_trades"] and result["steps"][0]["metrics"]["target_eod"]["snapshot"]
+
+
+def test_documented_quick_sync_command_preserves_target_and_stops_when_busy(cfg, capsys):
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/quick-sync/SKILL.md"
+    command, = re.findall(r"^```powershell\n(.+)\n```$", skill.read_text(encoding="utf-8"), re.M)
+    prefix, args = command.split(" --", 1)
+    assert prefix.split() == ["&", r"'.\.venv\Scripts\python.exe'", "-B", "-m", quick_sync.__name__]
+    # Parse the documented arguments without invoking a shell or starting a real worker.
+    tokens = ("--" + args).split()
+    assert tokens == ["--date", "$tradeDate", "--sync"]
+    argv = [DAY if token == "$tradeDate" else token for token in tokens]
+    with patch.object(quick_sync, "SyncJobManager", autospec=True) as factory:
+        submit = factory.return_value.submit_pipeline
+        submit.return_value = False, "busy"
+        assert quick_sync.main(argv) == 1
+        submit.assert_called_once()
+        assert submit.call_args.kwargs["target_date"] == DAY
+        options = submit.call_args.args[1]
+        assert not options.sync_5m and not options.rebuild_waves
+    assert json.loads(capsys.readouterr().out) == {"target_date": DAY, "job_status": "not_started", "reason": "busy"}
+    assert not cfg.data_dir.exists()
 
 
 def test_cli_rejects_invalid_or_unauthorized_execution_before_writes(cfg):

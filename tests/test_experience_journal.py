@@ -204,8 +204,20 @@ def test_intraday_requires_missing_candidate_and_consumes_approval_once(api, cfg
     assert calls == [(DAY, "600001", False), (DAY, "600001", True)]
 
 
+def test_config_change_during_handler_creation_never_binds(monkeypatch, cfg):
+    blocked = replace(cfg, forbidden_legacy_paths=(str(cfg.data_dir),))
+    monkeypatch.setattr(server, "load_local_config", lambda: cfg)
+    monkeypatch.setattr("src.experience_workspace.load_local_config", lambda: blocked)
+    monkeypatch.setattr(server, "ThreadingHTTPServer", lambda *a: pytest.fail("unexpected listener"))
+    before = cfg.market_db_path.read_bytes()
+    with pytest.raises(ValueError, match="configuration changed"):
+        server.run_server(port=0, db_path=cfg.market_db_path, history_db_path=cfg.history_db_path)
+    assert cfg.market_db_path.read_bytes() == before
+
+
 def test_http_private_boundaries_and_sanitized_errors(monkeypatch, cfg):
     monkeypatch.setattr(server, "load_local_config", lambda: cfg)
+    monkeypatch.setattr("src.experience_workspace.load_local_config", lambda: cfg)
     handler = server.make_handler(cfg.market_db_path, cfg.history_db_path)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as http:
         worker = Thread(target=http.serve_forever, daemon=True)
@@ -215,7 +227,7 @@ def test_http_private_boundaries_and_sanitized_errors(monkeypatch, cfg):
         def send(path, status, body=None, **headers):
             with closing(HTTPConnection(*http.server_address, timeout=5)) as conn:
                 defaults = {"X-Relay-Journal": "1", "Origin": origin, "Content-Type": "application/json"}
-                conn.request("POST" if body else "GET", server.JOURNAL + path, body, defaults | headers)
+                conn.request("POST" if body is not None else "GET", server.JOURNAL + path, body, defaults | headers)
                 res = conn.getresponse()
                 assert res.status == status and res.getheader("Cache-Control") == "no-store"
                 raw = res.read().decode()
@@ -231,12 +243,37 @@ def test_http_private_boundaries_and_sanitized_errors(monkeypatch, cfg):
                             {"Sec-Fetch-Site": "cross-site"}):
                 send(query, 403, **headers)
             packet = send(query, 200)
+            report = _report(cfg.data_dir)
+            discussion = report.with_suffix(".discussion.json")
+            before = (report.read_bytes(), discussion.read_bytes())
+            review = send("/review" + query, 200)
+            assert review["discussion"]["status"] == "ready"
+            assert review["discussion"]["revision"] == json.loads(before[1])["draft"]
+            assert json.dumps(str(cfg.data_dir))[1:-1] not in json.dumps(review)
+            assert set(server.JOURNAL_WRITES.values()) == {"note", "draft", "intraday", "plan"}
+            # Unknown routes reject before reading the body. Unread bytes can reset
+            # the connection on Windows, so probe routing with an empty POST.
+            for path in ("/review", "/report", "/discussion", "/minute"):
+                assert send(path, 404, b"") == {"error": "not_found"}
+            send("/draft", 400, json.dumps(dict(**DATE, op="minute", summary="SECRET")))
+            send("/note", 400, json.dumps(dict(**DATE, note="SECRET", op="minute",
+                                                revision=review["discussion"]["revision"])))
+            assert send("/draft", 200, json.dumps(DATE))["status"] == "created"
             body = json.dumps(dict(**DATE, revision=packet["revision"], note="SECRET"))
             send("/note", 403, body, Origin="http://other.invalid")
             send("/note", 400, body, **{"Content-Type": "text/plain"})
             send("/note", 400, body[:-1] + ',"note":"extra"}')
             send("/note", 400, body.replace('"SECRET"', "null"))
+            with monkeypatch.context() as drift:
+                changed = replace(cfg, forbidden_legacy_paths=(str(cfg.data_dir),))
+                drift.setattr("src.experience_workspace.load_local_config", lambda: changed)
+                assert send("/note", 403, body)["error"] == "unpaired"
+                # A custom server may bind a handler directly during the same switch.
+                drift.setattr(handler.workspace, "_startup", changed)
+                assert send("/note", 403, body)["error"] == "unpaired"
+                assert send(query, 200)["revision"] == packet["revision"]
             assert send("/note", 200, body)["status"] == "saved"
+            assert (report.read_bytes(), discussion.read_bytes()) == before
             send("/note", 409, body)
             with closing(sqlite3.connect(cfg.market_db_path)) as db:
                 db.execute("DROP TABLE daily_summary")

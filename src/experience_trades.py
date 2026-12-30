@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import base64
-from contextlib import closing
 from datetime import datetime
 import json
 import math
 import re
-import sqlite3
 
 import duckdb
 import pandas as pd
@@ -16,11 +14,10 @@ import pandas as pd
 from src import trade_analytics as analytics
 from src.experience_kline import _continuous_bars, _market_bars
 from src.experience_readonly import concept_tags_for_codes
-from src.experience_workspace import WorkspaceError, require, version
+from src.workspace_contract import WorkspaceError, require
 from src.kline_engine import MA_WINDOWS, adjust_executions_to_qfq, compute_qfq_bars_and_mas
-from src.storage import sqlite_core, sqlite_trades
 from src.storage.duckdb_core import get_history_connection
-from src.sync_jobs import _lock_stores
+from src.trade_ledger import LedgerConflict, read_ledger, snapshot as _snapshot, write_ledger
 from src.trade_execution_evidence import build_execution_evidence
 from src.trade_importer import CSVExcelTradeAdapter, build_execution_record, generate_sample_csv_bytes
 from src.trade_result_evidence import build_result_evidence
@@ -34,12 +31,6 @@ FIELDS = {
     "trade-import": {"revision", "file", "extension", "columns"},
     "trade-add": {"revision", "trade_date", "trade_time", "code", "name", "price", "quantity", "side", "fees", "notes"},
 }
-
-
-def _snapshot(conn):
-    executions = pd.read_sql_query("SELECT * FROM trade_executions ORDER BY trade_date,trade_time,id", conn)
-    trips = pd.read_sql_query("SELECT * FROM trade_round_trips ORDER BY entry_date DESC,id DESC", conn)
-    return executions, trips, version(executions.to_json(), trips.to_json())
 
 
 def _rows(frame):
@@ -129,29 +120,6 @@ def _parse(action, args):
     return records, skipped
 
 
-def _rebuild(conn, before, trips, history):
-    after = pd.read_sql_query("SELECT * FROM trade_executions ORDER BY trade_date,trade_time,id", conn)
-    old, new = {}, {}
-    tagged = [r for r in trips.to_dict("records") if r["strategy_tag"] or r["mistake_tag"] or r["review_note"]]
-    if tagged:
-        # A legacy import may have committed executions but not refreshed trips.
-        # Compare the full sequence for each annotated stock before trusting keys.
-        codes = {r["code"] for r in tagged}
-        columns = ("trip_key", "status", "exit_date", "buy_qty", "sell_qty", "buy_amount", "sell_amount", "total_fees")
-        def signature(rows):
-            return sorted(tuple(r[k] for k in columns) for r in rows if r["code"] in codes)
-        rebuilt = analytics.match_round_trips(before, memberships=old)
-        require(signature(rebuilt) == signature(trips.to_dict("records")), "tag_conflict", 409)
-    context = sqlite_trades._market_context(conn, after.trade_date.tolist())
-    result = analytics._enrich_trips(after, *context, history, memberships=new) if not after.empty else []
-    for row in tagged:
-        key = row["trip_key"]
-        ids = old.get(key)
-        require(ids and new.get(key, [])[:len(ids)] == ids, "tag_conflict", 409)
-    sqlite_trades._replace_trips(conn, result)
-    return len(result)
-
-
 def trades(api, action, args):
     require(set(args) == FIELDS[action])
     if "id" in args:
@@ -162,12 +130,9 @@ def trades(api, action, args):
     if action == "trade-sample":
         return {"csv": base64.b64encode(generate_sample_csv_bytes()).decode()}
     if action in ("trades", "trade-filter", "trade-chart", "trade-review"):
-        if not api.market.is_file():
+        records, trips, rev = read_ledger(api.market)
+        if rev == "empty":
             require(action not in ("trade-chart", "trade-review"), "changed", 409)
-            return _report(api, pd.DataFrame(), pd.DataFrame(), "empty", args.get("tag", ""))
-        with closing(sqlite3.connect(api.market.as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.execute("BEGIN")
-            records, trips, rev = _snapshot(conn)
         if action in ("trade-chart", "trade-review"):
             selected = trips[trips.id == args["id"]]
             require(args["revision"] == rev and len(selected) == 1, "changed", 409)
@@ -183,31 +148,16 @@ def trades(api, action, args):
     api.check_write()
     adding = action in ("trade-add", "trade-import")
     imported, skipped = _parse(action, args) if adding else ([], 0)
-    with _lock_stores(api.market, api.history):
-        require(api.market.is_file() or (adding and args["revision"] == "empty"), "changed", 409)
-        if not api.market.is_file():
-            sqlite_core.init_db(api.market)
-        with sqlite_core.get_connection(api.market) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            records, trips, rev = _snapshot(conn)
-            require(args["revision"] == rev or (args["revision"] == "empty" and records.empty and trips.empty),
-                    "changed", 409)
-            if action == "trade-tags":
-                cur = conn.execute("UPDATE trade_round_trips SET strategy_tag=?,mistake_tag=?,review_note=? WHERE id=?",
-                                   (args["strategy"], args["mistake"], args["note"], args["id"]))
-                require(cur.rowcount == 1, "changed", 409)
-                return dict(saved=True)
-            if action == "trade-clear":
-                require(args["confirm"] == "清空全部交割单")
-                conn.execute("DELETE FROM trade_executions")
-                conn.execute("DELETE FROM trade_round_trips")
-                return dict(cleared=True)
-            if adding:
-                inserted, duplicates = sqlite_trades._insert_records(conn, imported)
-            else:
-                require(args["confirm"] == str(args["id"]))
-                cur = conn.execute("DELETE FROM trade_executions WHERE id=?", (args["id"],))
-                require(cur.rowcount == 1, "changed", 409)
-                inserted = duplicates = 0
-            count = _rebuild(conn, records, trips, api.history)
-            return dict(inserted=inserted, duplicates=duplicates, skipped=skipped, trips=count)
+    if action == "trade-clear":
+        require(args["confirm"] == "清空全部交割单")
+    if action == "trade-delete":
+        require(args["confirm"] == str(args["id"]))
+    try:
+        result = write_ledger(action, args["revision"], db_path=api.market, history_db_path=api.history,
+                              records=imported, row_id=args.get("id"), confirm=args.get("confirm"),
+                              tags=(args["strategy"], args["mistake"], args["note"]) if action == "trade-tags" else None)
+    except LedgerConflict as exc:
+        raise WorkspaceError(exc.code, 409) from None
+    if "inserted" in result:
+        result["skipped"] = skipped
+    return result

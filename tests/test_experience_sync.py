@@ -39,6 +39,37 @@ def test_empty_and_legacy_reads_are_side_effect_free(api):
             conn.execute("CREATE TABLE IF NOT EXISTS legacy(n)")
 
 
+def test_usage_reads_pages_actions_and_totals_in_one_snapshot(api, monkeypatch):
+    init_db(api.market)
+    connect = sqlite3.connect
+    with closing(connect(api.market)) as con:
+        con.execute("PRAGMA journal_mode=WAL")
+    assert api.request("usage-view", {"page": "strategy"})["data"]["recorded"]
+    writes = []
+    readers = []
+
+    def record_between_queries(query):
+        if not writes and "AS action," in query:
+            with closing(connect(api.market)) as writer, writer:
+                writer.execute("INSERT INTO ui_usage_events(event_time,event_date,page_name,action_name) "
+                               "SELECT event_time,event_date,page_name,'save' FROM ui_usage_events LIMIT 1")
+            writes.append(1)
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(record_between_queries)
+        readers.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    first = api.request("usage", {"days": 7})["data"]
+    assert writes and first["total"] == sum(p["views"] + p["actions"] for p in first["pages"]) == 1
+    assert not first["actions"] and len(readers) == 1
+    second = api.request("usage", {"days": 7})["data"]
+    assert second["total"] == 2 and second["pages"][0]["actions"] == second["actions"][0]["n"] == 1
+    assert len(readers) == 2
+
+
 def test_usage_confirmation_and_scope(api):
     init_db(api.market)
     with closing(sqlite3.connect(api.market)) as conn, conn:
@@ -93,6 +124,183 @@ def finished(api):
             return job
         time.sleep(.05)
     pytest.fail("background worker timeout")
+
+
+def _stock_request(api, code="600001"):
+    plan = api.request("sync-stock-plan", {"code": code})["data"]
+    assert plan["code"] == code
+    return dict(task="stock", **plan)
+
+
+def test_stock_preview_and_submit_are_scoped_and_recheck_the_window(api, monkeypatch):
+    from src.storage.duckdb_core import get_history_connection, init_history_db
+
+    monkeypatch.setattr(api.jobs, "submit_task", lambda *a, **k: pytest.fail("unexpected job"))
+    for code in (True, 600001, "00001", "600001 ", "６００００１", "510300", "830001", "../x"):
+        with pytest.raises(WorkspaceError):
+            _stock_request(api, code)
+    args = _stock_request(api)
+    assert not api.market.exists() and not api.history.exists()
+    for patch in ({"start": "20000101"}, {"end": "20990101"}, {"days": 90},
+                  {"sync_5m": True}, {"code": ["600001"]}, {"direct": False}):
+        with pytest.raises(WorkspaceError):
+            api.request("sync-launch", dict(args, **patch))
+    init_history_db(api.history)
+    with get_history_connection(api.history) as conn:
+        conn.execute("INSERT INTO daily_bars(code,trade_date) VALUES ('600001','20240112')")
+    with pytest.raises(WorkspaceError) as stale:
+        api.request("sync-launch", args)
+    assert stale.value.code == "changed"
+    assert _stock_request(api)["start"] == "20231208"
+    assert not api.market.exists()
+    other = Workspace(api.market, api.history.with_name("other.duckdb"), api.config)
+    for action, body in [("sync-stock-plan", {"code": args["code"]}), ("sync-launch", args)]:
+        with pytest.raises(WorkspaceError) as unpaired:
+            other.request(action, body)
+        assert unpaired.value.status == 403
+
+
+def test_stock_task_uses_only_daily_bars_and_replays_selected_date(api, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import datetime, timedelta
+    import pandas as pd
+    from src import kline_engine as engine
+    from src.experience_kline import load_stock_chart_readonly
+    from src.history_store import get_history_connection, load_sync_checkpoints
+
+    args = _stock_request(api)
+    end = datetime.strptime(args["end"], "%Y%m%d")
+    assert args["start"] == (end - timedelta(days=3 * 366)).strftime("%Y%m%d")
+    days = [(end - timedelta(days=d)).strftime("%Y%m%d") for d in (7, 6)]
+    assert load_stock_chart_readonly("600001", days[0], api.history)["status"] == "missing"
+    assert not api.history.exists()
+    calls = []
+
+    def query(symbol, fields, **kw):
+        assert "preclose" in fields
+        calls.append((symbol, kw))
+        return SimpleNamespace(error_code="0")
+
+    rows = pd.DataFrame([dict(code="sh.600001", date=pd.Timestamp(day).strftime("%Y-%m-%d"),
+                              open=10, high=11, low=10, close=11, preclose=10, amount=100, volume=10,
+                              turn=1, pctChg=10, tradestatus=1, isST=0) for day in days])
+    monkeypatch.setattr(engine, "baostock_session", lambda **kw: nullcontext(
+        SimpleNamespace(query_history_k_data_plus=query)))
+    monkeypatch.setattr(engine, "fetch_bs_table", lambda _: rows)
+    submitted = api.request("sync-launch", args)["data"]["job"]
+    job = finished(api)
+    assert job["id"] == submitted and job["status"] == "completed"
+    assert job["steps"][0]["daily_write"] == {"rows": 2, "through": days[1]}
+    assert not job["audit_failed"]
+    logs = api.request("sync-history", dict(FILTER, kind="single_stock_kline"))["data"]
+    assert logs[0]["id"] == submitted and logs[0]["steps"] == job["steps"]
+    assert "600001" not in json.dumps(logs)
+    assert len(calls) == 1
+    symbol, options = calls[0]
+    assert symbol == "sh.600001" and options["frequency"] == "d" and options["adjustflag"] == "3"
+    assert options["start_date"].replace("-", "") == args["start"]
+    assert options["end_date"].replace("-", "") == args["end"]
+    chart = load_stock_chart_readonly("600001", days[0], api.history)
+    assert chart["data_date"] == days[0] and len(chart["bars"]) == 1
+    assert load_sync_checkpoints(api.history) == {"600001": days[1]}
+
+    # Only the last row is returned again. A one-row resync must not restart its streak.
+    rows = rows.iloc[1:]
+    api.request("sync-launch", _stock_request(api))
+    assert finished(api)["status"] == "completed"
+    with get_history_connection(api.history, read_only=True) as conn:
+        assert conn.execute("SELECT lianban_count FROM daily_bars ORDER BY trade_date").fetchall() == [(1,), (2,)]
+    rows = rows.iloc[:0]
+    api.request("sync-launch", _stock_request(api))
+    empty = finished(api)
+    assert empty["warnings"] and empty["steps"][0]["daily_write"] == {"rows": 0, "through": ""}
+    assert load_sync_checkpoints(api.history) == {"600001": days[1]}
+
+
+@pytest.mark.parametrize("fault", ["page", "price", "predecessor", "middle", "tail", "snapshot",
+                                   "old_checkpoint", "suspension", "weekend"])
+def test_single_stock_checks_source_and_known_sessions_before_writing(api, monkeypatch, fault):
+    from contextlib import nullcontext
+    import pandas as pd
+    from src import kline_engine as engine
+    from src.history_store import get_history_connection, upsert_daily_bars
+
+    def daily(day, code="600001"):
+        return dict(trade_date=day, code=code, open=10, high=11, low=10, close=11, preclose=10,
+                    amount=100, volume=10, turnover=1, pct_chg=10, tradestatus=1, is_st=0,
+                    is_zt=1, is_dt=0, touched_zt=0, lianban_count=1)
+
+    def snapshot():
+        with get_history_connection(api.history, read_only=True) as conn:
+            return [conn.execute(f"SELECT * FROM {table} ORDER BY ALL").fetchall()
+                    for table in ("daily_bars", "sync_checkpoint", "daily_bar_availability", "observation_batches")]
+
+    seed = [daily("20260108"), daily("20260109", "600002")]
+    response = [daily("20260112")]
+    if fault in {"price", "page"}:
+        response = [dict(daily("20260108"), high=10.5 if fault == "price" else 12)]
+    if fault == "middle":
+        response.insert(0, daily("20260108"))
+    if fault == "tail":
+        seed.append(daily("20260112"))
+        response = [dict(daily("20260108"), close=10)]
+    if fault in {"snapshot", "old_checkpoint"}:
+        # A later cached quote can mask a hole between the checkpoint and the window.
+        seed.append(daily("20260112"))
+        response = [daily("20260113")]
+        if fault == "old_checkpoint":
+            seed.append(daily("20260312"))
+            response = [daily("20260313")]
+    if fault in {"suspension", "weekend"}:
+        seed.append(dict(daily("20260109"), tradestatus=int(fault == "weekend"),
+                         lianban_count=2 if fault == "weekend" else 0, is_zt=int(fault == "weekend")))
+    upsert_daily_bars(pd.DataFrame(seed), db_path=api.history, checkpoints=[("600001", "20260108", 1)])
+    before = snapshot()
+    rows = pd.DataFrame(response).rename(columns={"turnover": "turn", "pct_chg": "pctChg", "is_st": "isST"})
+    rows["date"] = pd.to_datetime(rows.trade_date).dt.strftime("%Y-%m-%d")
+    rows["code"] = "sh.600001"
+    cursor = SimpleNamespace(error_code="0", data=[response[0]] if fault == "page" else [], per_page_count="1")
+    client = SimpleNamespace(query_history_k_data_plus=lambda *a, **k: cursor)
+    monkeypatch.setattr(engine, "baostock_session", lambda **kw: nullcontext(client))
+    monkeypatch.setattr(engine, "fetch_bs_table", lambda _: rows)
+    api.request("sync-launch", _stock_request(api))
+    job = finished(api)
+    if fault in {"suspension", "weekend"}:
+        assert job["status"] == "completed"
+        with get_history_connection(api.history, read_only=True) as conn:
+            result = conn.execute("SELECT lianban_count FROM daily_bars WHERE trade_date='20260112'").fetchone()
+            assert result == ((3,) if fault == "weekend" else (1,))
+    else:
+        assert job["status"] == "failed"
+        assert snapshot() == before
+        if fault in {"predecessor", "middle", "tail", "snapshot", "old_checkpoint"}:
+            assert job["steps"][0]["missing"] == ["20260109"]
+
+
+def test_stock_worker_conflicts_and_redacts_provider_errors(api, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    args = _stock_request(api)
+
+    def fail(code, *, db_path, expected_window):
+        started.set()
+        assert release.wait(8)
+        raise RuntimeError("private provider failure")
+
+    monkeypatch.setattr(sync, "sync_single_stock_recent_bars", fail)
+    job = api.request("sync-launch", args)["data"]["job"]
+    try:
+        assert started.wait(8)
+        for workspace in (api, Workspace(api.market, api.history, api.config)):
+            with pytest.raises(WorkspaceError) as busy:
+                workspace.request("sync-launch", args)
+            assert busy.value.code == "busy"
+    finally:
+        release.set()
+    result = finished(api)
+    assert result["id"] == job and result["status"] == "failed" and result["errors"]
+    assert "daily_write" not in result["steps"][0]
+    assert "private" not in json.dumps([result, api.request("sync-history", FILTER)])
+    assert not api.history.exists()
 
 
 def test_concurrency_and_failed_day(api, monkeypatch):
@@ -171,15 +379,20 @@ def test_restoring_summaries_without_quotes_is_work_not_a_skip():
     assert sync._job(vars(rec))["steps"][0]["skipped"]
 
 
-def test_partial_refresh_retains_market_receipt(api, monkeypatch):
+@pytest.mark.parametrize("fault", [ZeroDivisionError, SystemExit])
+def test_partial_refresh_retains_market_receipt(api, monkeypatch, fault):
     def recorded(dates, **kw):
         from src.sync_meter import active_http_meter
         assert kw["history_db_path"] == api.history
         active_http_meter().record(800, 0, False, False)
         return SimpleNamespace(synced_dates=dates, warnings=["private"])
 
+    def interrupted(**kwargs):
+        raise fault("private")
+
     monkeypatch.setattr("src.pipeline.sync_trade_dates", recorded)
-    monkeypatch.setattr("src.pipeline.refresh_trade_round_trips", lambda **kw: 1 / 0)
+
+    monkeypatch.setattr("src.pipeline.refresh_trade_round_trips", interrupted)
     api.request("sync-launch", dict(task="day", date="20261012", direct=True))
     current = finished(api)
     for j in (current, api.request("sync-history", FILTER)["data"][0]):

@@ -3,22 +3,13 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime
 import re
 import sqlite3
 
-from src.experience_workspace import require
+from src.position_fields import check_day
+from src.workspace_contract import require
 from src.storage.sqlite_market import effective_source_status
 from src.trade_execution_evidence import _execution
-
-
-def check_day(value):
-    require(isinstance(value, str) and re.fullmatch("[0-9]{8}", value))
-    try:
-        datetime.strptime(value, "%Y%m%d")
-    except ValueError:
-        require(False)
-    return value
 
 
 def _labels(conn, day):
