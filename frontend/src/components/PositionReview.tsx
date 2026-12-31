@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { PositionEvidence } from "./PositionEvidence";
 import { useEffect, useRef, useState } from "react";
 import { workspace } from "../api/workspace";
@@ -81,7 +82,7 @@ export function PositionReview({ date, exit, summary = false }: { date: string; 
   const [end, selectEnd] = useState(false);
   const chosen = end && exit ? exit : date;
   return <section className="panel position-review" aria-label="仓位与风险复盘">
-    <div className="panel-head"><h2>仓位与风险复盘</h2>
+    <div className="panel-head"><ChartTitle chart="position" />
       {exit && exit !== date && <select aria-label="复盘时点" value={end ? "exit" : "entry"} onChange={e => selectEnd(e.target.value === "exit")}>
         <option value="entry">入场日</option><option value="exit">退出日</option>
       </select>}

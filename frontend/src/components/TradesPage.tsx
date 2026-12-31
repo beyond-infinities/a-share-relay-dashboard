@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { workspace, failure } from "../api/workspace";
 import { usePageLeaveGuard } from "./MarketToolbar";
@@ -142,9 +143,9 @@ export default function TradesPage() {
           .map(([label,value])=><article key={label}><span>{label}</span><strong>{value}</strong></article>)}</section>
         <small>账面收益按已平仓回合计算，费用含持仓。{k.closed_count ? <>均幅 {num(k.avg_return_pct,"%")} · 平均盈利 {num(k.avg_win_pct,"%")} · 平均亏损 {num(k.avg_loss_pct,"%")}</> : "暂无已平仓回合。"}</small>
         {!!data.history.length && <div className="tool-pair">
-          <section className="panel"><div className="panel-head"><h2>已平仓盈亏</h2></div>
+          <section className="panel"><div className="panel-head"><ChartTitle chart="closed" /></div>
             <Chart label="累计盈亏" option={dual(data.history.map(r=>r.exit_date+" "+(r.name||r.code)),data.history.map(r=>r.net_pnl),data.history.map(r=>r.cumulative),["单笔净盈亏","累计盈亏"])} /></section>
-          <section className="panel"><div className="panel-head"><h2>盈亏归因</h2>
+          <section className="panel"><div className="panel-head"><ChartTitle chart="attribution" />
             <select aria-label="归因维度" value={dim} onChange={e=>setDim(e.target.value)}>{Object.entries(dims).map(([key,title])=>
               <option key={key} value={key}>{title}</option>)}</select></div>
             <Chart label="分组盈亏与胜率" option={dual(groups.map(g=>String(g[dim])),groups.map(g=>Number(g["总盈亏"])),groups.map(g=>Number(g["胜率"])),["总盈亏","胜率 (%)"])} />
@@ -152,7 +153,7 @@ export default function TradesPage() {
               <tbody>{groups.map(g=><tr key={String(g[dim])}>{[dim,"交易笔数","总盈亏","胜率","平均收益率","平均持有天数"].map(key=><td key={key}>{g[key]}</td>)}</tr>)}</tbody></table></div>
           </section>
         </div>}
-        <section className="panel"><div className="panel-head"><h2>逐笔交易回合</h2><small>点击股票核对本回合流水、结果与标签</small></div>
+        <section className="panel"><div className="panel-head"><ChartTitle chart="trips" /><small>点击股票核对本回合流水、结果与标签</small></div>
           <div className="table-wrap"><table className="tool-table"><thead><tr>{["股票","买入日","卖出日","买入股数","买均价","卖均价","账面净盈亏","账面收益率","持有天","概念标签","买入情绪","情绪分","量能比","行业排名","板型","盘后买点画像","盘后卖点画像","卖后3日最高","策略","失误"].map(t=><th key={t}>{t}</th>)}</tr></thead>
             <tbody>{data.trips.map(t=><tr key={t.id} aria-selected={t.id===trip.id}>
               <td><button onClick={()=>{if(t.id!==trip.id && canLeaveReview())select(t.id);}} disabled={busy}>{t.code} {t.name}</button></td>

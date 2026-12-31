@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { failure, workspace } from "../api/workspace";
 import "./HandbookPage.css";
@@ -62,7 +63,7 @@ export default function HandbookPage() {
     </aside>
     <section aria-label="守则条目">
       <div className="handbook-heading">
-        <h2>{category || "全部条目"} <small>{visible.length} 条 · 本机只读</small></h2>
+        <ChartTitle chart="rules" zoom={false}><small>{category || "全部条目"} · {visible.length} 条 · 本机只读</small></ChartTitle>
         <p>展开查看情境、例证和出处。第一个标签表示采纳状态，第二个表示证据情况。研究结论不会自动成为纪律。</p>
       </div>
       {book.pending.length > 0 && <div className="notice" role="status">

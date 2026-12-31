@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import type { HomeRelayPayload } from "../types";
 
 function format(value: string | number | null, suffix = "") {
@@ -15,8 +16,11 @@ export function MetricCards({ home: h }: { home: HomeRelayPayload["home"] }) {
     ["炸板率", format(h.zb_rate, "%"), "炸板 " + format(h.zb_count, " 家"), ""],
     ["情绪分", format(h.emotion_score), format(h.emotion_phase), "accent"],
   ];
-  return <section className="metrics" aria-label="行情摘要">{cards.map(([name, value, note, tone]) =>
+  return <section className="panel snapshot-panel">
+    <div className="panel-head"><ChartTitle chart="summary" /></div>
+    <div className="metrics">{cards.map(([name, value, note, tone]) =>
     <article key={name} className={name==="情绪分"?"sentiment":undefined}><span>{name}</span>
       <strong className={value === "待核" ? "unknown" : tone}>{value}</strong>
-      <small>{note}</small></article>)}</section>;
+      <small>{note}</small></article>)}</div>
+  </section>;
 }

@@ -1,3 +1,5 @@
+import { ChartTitle } from "./ChartTitle";
+import { chartLink, titles } from "./catalog";
 import { useEffect, useState } from "react";
 import { fetchRotation } from "../api/client";
 import { fixed } from "../format";
@@ -24,7 +26,7 @@ function Ranking({ groups }: { groups: RotationSet["groups"] }) {
     ],
   };
   return <section className="panel rank-panel">
-    <div className="panel-head"><h2>当日涨停排名</h2>
+    <div className="panel-head"><ChartTitle chart="ranking" />
       <div className="legend"><span style={{color:"#c63c42"}}>连板</span><span style={{color:"#b2660f"}}>首板</span></div>
     </div>
     <Chart label="涨停数量排名，最多十五组" option={option} />
@@ -34,7 +36,7 @@ function Ranking({ groups }: { groups: RotationSet["groups"] }) {
 function Heatmap({ view }: { view: RotationSet }) {
   const max = Math.max(1, ...view.heat.flatMap(row => row.values));
   return <section className="panel rotation-heat">
-    <div className="panel-head"><h2>涨停持续性</h2><small>近 {view.dates.length} 日 · 单位为家</small></div>
+    <div className="panel-head"><ChartTitle chart="continuity" /><small>近 {view.dates.length} 日 · 单位为家</small></div>
     {view.dates.length < 2 ? <div className="empty">至少需要两个有数据的日期才能对比。</div> :
       !view.heat.length ? <div className="empty">所示日期内各组涨停数均为零。</div> :
       <div className="table-wrap"><table aria-label="涨停持续性热力图">
@@ -57,6 +59,7 @@ function Rotation({ data, open }: { data: RotationPayload; open: OpenStock }) {
   const concept = mode === "concept";
   return <>
     <div className="rotation-mode">
+      <a className="accent" href={chartLink("radar", "waves")}>{titles.waves} →</a>
       <div className="switches" role="group" aria-label="统计口径">
         <button aria-pressed={concept} onClick={() => {switchMode("concept"); select("");}}>概念多标签</button>
         <button aria-pressed={!concept} onClick={() => {switchMode("industry"); select("");}}>所属行业</button>
@@ -68,7 +71,7 @@ function Rotation({ data, open }: { data: RotationPayload; open: OpenStock }) {
       <div className="rotation-grid"><Ranking groups={view.groups} /><Heatmap view={view} /></div>
       <section className="panel rotation-stocks">
         <div className="panel-head">
-          <h2>涨停明细</h2>
+          <ChartTitle chart="limits" />
           <select aria-label={concept ? "选择概念" : "选择行业"} value={group.name}
             onChange={e => select(e.target.value)}>
             {view.groups.map(g => <option key={g.name} value={g.name}>{g.name}（{g.count} 家）</option>)}

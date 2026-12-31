@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { fetchReview, refreshDraft, type Discussion, type Draft, type Question, type Review } from "../api/journal";
 
@@ -121,7 +122,7 @@ function DraftPanel({ date, draft, reload }: { date: string; draft: Draft; reloa
   }
 
   return <section className="panel">
-    <div className="panel-head"><h2>本地五段草稿 <span className="tag">独立草稿</span></h2>
+    <div className="panel-head"><ChartTitle chart="draft"><span className="tag">独立草稿</span></ChartTitle>
       <button disabled={busy || invalid} onClick={() => submit(false)}>生成 / 刷新本地五段草稿</button></div>
     <div className="journal-body">
       <p className="muted">仅手动生成，不覆盖原稿、讨论或笔记。{ready && "生成于 " + draft.generated_at}</p>
@@ -167,7 +168,7 @@ export default function JournalReview({ date }: { date: string }) {
   }, [date, nonce]);
   return <>
     <section className="panel">
-      <div className="panel-head"><h2>本地 AI 复盘报告 <span className="tag">只读</span></h2>
+      <div className="panel-head"><ChartTitle chart="report"><span className="tag">只读</span></ChartTitle>
         <div className="controls"><span className="muted">每 3 秒刷新</span>
           <button onClick={reload}>重新读取报告</button>
           {review?.report.status === "ready" && <button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>

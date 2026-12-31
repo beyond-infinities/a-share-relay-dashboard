@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import type { CycleObservation } from "../types";
 import { EvidenceRows } from "./CycleEvidence";
 import { CycleComparison } from "./CycleComparison";
@@ -13,8 +14,8 @@ export function CycleObservationPanel({ observation, linkToHistory }: { observat
     ["支持证据", market?.support], ["反证", market?.counter_evidence],
     ["未满足条件", market?.unmet], ["缺项", market?.missing],
   ] as const;
-  return <section className="panel" id="cycle">
-    <div className="panel-head"><h2>双层周期观察</h2>
+  return <section className="panel">
+    <div className="panel-head"><ChartTitle chart="cycle" />
       {observation.source === "daily_summary" && <small>依据盘后快照</small>}
       {observation.source === "hist_market_daily" && <small>历史重建</small>}
       {linkToHistory && <a className="accent cycle-link" href="#emotion">查看情绪走势 →</a>}</div>

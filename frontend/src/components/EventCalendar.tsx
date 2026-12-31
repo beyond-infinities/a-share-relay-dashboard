@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useRef, useState } from "react";
 import { workspace, failure } from "../api/workspace";
 import "./EventCalendar.css";
@@ -38,7 +39,7 @@ function OfficialEvents({book}:{book?:Book}){
     finally{request.current=null;if(!ctrl.signal.aborted)work(false);}
   }
   return <section className="panel cal-pane">
-    <div className="panel-head"><h2>美联储 · 官方信息</h2>
+    <div className="panel-head"><ChartTitle chart="fed" />
       <button type="button" className="primary" disabled={busy} onClick={refresh}>{busy?"读取中…":"读取官方日程与公告"}</button></div>
     <p>只在点击时联网。读取 FOMC 会议日历及货币政策新闻稿，关注词和持仓留在本机。离开本页后需重新读取。</p>
     {error && <p role="alert">官方信息待核，请稍后手动读取。</p>}
@@ -113,7 +114,7 @@ export default function EventCalendar(){
   const due=book?.events.filter(v=>v.day>=book.today && distance(book.today,v.day)<=book.days) || [];
   return <div className="calendar-grid">
     <section className="panel cal-pane">
-      <div className="panel-head"><h2>本机日历</h2><small>{book?.today} · 北京日期</small></div>
+      <div className="panel-head"><ChartTitle chart="calendar" /><small>{book?.today} · 北京日期</small></div>
       {error && <p role="alert">{error} <button disabled={busy} onClick={()=>{set(undefined);read(n=>n+1);}}>重读本机记录</button></p>}
       {message && <p role="status">{message}</p>}
       {!book && !error && <p>读取本机日历中…</p>}

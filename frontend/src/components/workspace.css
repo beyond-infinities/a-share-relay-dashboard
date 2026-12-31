@@ -1,20 +1,3 @@
-.workspace-nav, .nav-group { display: flex; align-items: center; gap: 6px; }
-.workspace-nav { margin-left: auto; }
-.nav-group + .nav-group { border-left: 1px solid #45627e; margin-left: 12px; padding-left: 17px; }
-.workspace-nav a { padding: 0 12px; font-size: 13px; line-height: 32px; border: 0; border-radius: 6px; color: #d9e7f9; }
-.workspace-nav a:is(:hover,[aria-current=page],:focus-visible) { background: #28507e; color: white; }
-.tool-menu { display: none; margin-left: auto; background: #213b5a; color: white; border: 1px solid #426384; }
-@media(max-width: 1080px) {
-  .workspace-nav { display: none; }
-  .tool-menu { display: block; max-width: 46%; }
-  header .bar { height: auto; padding: 10px 0; gap: 6px; }
-  header .brand { font-size: 16px; gap: 7px; white-space: nowrap; }
-}
-@media(max-width: 350px) {
-  header .brand { font-size: 14px; }
-  header .brand svg { width: 23px; }
-  .tool-menu { padding-inline: 4px; font-size: 12px; }
-}
 .correction { border-top: 1px solid var(--line); color: #435873; }
 .correction > summary { color: var(--blue); font-size: 13px; padding: 10px 18px; list-style: revert; }
 .correction[open] { background: #f7faff; }

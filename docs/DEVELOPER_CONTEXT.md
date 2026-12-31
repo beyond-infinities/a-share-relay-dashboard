@@ -128,6 +128,7 @@ See [current directions](ROADMAP.md). The following entries describe the version
 
 | Version | Date | Summary of Changes | Files Modified |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-31 | 左侧三级目录统一 13 个看板，复用图表定义，支持旧书签、窄屏抽屉与异步定位。 | [目录契约](DATA_CONTRACTS.md#board-directory)、`PageFrame.tsx`、`catalog.ts`、`ChartTitle.tsx` |
 | `v1.16.0-dev` | 2026-12-30 | 每日盘中保护与历史区间补缺，双库预留内复核，限定派生写入范围。增加空白概念日维护入口。 | [同步契约](DATA_CONTRACTS.md#range-backfill)、`src/history_backfill.py`、`HistoryBackfill.tsx` |
 | `v1.0.0` | 2026-12-01 | Initial release: AKShare fetcher with retry & proxy bypass, SQLite persistence (`data/market.db`), 4-tier relay promotion funnel, board-shape tagging, 5-factor emotion scoring, 4-tab Streamlit UI, user & developer docs. | `app.py`, `src/*.py`, `tests/*.py`, `docs/*.md`, `README.md`, `run.bat` |
 | `v1.0.1` | 2026-12-01 | **UI Layout Fix**: Extracted shared `apply_chart_layout()` helper in `app.py` to separate chart titles (`y=0.97`, `yanchor="top"`) from horizontal legends (`y=1.02`, `yanchor="bottom"`) with `t=72` top margin, eliminating title/legend overlap across all Plotly charts without altering other components. | `app.py`, `docs/DEVELOPER_CONTEXT.md` |

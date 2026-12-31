@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import {useEffect, useState} from "react";
 import {failure, workspace} from "../api/workspace";
 import Chart from "./Chart";
@@ -28,7 +29,7 @@ export default function SettingsPage(){
   const pages=(data?.pages??[]).slice().reverse();
   return <div className="tools">
     <section className="panel">
-      <div className="panel-head"><h2>本地使用频次</h2><div className="tool-row">
+      <div className="panel-head"><ChartTitle chart="usage" /><div className="tool-row">
         <select aria-label="统计窗口" value={days} disabled={pending} onChange={e=>setDays(+e.target.value)}>
           {[7,14,30,90].map(n=><option key={n} value={n}>最近 {n} 天</option>)}</select>
         <button onClick={()=>refresh(n=>n+1)} disabled={pending}>刷新</button></div></div>
@@ -59,7 +60,7 @@ export default function SettingsPage(){
           <button disabled={pending} onClick={clear}>清空全部使用频次</button></div>
       </div>}
     </section>
-    {data&&<section className="panel"><div className="panel-head"><h2>本机配置</h2></div>
+    {data&&<section className="panel"><div className="panel-head"><ChartTitle chart="configs" /></div>
       <div className="tool-body tool-fields">
         <Connection initial={data.direct}/>
         <div>默认网络 · {data.direct?"直连":"系统代理"}</div>

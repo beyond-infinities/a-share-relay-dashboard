@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { fetchShortFeedback, type Feedback, type Group } from "../api/shortFeedback";
 import "./shortFeedback.css";
@@ -40,7 +41,7 @@ export function ShortFeedback({ date }: { date: string }) {
   }, [date, attempt]);
   const data = result?.trade_date === date ? result : undefined;
   return <section className="panel short-feedback" aria-label="接力盈亏反馈">
-    <div className="panel-head"><h2>接力盈亏与容错</h2>
+    <div className="panel-head"><ChartTitle chart="profit" />
       <small>{data?.previous_date ?? "前日待核"} → {date} · 历史日线</small></div>
     {error ? <p role="alert">反馈暂不可读 <button onClick={() => retry(n => n + 1)}>重试</button></p> :
       !data ? <p role="status">正在核对前一交易日样本…</p> : !data.previous_date ?

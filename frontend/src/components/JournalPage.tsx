@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { fetchJournal, Rejected, saveNote, type Journal } from "../api/journal";
 import JournalReview, { CopyText } from "./JournalReview";
@@ -93,15 +94,14 @@ export default function JournalPage({ date, edit, setEdits }: Props) {
   }
 
   return <div className="journal">
-    <PositionReview date={date} />
     <div className="journal-grid">
       <section className="panel">
-        <div className="panel-head"><h2>系统盘后简报</h2>
+        <div className="panel-head"><ChartTitle chart="brief" />
           {data.brief && <CopyText label="复制简报" text={data.brief} />}</div>
         <Brief text={data.brief} />
       </section>
       <section className="panel note-panel">
-        <div className="panel-head"><h2><label htmlFor="personal-note">复盘笔记与明日预案</label></h2>
+        <div className="panel-head"><ChartTitle chart="notes" htmlFor="personal-note" />
           <span className="muted">仅保存在本机</span></div>
         <div className="journal-body note-editor">
           {conflict && <div className="journal-conflict" role="alert">
@@ -121,7 +121,8 @@ export default function JournalPage({ date, edit, setEdits }: Props) {
         </div>
       </section>
     </div>
-    <PlanPanel date={date} />
     <JournalReview date={date} />
+    <PlanPanel date={date} />
+    <PositionReview date={date} />
   </div>;
 }

@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useState } from "react";
 import type { AnomalySpaceRow, Board, OpenStock } from "../types";
 import { DeviationSpaceChart } from "./DeviationSpaceChart";
@@ -49,7 +50,7 @@ export function AnomalyPanel({ rows, open }: { rows: AnomalySpaceRow[]; open: Op
   const [selected, select] = useState("");
   const row = rows.find(item => item.code === selected) ?? rows[0];
   return <section className="panel" id="space">
-    <div className="panel-head"><h2>异动空间测算</h2><span className="muted">未来 5 个交易日 · 情景模拟</span></div>
+    <div className="panel-head"><ChartTitle chart="space" /><span className="muted">未来 5 个交易日 · 情景模拟</span></div>
     {row ? <>
       <div className="scenario-layout">
         <div className="symbols">

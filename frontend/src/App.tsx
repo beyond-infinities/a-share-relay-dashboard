@@ -1,19 +1,22 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { initial, useMarketSnapshot } from "./components/useMarketSnapshot";
-import { MarketToolbar, useUnsavedWarning } from "./components/MarketToolbar";
+import { MarketToolbar, MarketNotices, useUnsavedWarning } from "./components/MarketToolbar";
 import type { NoteEdits } from "./components/JournalPage";
 import { AnomalyPanel } from "./components/AnomalyPanel";
 import { CycleObservationPanel } from "./components/CycleObservationPanel";
 import { PositionReview } from "./components/PositionReview";
 import { MetricCards } from "./components/MetricCards";
 import { RelayLadderTable } from "./components/RelayLadderTable";
-import { RelayFeedback } from "./components/RelayFeedback";
+import { PromotionPanel, RiskPanel } from "./components/RelayFeedback";
 import { RelayComparison } from "./components/RelayComparison";
 import { StockChartDialog } from "./components/StockChartDialog";
 import { ThemePanel } from "./components/ThemePanel";
 import type { Filters, Stock } from "./types";
 import { workspace } from "./api/workspace";
-import { selectedTool, WorkspaceNav } from "./components/WorkspaceNav";
+import { selectedTool } from "./components/WorkspaceNav";
+import { PageFrame } from "./components/PageFrame";
+import { BoardCharts, ChartTitle } from "./components/ChartTitle";
+import { routeFor, usagePage } from "./components/catalog";
 import "./styles.css";
 import "./components/workspace.css";
 
@@ -23,8 +26,6 @@ const RadarPage = lazy(() => import("./components/RadarPage"));
 const AnomalyScanPage = lazy(() => import("./components/AnomalyScanPage"));
 const JournalPage = lazy(() => import("./components/JournalPage"));
 const Correction = lazy(() => import("./components/Correction"));
-const pages = { "#emotion": "情绪周期", "#rotation": "题材轮动", "#radar": "主线龙头雷达",
-  "#anomaly": "严重异动扫描", "#journal": "简报与笔记" };
 const currentAnchor = () => window.location.hash || "#overview";
 const canNavigate = () => window.dispatchEvent(new Event("relay-before-navigate",{cancelable:true}));
 const shapes = ["一字板", "T字板", "早盘秒板", "烂板回封", "分歧回封", "尾盘偷袭", "换手封板"];
@@ -33,41 +34,39 @@ export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [anchor, setAnchor] = useState(currentAnchor);
   const [edits, setEdits] = useState<NoteEdits>({});
-  const journal = anchor === "#journal";
-  const tool = selectedTool(anchor);
+  const [lookup, showLookup] = useState(false);
   const [receipt,report] = useState("");
-  const emotion = anchor === "#emotion", rotation = anchor === "#rotation";
-  const radar = anchor === "#radar";
-  const scan = anchor === "#anomaly";
-  const page = Object.prototype.hasOwnProperty.call(pages, anchor) ? anchor as keyof typeof pages : "home";
-
+  const route = routeFor(anchor);
+  const page = route.board;
+  const tool = selectedTool("#" + page);
+  const journal = page === "journal", emotion = page === "emotion";
+  const rotation = page === "rotation", radar = page === "radar", scan = page === "anomaly";
+  const overview = page === "overview";
   const { query, date, payload, error, reload } = useMarketSnapshot(
-    tool ? "off" : page === "home" || emotion ? "full" : "compact");
+    tool ? "off" : overview || emotion ? "full" : "compact");
   const pending = Object.keys(edits).filter(day => edits[day]);
   useUnsavedWarning(pending.length > 0);
 
   useEffect(() => {
     function navigate() {
       const next = currentAnchor();
-      const staysHome = !tool && page === "home" && !selectedTool(next)
-        && !Object.prototype.hasOwnProperty.call(pages, next);
-      if (next !== anchor && !staysHome && !canNavigate()) {
+      const switching = routeFor(next).board !== page;
+      if (switching && !canNavigate()) {
         window.history.replaceState(window.history.state,"",anchor);
         return;
       }
-      openStock(null);
-      report("");
-      if (next !== anchor && next !== "#handbook" && next !== "#events") void workspace("usage-view", {page:next.slice(1)}).catch(()=>{});
+      if (switching) {
+        openStock(null);
+        showLookup(false);
+        report("");
+      }
+      const usage = usagePage(anchor, next);
+      if (usage) void workspace("usage-view", {page: usage}).catch(()=>{});
       setAnchor(next);
     }
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
-  }, [anchor, page, tool]);
-
-  useEffect(() => {
-    if (page !== "home" || tool || anchor === "#overview") window.scrollTo(0, 0);
-    else if (payload) document.getElementById(anchor.slice(1))?.scrollIntoView();
-  }, [page, anchor, payload?.trade_date, tool]);
+  }, [anchor, page]);
 
   function load(next: typeof initial, savedMessage="") {
     if (!savedMessage && !canNavigate()) return false;
@@ -79,48 +78,25 @@ export default function App() {
   const ready = payload?.status === "ready";
   const filtering = query.concept || query.industry || query.board_shape || query.min_lianban !== 2;
   const change = (values: Partial<Filters>) => load({ ...query, date, ...values });
-  return <>
-    <header><div className="bar">
-      <a className="brand" href="#overview">
-        <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="#3275ec"/>
-          <path d="M8 16v9m8-17v16m8-20v15" stroke="white" strokeWidth="1.5"/>
-          <path d="M8 18v5m8-11v8m8-13v9" stroke="white" strokeWidth="4"/>
-        </svg>A股短线复盘台
-      </a>
-      <WorkspaceNav anchor={anchor}/>
-    </div><div className="market-strip">
-      <nav aria-label="复盘导航" className="market-nav">
-        <a href="#overview" aria-current={anchor === "#overview" ? "page" : undefined}>行情总览</a>
-        <a href="#ladder" aria-current={anchor === "#ladder" ? "page" : undefined}>连板梯队</a>
-        <a href="#feedback" aria-current={anchor === "#feedback" ? "page" : undefined}>接力反馈</a>
-        <a href="#rotation" aria-current={rotation ? "page" : undefined}>题材轮动</a>
-        <a href="#radar" aria-current={radar ? "page" : undefined}>龙头雷达</a>
-        <a href="#anomaly" aria-current={scan ? "page" : undefined}>异动扫描</a>
-        <a href="#space" aria-current={anchor === "#space" ? "page" : undefined}>异动空间</a>
-        <a href="#emotion" aria-current={emotion ? "page" : undefined}>情绪周期</a>
-        <a href="#journal" aria-current={journal ? "page" : undefined}>简报与笔记</a></nav>
-
-    </div></header>
-    <main id="overview">
-      {tool ? <>
-        <div className="toolbar"><h1>{tool.title}</h1><a className="accent" href="#overview">返回盘后总览</a></div>
-        <Suspense fallback={<div className="notice">正在载入…</div>}><tool.Page selected={date} /></Suspense>
-      </> : <>
-      <MarketToolbar title={page === "home" ? "盘后总览" : pages[page]} date={date}
-        snapshot={payload} open={openStock} select={value => load({ ...query, date: value })} pending={pending}/>
+  const summary = ready && <MetricCards home={payload.home} />;
+  const market = {date, snapshot: payload, lookup, select: (value: string) => load({ ...query, date: value })};
+  return <PageFrame route={route} anchor={anchor} date={date} toolbar={!tool &&
+    <MarketToolbar {...market} showLookup={showLookup} />}>
+    {tool ? <Suspense fallback={<div className="notice">正在载入…</div>}>
+      <tool.Page selected={date} />
+    </Suspense> : <>
+      <MarketNotices {...market} open={openStock} pending={pending} />
       {error && <div role="alert" className="notice">{error}<button onClick={() => load({ ...query, date })}>重试</button></div>}
       {!payload && !error && <div role="status" className="notice">正在读取行情快照…</div>}
       {payload?.status === "missing" && <div className="notice">{(radar || scan) && date
         ? "所选日期缺少盘后快照，" + (radar ? "雷达单独查询截至该日的波段存档。" : "异动扫描仅使用本地可核行情。")
         : "所选日期没有可核实的盘后快照，请切换交易日。"} <a className="accent" href="#sync">查看数据覆盖</a></div>}
-      {ready && <MetricCards home={payload.home} />}
       {journal && ready && date && date === (query.date || date) &&
         <Suspense fallback={<div className="notice">载入简报与笔记…</div>}>
           <JournalPage key={date} date={date} edit={edits[date]} setEdits={setEdits} />
         </Suspense>}
       {emotion && date && (payload || error) && <Suspense fallback={<div className="notice">载入情绪周期…</div>}>
-        <EmotionPage key={date} date={date} cycle={ready && "relay" in payload ? payload.cycle_observation : undefined} />
+        <EmotionPage key={date} summary={summary} date={date} cycle={ready && "relay" in payload ? payload.cycle_observation : undefined} />
       </Suspense>}
       {rotation && ready && <Suspense fallback={<div className="notice">载入题材轮动…</div>}>
         <RotationPage key={date} date={date} open={openStock} />
@@ -131,12 +107,15 @@ export default function App() {
       {scan && date && (payload || error) && <Suspense fallback={<div className="notice">载入异动扫描…</div>}>
         <AnomalyScanPage key={date} date={date} />
       </Suspense>}
-      {page === "home" && ready && "relay" in payload && <>
+      {overview && ready && "relay" in payload && <>
         {receipt && <div className="notice" role="status">{receipt}</div>}
-        <div className="primary-grid">
-          <section className="panel" id="ladder">
+        <BoardCharts board="overview" slots={{
+          summary,
+          promotion: <PromotionPanel payload={payload} open={openStock} />,
+          themes: <ThemePanel rows={payload.theme_observation.rows} />,
+          ladder: <section className="panel" id="ladder">
             <div className="panel-head">
-              <h2>连板梯队 <span className="tag">{payload.relay.ladder.length} 只</span></h2>
+              <ChartTitle chart="ladder"><span className="tag">{payload.relay.ladder.length} 只</span></ChartTitle>
               <div className="controls">
                 <select aria-label="最低连板" value={query.min_lianban} onChange={e => change({ min_lianban: +e.target.value, show_first_board: +e.target.value > 1 && query.show_first_board })}>
                   {[1,2,3,4,5].map(n => <option key={n} value={n}>{n} 板及以上</option>)}
@@ -169,22 +148,20 @@ export default function App() {
                 load({...query,date},message);
               }}/>
             </Suspense>
-          </section>
-          <ThemePanel rows={payload.theme_observation.rows} />
-        </div>
-        <RelayComparison key={date} date={date} />
-        <RelayFeedback payload={payload} open={openStock} />
-        <AnomalyPanel rows={payload.anomaly_space.rows} open={openStock} />
-        <CycleObservationPanel observation={payload.cycle_observation} linkToHistory />
-        <PositionReview date={date} summary />
+          </section>,
+          comparison: <RelayComparison key={date} date={date} />,
+          risk: <RiskPanel payload={payload} open={openStock} />,
+          space: <AnomalyPanel rows={payload.anomaly_space.rows} open={openStock} />,
+          cycle: <CycleObservationPanel observation={payload.cycle_observation} linkToHistory />,
+          position: <PositionReview date={date} summary />,
+        }} />
       </>}
       {date && stock && <StockChartDialog stock={stock} date={date} onClose={() => openStock(null)}
-        anomaly={ready && page === "home" && "relay" in payload ? payload.anomaly_space.rows.find(row => row.code === stock.code) : undefined} />}
-      <footer>本地行情快照 · {page !== "home" ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
+        anomaly={ready && overview && "relay" in payload ? payload.anomaly_space.rows.find(row => row.code === stock.code) : undefined} />}
+      <footer>本地行情快照 · {!overview ? <a className="accent" href="#overview">返回盘后总览</a> : "梯队筛选仅作用于连板和首板列表"}
         {ready && <a className="accent" target="_blank" rel="noopener noreferrer"
           href={`/?classic=1&trade-date=${date}`}>　兼容页 ↗</a>}
       </footer>
-      </>}
-    </main>
-  </>;
+    </>}
+  </PageFrame>;
 }

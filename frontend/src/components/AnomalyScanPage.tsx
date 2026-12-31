@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { fetchAnomalyScan } from "../api/client";
 import { fixed } from "../format";
@@ -86,7 +87,7 @@ function Results({ data, onlyPool }: { data: ScanPayload; onlyPool: boolean }) {
   }
   return <>
     <section className="panel scan-table">
-      <div className="panel-head"><h2>异动候选 <span className="tag">{rows.length} 只</span></h2>
+      <div className="panel-head"><ChartTitle chart="candidates"><span className="tag">{rows.length} 只</span></ChartTitle>
         <small>按实际数据日测算 · 比值 / 剩余空间 · 点股名看日 K</small></div>
       <div className="table-wrap"><table aria-label="异动候选">
         <thead><tr>{["股票", "状态 / 数据日", "前复权价", "10 日偏离", "30 日偏离",
@@ -106,7 +107,7 @@ function Results({ data, onlyPool }: { data: ScanPayload; onlyPool: boolean }) {
       </table></div>
     </section>
     <section className="panel scan-curve">
-      <div className="panel-head"><h2>五日空间测算</h2>
+      <div className="panel-head"><ChartTitle chart="forecast" />
         <select aria-label="选择监控标的" value={current.code} onChange={e => select(e.target.value)}>
           {rows.map(r => <option key={r.code} value={r.code}>{r.code} {r.name} · ¥{fixed(r.close)}</option>)}
         </select>
@@ -142,7 +143,7 @@ export default function AnomalyScanPage({ date }: { date: string }) {
   return <>
     <section className="panel scan-filter">
       <div className="panel-head">
-        <h2>全市场扫描</h2>
+        <ChartTitle chart="scan" />
         <form onSubmit={event => {
           event.preventDefault();
           const fields = new FormData(event.currentTarget);

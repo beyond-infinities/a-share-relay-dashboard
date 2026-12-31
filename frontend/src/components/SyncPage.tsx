@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import {useEffect, useState} from "react";
 import {backfillMessages,failure,workspace} from "../api/workspace";
 import HistoryBackfill, {type SyncClock} from "./HistoryBackfill";
@@ -93,7 +94,7 @@ function History({info,revision}:{info?:Info;revision:number}){
       .catch(e=>{if(!c.signal.aborted)fail(failure(e))});
     return ()=>c.abort();
   },[revision,filters]);
-  return <section className="panel"><div className="panel-head"><h2>任务历史</h2><div className="tool-row">
+  return <section className="panel"><div className="panel-head"><ChartTitle chart="tasks" /><div className="tool-row">
     <select aria-label="任务类型" value={filters.kind} onChange={e=>set({...filters,kind:e.target.value})}>
       <option value="">全部类型</option>{Object.entries(info?.kinds||{}).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>
     <select aria-label="执行状态" value={filters.status} onChange={e=>set({...filters,status:e.target.value})}>
@@ -187,7 +188,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
   const dailyBlocked=task==="daily"&&info?.clock?.daily_ready===false;
   return <div className="tools">
     <section className="panel">
-      <div className="panel-head"><h2>任务状态</h2>
+      <div className="panel-head"><ChartTitle chart="status" />
         <button onClick={()=>{fail("");refresh(x=>x+1)}}>刷新状态</button></div>
       {[error,pollError,infoError].map((text,i)=>text&&<div key={i} className="notice" role="alert">{text}</div>)}
       {message&&<div className="notice" role="status">{message}</div>}
@@ -202,10 +203,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
       </div>
     </section>
     {info&&!infoError&&m&&o&&<>
-      {info.clock&&<HistoryBackfill invalidate={[info.clock.today,info.clock.upper,revision,latest?.id,done].join("-")}
-        clock={info.clock} through={[String(m.eod_max_date),String(m.daily_bars_max_date)]}
-        direct={info.direct} locked={locked} submit={range=>void submit("backfill",range)}/>}
-      <section className="panel"><div className="panel-head"><h2>数据覆盖</h2><span>本机双库</span></div>
+      <section className="panel"><div className="panel-head"><ChartTitle chart="coverage" /><span>本机双库</span></div>
         <div className="tool-body"><div className="tool-chips">
           {Object.entries({eod_days:"盘后天数",eod_max_date:"最新盘后",daily_bars_bulk_days:"批量日线天数",
             daily_bars_max_date:"最新日线",rebuilt_emotion_days:"情绪天数",rebuilt_emotion_max_date:"最新情绪",f10_stocks:"F10 个股",
@@ -223,8 +221,11 @@ export default function SyncPage({selected=""}:{selected?:string}){
             <button disabled={locked} onClick={()=>submit(p.key)}>启动 · 约 {p.eta}</button>
           </div>)}</div></details>
       </section>
+      {info.clock&&<HistoryBackfill invalidate={[info.clock.today,info.clock.upper,revision,latest?.id,done].join("-")}
+        clock={info.clock} through={[String(m.eod_max_date),String(m.daily_bars_max_date)]}
+        direct={info.direct} locked={locked} submit={range=>void submit("backfill",range)}/>}
       <div className="tool-pair">
-        <section className="panel"><div className="panel-head"><h2>统一同步</h2></div>
+        <section className="panel"><div className="panel-head"><ChartTitle chart="unified" /></div>
           <form className="tool-body" onSubmit={e=>{e.preventDefault();if(!dailyBlocked)void submit(task)}}>
             <label>同步方案<select value={task} onChange={e=>{choose(e.target.value);edit(info.presets[e.target.value]||o)}}>
               {["daily","evening","deep","custom"].map(k=><option value={k} key={k}>{info.labels[k]}</option>)}</select></label>
@@ -247,7 +248,7 @@ export default function SyncPage({selected=""}:{selected?:string}){
             <button className="primary" disabled={locked||dailyBlocked||!(o.sync_eod||o.history_mode!=="none"||o.sync_concepts||o.rebuild_waves||o.refresh_trades)}>启动同步</button>
           </form>
         </section>
-        <section className="panel"><div className="panel-head"><h2>独立维护</h2></div>
+        <section className="panel"><div className="panel-head"><ChartTitle chart="maintenance" /></div>
           <div className="tool-body">
             <div className="tool-row">
               {["waves","full"].map(k=><button key={k} disabled={locked||!m.active_concepts} onClick={()=>submit(k)}>{info.labels[k]}</button>)}

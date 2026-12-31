@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { assumptions, observations, loadPlans, savePlan } from "../api/plans";
 import type { Book, Entry, Fields, Plans } from "../api/plans";
@@ -93,7 +94,7 @@ export default function PlanPanel({ date }: { date: string }) {
       (source !== previous?.date || !previous.items.some(item => item.id === id));
   });
   return <section className="panel plans">
-    <div className="panel-head"><h2>次日预案与核对</h2><button onClick={() => { report(""); reload(v => v + 1); }}>重读预案</button></div>
+    <div className="panel-head"><ChartTitle chart="plan" /><button onClick={() => { report(""); reload(v => v + 1); }}>重读预案</button></div>
     <div className="journal-body">
       {message && !plans && <p role="alert">{message}</p>}
       {saved > 0 && plans && <p role="status">本页已保存 {saved} 次，已读回最新记录。</p>}

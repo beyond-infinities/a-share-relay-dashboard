@@ -1,3 +1,4 @@
+import { BoardCharts, ChartTitle } from "./ChartTitle";
 import { RelayComparison } from "./RelayComparison";
 import { ShortFeedback } from "./ShortFeedback";
 import { useEffect, useState } from "react";
@@ -14,7 +15,7 @@ const tone = (value: number | null) => !value ? "" : value > 0 ? "up" : "down";
 function BreadthPanel({ day }: { day: MarketBreadth }) {
   const counts = day.rebuilt_counts;
   return <section className="panel breadth-panel">
-    <div className="panel-head"><h2>市场广度与涨幅分布</h2><span className="tag">{dayLabel(day.trade_date)}</span></div>
+    <div className="panel-head"><ChartTitle chart="breadth" /><span className="tag">{dayLabel(day.trade_date)}</span></div>
     {day.status === "unavailable" ? <div className="empty">本地日线暂不可读</div> :
       day.status === "missing" ? <div className="empty">{counts && "仅有重建汇总，"}缺少所选日的日线明细。</div> : <>
         <p className="hint">日线 {day.row_count} 条 · 排除交易状态非 1 的记录 {day.excluded_status_count} 条、涨跌幅无效 {day.invalid_pct_count} 条</p>
@@ -39,7 +40,7 @@ function BreadthPanel({ day }: { day: MarketBreadth }) {
 
 function DailyTable({ rows, date }: { rows: EmotionDay[]; date: string }) {
   return <section className="panel emotion-table">
-    <div className="panel-head"><h2>历史日度对比</h2><small>按日期倒序</small></div>
+    <div className="panel-head"><ChartTitle chart="history" /><small>按日期倒序</small></div>
     <div className="table-wrap"><table>
       <thead><tr>{["日期", "情绪分", "评分阶段", "最高板", "涨停", "连板", "跌停", "炸板率",
         "昨连板均幅", "昨连板样本", "1 进 2", "2 进 3", "上证涨幅"].map(title => <th key={title}>{title}</th>)}</tr></thead>
@@ -62,23 +63,24 @@ function History({ history, date }: { history: EmotionPayload["history"]; date: 
   if (!rows.length) return <div className="panel empty">{status === "unavailable" ?
     "盘后汇总暂不可读" : "暂无可展示的情绪历史汇总"}</div>;
   return <>
-    <div className="history-heading">
-      <h2>历史趋势 <span className="tag">最近入库 {rows.length} 日</span></h2>
-      <span>{dayLabel(rows[0].trade_date)} 至 {dayLabel(rows[rows.length - 1].trade_date)}</span>
-      {!rows.some(row => row.trade_date === date) && <span className="amber">所选日未包含在这段历史中</span>}
+    <div data-zoom-panel className="trend-panel">
+      <div className="history-heading">
+        <ChartTitle chart="trend"><span className="tag">最近入库 {rows.length} 日</span></ChartTitle>
+        <span>{dayLabel(rows[0].trade_date)} 至 {dayLabel(rows[rows.length - 1].trade_date)}</span>
+        {!rows.some(row => row.trade_date === date) && <span className="amber">所选日未包含在这段历史中</span>}
+      </div>
+      <TrendCharts rows={rows} />
     </div>
-    <TrendCharts rows={rows} />
     <details className="panel score-guide"><summary>情绪评分公式与阶段</summary>
       <p>空间高度占 25%（8 板满分），昨连板溢价占 25%（−4% 至 +6%），涨跌停净广度占 20%（涨停数减去 1.5 倍跌停数），
         接力晋级率占 15%（60% 满分），封板稳定性占 15%（炸板率越高，得分越低）。</p>
       <p>低于 22 分为冰点期，从 22、40、60、78 分起依次为弱修复 / 试错期、震荡分歧期、主升发酵期、高潮过热期。
         评分阶段沿用盘后汇总，双层周期观察单独核对持续性和反证。</p>
     </details>
-    <DailyTable rows={rows} date={date} />
   </>;
 }
 
-export default function EmotionPage({ date, cycle }: { date: string; cycle?: CycleObservation }) {
+export default function EmotionPage({ date, cycle, summary }: { summary: React.ReactNode; date: string; cycle?: CycleObservation }) {
   const [data, setData] = useState<EmotionPayload>();
   const [error, setError] = useState("");
   const [attempt, retry] = useState(0);
@@ -96,15 +98,15 @@ export default function EmotionPage({ date, cycle }: { date: string; cycle?: Cyc
   }, [date, attempt]);
 
   const selected = data?.trade_date === date ? data : undefined;
-  return <>
-    <div className="emotion-day">
-      {selected ? <BreadthPanel day={selected.breadth} /> :
-        error ? <div className="panel notice" role="alert">{error}<button onClick={() => retry(n => n + 1)}>重试</button></div> :
-        <div className="panel notice" role="status">正在读取市场广度和情绪趋势…</div>}
-      {cycle && <CycleObservationPanel observation={cycle} />}
-    </div>
-    <RelayComparison key={date} date={date} />
-    <ShortFeedback date={date} />
-    {selected && <History history={selected.history} date={date} />}
-  </>;
+  return <BoardCharts board="emotion" slots={{
+    summary,
+    trend: selected && <History history={selected.history} date={date} />,
+    breadth: selected ? <BreadthPanel day={selected.breadth} /> :
+      error ? <div className="panel notice" role="alert">{error}<button onClick={() => retry(n => n + 1)}>重试</button></div> :
+      <div className="panel notice" role="status">正在读取市场广度和情绪趋势…</div>,
+    cycle: cycle && <CycleObservationPanel observation={cycle} />,
+    comparison: <RelayComparison key={date} date={date} />,
+    profit: <ShortFeedback date={date} />,
+    history: selected && selected.history.rows.length > 0 && <DailyTable rows={selected.history.rows} date={date} />,
+  }} />;
 }

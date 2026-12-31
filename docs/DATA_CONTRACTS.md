@@ -674,7 +674,8 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 - **后台任务通知**由同一个 `SyncJobManager` 的所有页面共享。`poll_notification() -> tuple[SyncJobSnapshot | None, bool]` 优先返回运行中进度，否则返回本实例最近一次尚未确认的完成或失败快照，无待处理项时返回 `(None, False)`。锁内仅首次取得该终态的调用返回 `True`，用于一次性 Toast。新任务结束会替换旧通知。`acknowledge_notification(job_id: str) -> None` 只确认匹配的任务，重复或过期确认无效。通知不写库，重启恢复的日志仅供 `get_history()` 和 `get_latest_snapshot()` 查询。
 - **页面就绪提示**由 `app.main()` 在连板、简报、情绪、异动、题材轮动、龙头及策略页通过 `bind_render_readiness_report()` 共享本次渲染的报告。`render_readiness_banner()` 只在有缺项时展示，补齐操作由用户主动提交。连板与简报空库快捷操作分别补近 15 个和 1 个交易日的盘后数据，均关闭交割单归因。同步中心提供分档向导，K 线弹窗独立检查缺口。
 - **盘后同步与交割单归因**：直接调用 `src/sync.py` 的 `sync_latest_n_days` 或 `sync_trade_dates` 时，关键字参数 `refresh_trades=True` 保留成功写入快照后刷新归因的默认行为。统一流水线在第 1 阶段传入 `False`，仅第 5 阶段按 `PipelineOptions.refresh_trades` 使用任务指定的双库刷新一次。关闭时不触发归因，盘后阶段仍尝试更新监管基准指数与候选股前复权缓存。
-- **导航**　`frontend/src/App.tsx` 按页面加载数据，工作区读写清单由 `src/experience_workspace.py` 和 `tests/test_workspace_boundary.py` 核对。
+- <a id="board-directory"></a> **页面框架与目录**　`frontend/src/components/catalog.ts` 的 `groups`、`boards`、`titles` 分别定义功能块、看板及图表。看板标识全局唯一，图表标识在本看板内唯一，可跨看板复用。`PageFrame` 提供目录和公共操作，`ChartTitle` 以稳定标识渲染标题与定位目标。总览和情绪看板通过 `BoardCharts` 按目录顺序装配。联动表单沿用各页状态。选择尚未挂载的内容时等待目标可见，存在缺项时提示，不提交操作。
+- **导航兼容**　`#看板标识` 选择看板，`#看板标识/图表标识` 定位内容。总览沿用 `#ladder`、`#themes`、`#comparison`、`#feedback`（昨日梯队晋级）、`#space`、`#cycle`、`#position`。例如 `#cycle` 和 `#emotion/cycle` 复用图表，分别定位在总览和情绪周期。未识别的片段回总览。同看板定位不重置编辑和筛选，跨看板沿用离开保护。仅沿用原有使用统计键。工作区读写清单由 `src/experience_workspace.py` 和 `tests/test_workspace_boundary.py` 核对。
 - **版本化 Schema 迁移与只读体检**：`src/migrations.py::run_sqlite_migrations` / `run_duckdb_migrations` / `get_*_schema_status`（由 `tests/test_migrations.py` 守护 3 代历史老库升级）；`src/diagnostics.py::collect_readonly_diagnostics` / `compare_diagnostic_fingerprints`（严格只读，零写库零联网，用于重构前后指纹对比）。
 - **共享公共底座 (`src/common/*`) 与存储门面兼容**：`src/common/stock_codes.py`（板块/涨跌幅/基准/ETF/符号转换）、`src/common/http_client.py`（线程安全 `http_session`）、`src/common/tx_quotes.py`（统一 `qt.gtimg.cn` 单股与批量行情客户端）、`src/common/baostock_client.py`（统一 `baostock_session` 超时保护与登出）；`src/db.py`、`src/history_store.py` 分别转发到 `src/storage/sqlite_*.py` 和 `src/storage/duckdb_*.py`。
 - **当日增量日K与分层断档回溯引擎 (`src/history_sync.py` → `src/pipeline.py`)**：`compute_daily_bars_gap_from_coverage()` / `detect_daily_bars_gap()`（离线优先 50% 覆盖口径检测尾端与内部断档）；`sync_daily_bars_today_tx()`（双层 15:00 收盘守卫 + 停牌 `tradestatus=0` 防零价 + `load_prev_lianban_map` 单 SQL 连板接续 + 断档感知 checkpoint 推进）、`sync_recent_gap_smart()`（`gap=0/1/2..7/>7` 最少接口分层同步）、`sync_baostock_history(lookback_days, start_date, scope, repair_gaps)`（仅按实际 `max_td` 推进 checkpoint，消除 17:30 前误推进缺陷）与 `rebuild_historical_emotion(incremental_days=...)`（15 日预热窗口原子增量重算），已全面接入 `src/pipeline.py::run_unified_sync_pipeline` 7 种 `history_mode`，由同步页选择预设或自定义任务。
@@ -766,6 +767,7 @@ Python 服务仍是本地后端和兼容入口。若存在 `frontend/dist/index.
 
 | 版本 | 日期 | 变更范围 | 变更明细（表 / 模型 / 接口） |
 | :--- | :--- | :--- | :--- |
+| `v1.16.0-dev` | 2026-12-31 | [前端导航](#board-directory) | 统一功能块、看板、图表及旧书签映射。无 HTTP 或数据库结构变化。 |
 | `v1.16.0-dev` | 2026-12-30 | [本机启动](#source-launch) | 源码入口、轻量包和开发服务默认使用回环端口 18765，Vite 代理同步调整。开发服务和轻量包保留显式端口及 0 自动分配。Windows 监听前设置端口独占，重复绑定失败时不打开浏览器。 |
 | `v1.16.0-dev` | 2026-12-30 | [历史数据回补](#range-backfill) | 盘中保护、区间只读预览、持锁核对、日线和盘后补缺、指定日派生重建及空白概念日维护。沿用现有表，无迁移。 |
 | `v1.16.0-dev` | 2026-12-30 | 历史库初始化 | 按路径核对当前文件状态，常用数据写入在关闭后才更新缓存。保留重置入口，未改表或迁移版本。 |

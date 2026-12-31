@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 
@@ -31,7 +32,7 @@ def test_frontend_uses_versioned_readonly_api_and_professional_chart():
     assert all('import("./Chart")' in component for component in (chart, deviation))
     assert "row.paths" in deviation and "line_30" in deviation
     assert "signal" in client and "anomaly_space?.schema_version" in client
-    assert "双层周期观察" in cycle
+    assert 'chart="cycle"' in cycle
     assert "/api/v1/home-relay" in backend
     assert "/api/v1/market-context" in backend and "/api/v1/market-context" in client
     hook = (ROOT / "frontend/src/components/useMarketSnapshot.ts").read_text(encoding="utf-8")
@@ -78,7 +79,7 @@ def test_emotion_is_loaded_on_demand_with_distinct_timelines():
     page = (src / "components/EmotionPage.tsx").read_text(encoding="utf-8")
     charts = (src / "components/EmotionCharts.tsx").read_text(encoding="utf-8")
     client = (src / "api/client.ts").read_text(encoding="utf-8")
-    assert 'import("./components/EmotionPage")' in app and 'href="#emotion"' in app
+    assert 'import("./components/EmotionPage")' in app and 'page === "emotion"' in app
     assert "/api/v1/emotion" in client and "day?.trade_date !== date" in client
     assert "fetchEmotion(date" in page and "controller.abort()" in page
     assert "day.rebuilt_counts" in page and "prev_lb_sample_status" in page
@@ -91,7 +92,7 @@ def test_rotation_uses_dated_readonly_endpoint_and_shared_stock_dialog():
     app = (src / "App.tsx").read_text(encoding="utf-8")
     page = (src / "components/RotationPage.tsx").read_text(encoding="utf-8")
     client = (src / "api/client.ts").read_text(encoding="utf-8")
-    assert 'import("./components/RotationPage")' in app and 'href="#rotation"' in app
+    assert 'import("./components/RotationPage")' in app and 'page === "rotation"' in app
     assert "/api/v1/rotation" in client and "rotation_readonly" in client
     assert "fetchRotation(date" in page and "controller.abort()" in page
     assert "StockButton" in page and "group.codes.includes" in page
@@ -104,7 +105,7 @@ def test_radar_loads_on_demand_and_binds_charts_to_candidate_day():
     page = (src / "components/RadarPage.tsx").read_text(encoding="utf-8")
     charts = (src / "components/RadarCharts.tsx").read_text(encoding="utf-8")
     client = (src / "api/client.ts").read_text(encoding="utf-8")
-    assert 'import("./components/RadarPage")' in app and 'href="#radar"' in app
+    assert 'import("./components/RadarPage")' in app and 'page === "radar"' in app
     assert "radar && date && (payload || error)" in app
     assert "/api/v1/radar-day" in client and "data.day !== day" in client and "data.wave_ids" in client
     assert "fetchRadarDay(date, day, ids" in page and "controller.abort()" in page
@@ -113,13 +114,89 @@ def test_radar_loads_on_demand_and_binds_charts_to_candidate_day():
     assert "symbolSize" in charts and "values[i - 1]" in charts and "values[i + 1]" in charts
 
 
+def test_directory_is_a_single_catalog_with_unique_boards_and_shared_chart_titles():
+    src = ROOT / "frontend/src"
+    catalog = (src / "components/catalog.ts").read_text(encoding="utf-8")
+    titles = dict(re.findall(r'(\w+): "([^"]+)"', catalog.split("export type ChartId")[0]))
+    groups = re.findall(r'ids: \[([^\]]+)\]', catalog)
+    members = [key for ids in groups for key in re.findall(r'"(\w+)"', ids)]
+    entries = re.findall(r'(\w+): board\("[^"]+", ([^)]+)\)', catalog)
+    boards = {name: re.findall(r'"(\w+)"', items) for name, items in entries}
+    assert len(groups) == 4 and len(members) == len(set(members)) == 13
+    assert set(members) == set(boards)
+    assert all(charts and len(charts) == len(set(charts)) for charts in boards.values())
+    assert set(titles) == {key for charts in boards.values() for key in charts}
+    assert set(boards["overview"]) & set(boards["emotion"]) == {"summary", "comparison", "cycle"}
+    for key, component, pages in (
+        ("position", "PositionReview", {"overview": "App", "journal": "JournalPage", "trades": "TradesPage"}),
+        ("cycle", "CycleObservationPanel", {"overview": "App", "emotion": "EmotionPage"}),
+        ("comparison", "RelayComparison", {"overview": "App", "emotion": "EmotionPage"}),
+    ):
+        assert {name for name, charts in boards.items() if key in charts} == set(pages)
+        mounted = {path.stem for path in src.rglob("*.tsx")
+                   if f"<{component} " in path.read_text(encoding="utf-8")}
+        assert mounted == set(pages.values())
+    assert "backfill" in boards["sync"] and "waves" in boards["radar"]
+    assert not any(token in catalog for token in ("import(", "fetch(", "workspace("))
+    components = "\n".join(p.read_text(encoding="utf-8") for p in src.rglob("*.tsx"))
+    headings = re.findall(r'<ChartTitle chart="(\w+)"', components)
+    assert sorted(headings) == sorted(titles)
+    for board in ("overview", "emotion"):
+        assert f'<BoardCharts board="{board}"' in components
+    assert "titles[chart]" in components and "titles[key]" in components
+
+
+def test_board_navigation_keeps_legacy_links_guards_and_usage_scope():
+    src = ROOT / "frontend/src"
+    app = (src / "App.tsx").read_text(encoding="utf-8")
+    directory = (src / "components/OverviewNav.tsx").read_text(encoding="utf-8")
+    frame = (src / "components/PageFrame.tsx").read_text(encoding="utf-8")
+    catalog = (src / "components/catalog.ts").read_text(encoding="utf-8")
+    legacy = catalog.split("const legacy:", 1)[1].split("};", 1)[0]
+    assert dict(re.findall(r'(\w+): "#(\w+)"', legacy)) == {
+        "ladder": "ladder", "themes": "themes", "comparison": "comparison", "promotion": "feedback",
+        "space": "space", "cycle": "cycle", "position": "position",
+    }
+    tracked = catalog.split("const trackedOverview", 1)[1].split(";", 1)[0]
+    assert set(re.findall(r'"#(\w+)"', tracked)) == {"overview", "ladder", "feedback", "space"}
+    assert 'board !== "events" && board !== "handbook"' in catalog
+    assert 'board === "overview" && legacy[chart]' in catalog and 'board + "/" + chart' in catalog
+    assert 'switching = routeFor(next).board !== page' in app
+    assert app.index("switching && !canNavigate()") < app.index("usagePage(anchor, next)")
+    assert "window.history.replaceState" in app and 'window.addEventListener("hashchange"' in app
+    assert 'id === board && key === active' in directory and 'aria-expanded={show}' in directory
+    assert 'chartLink(id, key)' in directory and "hiddenMatches" in directory
+    assert 'routes.set("#" + board + "/" + chart' in catalog
+    # The old short link and the full URL can resolve to the very same chart.
+    assert "anchor={anchor}" in app and "[anchor, board, chart, jump, date]" in frame
+    assert "exact.find(" in directory and "!e.nativeEvent.isComposing" in directory
+    assert "MutationObserver" in frame and "resize.disconnect()" in frame and "observer.disconnect()" in frame
+    assert 'aria-controls="directory"' in frame and "showModal()" in frame
+    assert all(token not in directory + frame for token in ("workspace(", "fetch(", "dangerouslySetInnerHTML"))
+    css = (src / "components/frame.css").read_text(encoding="utf-8")
+    assert not re.search(r"^\s*header\s*\{[^}]*position:\s*sticky", css, re.M)
+    assert "icon-" in directory and ".nav-icon.icon-arrow" in css
+    assert ".panel:only-child" in css
+
+
+def test_fullscreen_excludes_forms_whose_receipts_are_outside_the_panel():
+    path = ROOT / "frontend/src/components/ChartTitle.tsx"
+    source = path.read_text(encoding="utf-8")
+    assert "zoom = standalone.has(chart)" in source
+    assert "panel.showPopover()" in source and "panel.popover = null" in source
+    zoomable = set(re.findall(r'"(\w+)"', source.split("new Set<ChartId>(", 1)[1].split(");", 1)[0]))
+    assert {"promotion", "themes", "risk", "history"} <= zoomable
+    assert not zoomable.intersection({"conditions", "backtest", "saved", "backfill", "unified",
+                                     "maintenance", "notes", "importer", "trips"})
+
+
 def test_market_wide_scan_stays_separate_from_home_projection():
     src = ROOT / "frontend/src"
     app = (src / "App.tsx").read_text(encoding="utf-8")
     page = (src / "components/AnomalyScanPage.tsx").read_text(encoding="utf-8")
     client = (src / "api/client.ts").read_text(encoding="utf-8")
-    assert 'import("./components/AnomalyScanPage")' in app and 'href="#anomaly"' in app
-    assert 'href="#space"' in app and "AnomalyPanel rows={payload.anomaly_space.rows}" in app
+    assert 'import("./components/AnomalyScanPage")' in app and 'page === "anomaly"' in app
+    assert 'space: <AnomalyPanel' in app and "AnomalyPanel rows={payload.anomaly_space.rows}" in app
     assert "/api/v1/anomaly?" in client and "data.min10 !== min10" in client and "data.min30 !== min30" in client
     assert "r.steps.length !== 5" in client and "r.data_date" in client
     assert "controller.abort()" in page and "data.rows.filter(r => r.in_pool)" in page
@@ -132,7 +209,7 @@ def test_journal_private_actions_are_lazy_and_separate_from_market_reads():
     api = (src / "api/journal.ts").read_text(encoding="utf-8")
     page = (src / "components/JournalPage.tsx").read_text(encoding="utf-8")
     review = (src / "components/JournalReview.tsx").read_text(encoding="utf-8")
-    assert 'import("./components/JournalPage")' in app and 'href="#journal"' in app
+    assert 'import("./components/JournalPage")' in app and 'page === "journal"' in app
     assert "journal && ready" in app and "edit={edits[date]}" in app
     assert 'target="_blank" rel="noopener noreferrer"' in app
     assert '!local.saving && local.text === row.note' in page
@@ -181,7 +258,7 @@ def test_workspace_pages_share_private_transport_and_leave_home_readonly():
         assert "workspace" in page and "fetch(" not in page
     handbook = (src / "components/HandbookPage.tsx").read_text(encoding="utf-8")
     assert '<details' in handbook and 'aria-pressed' in handbook and '"handbook", undefined' in handbook
-    assert 'next !== "#handbook"' in (src / "App.tsx").read_text(encoding="utf-8")
+    assert 'board !== "handbook"' in (src / "components/catalog.ts").read_text(encoding="utf-8")
     assert all(name not in handbook for name in ("dangerouslySetInnerHTML", "localStorage", "console.", ".local.md"))
     correction = (src / "components/Correction.tsx").read_text(encoding="utf-8")
     assert "revision:match.revision" in correction and "r.date!==date" in correction
@@ -260,7 +337,7 @@ def test_calendar_has_only_an_explicit_remote_action():
     folder = ROOT / "frontend/src/components"
     page = (folder / "EventCalendar.tsx").read_text(encoding="utf-8")
     assert '"#events"' in (folder / "WorkspaceNav.tsx").read_text(encoding="utf-8")
-    assert 'next !== "#events"' in (folder.parent / "App.tsx").read_text(encoding="utf-8")
+    assert 'board !== "events"' in (folder / "catalog.ts").read_text(encoding="utf-8")
     assert page.count('"calendar-fed"') == 1 and '"calendar-fed",{fetch:true}' in page
     assert "onClick={refresh}" in page and "提前天数" in page and "美国东部日期" in page
     assert not any(s in page for s in ["dangerouslySetInnerHTML", "setInterval", "localStorage", "fetch("])

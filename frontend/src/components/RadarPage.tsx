@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { fetchRadar, fetchRadarDay } from "../api/client";
 import { fixed } from "../format";
@@ -37,7 +38,7 @@ function Scorecard({ data, open }: { data: RadarDay; open: OpenStock }) {
   const [full, expand] = useState(false);
   const { rows } = data;
   return <section className="panel radar-scores">
-    <div className="panel-head"><h2>龙头证据评分</h2>
+    <div className="panel-head"><ChartTitle chart="leaders" />
       <span className="muted">{new Set(rows.map(r => r.concept_name)).size} 个题材 · {new Set(rows.map(r => r.code)).size} 只股票 · {rows.length} 条记录</span>
       <label><input type="checkbox" checked={full} onChange={e => expand(e.target.checked)} />展开全部概念</label>
     </div>
@@ -124,7 +125,7 @@ function Catalog({ data }: { data: RadarCatalog }) {
   const day = days.has(preferred) ? preferred : dates[0];
   return <>
     <section className="panel radar-waves">
-      <div className="panel-head"><h2>主线波段榜 <span className="tag">{waves.length} 个波段</span></h2>
+      <div className="panel-head"><ChartTitle chart="waves"><span className="tag">{waves.length} 个波段</span></ChartTitle>
         <div className="controls">
           <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />仅看 3 日确认</label>
           <label><input type="checkbox" checked={resonance} onChange={e => setResonance(e.target.checked)} />仅看启动共振</label>

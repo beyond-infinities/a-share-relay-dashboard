@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { workspace, failure } from "../api/workspace";
 
@@ -51,7 +52,7 @@ export default function ThemeLibrary() {
     {error && <div role="alert" className="notice">{error}</div>}
     <div className="tool-pair">
       <section className="panel">
-        <div className="panel-head"><h2>导入与更新</h2><small>使用本地股票代码表</small></div>
+        <div className="panel-head"><ChartTitle chart="importer" /><small>使用本地股票代码表</small></div>
         <div className="tool-body">
           <label>题材名称<input value={name} disabled={busy} placeholder="输入题材名称" onChange={e => {
             setName(e.target.value); setPreview(undefined);
@@ -74,7 +75,7 @@ export default function ThemeLibrary() {
         </div>
       </section>
       <section className="panel">
-        <div className="panel-head"><h2>已入库题材 <span className="tag">{library?.rows.length ?? "…"}</span></h2>
+        <div className="panel-head"><ChartTitle chart="collection"><span className="tag">{library?.rows.length ?? "…"}</span></ChartTitle>
           <button onClick={() => { refresh(); setMessage(""); }} disabled={busy}>刷新清单</button></div>
         {!library?.stocks && library && <p className="tool-body amber">本地股票代码表为空。<a className="accent" href="#sync">前往数据同步，查看极速上手包</a></p>}
         {library?.stocks && !library.rows.length && <p className="tool-body muted">暂无精选题材，可粘贴首组股票。</p>}

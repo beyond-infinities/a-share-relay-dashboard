@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { lazy, Suspense, useState } from "react";
 import type { HomeRelayPayload, OpenStock, RiskPools, RiskRow, Tier } from "../types";
 import { Labels, StockButton } from "./RelayLadderTable";
@@ -41,6 +42,7 @@ function Funnel({ rows, gap, open }: { rows: Tier[]; gap: string; open: OpenStoc
   if (gap || !rows.length) return <div className="empty">{gap || "当日晋级统计待核"}</div>;
   return <>
     <PromotionChart rows={rows} />
+    <details className="chart-data"><summary>查看各梯队明细</summary>
     <div className="table-wrap"><table>
       <thead><tr><th>层级</th><th>晋级 / 样本</th><th>晋级率</th><th>平均涨幅</th><th>红盘率</th><th>晋级标的</th></tr></thead>
       <tbody>{rows.map(row => <tr key={row.tier_label}>
@@ -53,7 +55,7 @@ function Funnel({ rows, gap, open }: { rows: Tier[]; gap: string; open: OpenStoc
           {row.promoted_stocks.map(stock => <StockButton key={stock.code} stock={stock} open={open} compact />)}
         </details> : row.promoted_count > 0 ? "待核" : "—"}</td>
       </tr>)}</tbody>
-    </table></div>
+    </table></div></details>
   </>;
 }
 
@@ -74,22 +76,28 @@ function RiskCells({ row, pool }: { row: RiskRow; pool: keyof RiskPools }) {
   }
 }
 
-export function RelayFeedback({ payload, open }: { payload: HomeRelayPayload; open: OpenStock }) {
+type Props = { payload: HomeRelayPayload; open: OpenStock };
+
+export function PromotionPanel({ payload, open }: Props) {
+  const sample = payload.home.prev_lb_sample_status;
+  const gap = sample === "ready" ? "" : sample === "missing" ? "昨日连板样本缺失" : "昨日连板样本待核";
+  return <section className="panel feedback">
+    <div className="panel-head"><ChartTitle chart="promotion" />
+      <div className="legend"><span>晋级率</span><span style={{color: "#ae580b"}}>平均涨幅</span></div>
+    </div>
+    <Funnel rows={payload.relay.funnel} gap={gap} open={open} />
+  </section>;
+}
+
+export function RiskPanel({ payload, open }: Props) {
   const [pool, setPool] = useState<keyof RiskPools>("broken_high");
-  const { funnel, risk, broken_summary: summary } = payload.relay;
+  const { risk, broken_summary: summary } = payload.relay;
   const rows = risk[pool];
   const sample = payload.home.prev_lb_sample_status;
   const gap = sample === "ready" ? "" : sample === "missing" ? "昨日连板样本缺失" : "昨日连板样本待核";
   const broken = pool === "broken_high";
-  return <section id="feedback" className="feedback">
-    <div className="panel">
-      <div className="panel-head"><h2>昨日梯队晋级</h2>
-        <div className="legend"><span>晋级率</span><span style={{color: "#ae580b"}}>平均涨幅</span></div>
-      </div>
-      <Funnel rows={funnel} gap={gap} open={open} />
-    </div>
-    <div className="panel">
-      <div className="panel-head"><h2>风险池</h2>
+  return <section className="panel feedback risk-panel">
+      <div className="panel-head"><ChartTitle chart="risk" />
         <div className="switches" role="group" aria-label="风险类别">
           {groups.map(([id, label]) => <button key={id} aria-pressed={pool === id} onClick={() => setPool(id)}>
             {label}{risk[id].length > 0 && <span> {risk[id].length}</span>}
@@ -108,6 +116,5 @@ export function RelayFeedback({ payload, open }: { payload: HomeRelayPayload; op
             <RiskCells row={row} pool={pool} /><td>{row.industry || "—"}</td>
           </tr>)}</tbody>
         </table></div>}
-    </div>
   </section>;
 }

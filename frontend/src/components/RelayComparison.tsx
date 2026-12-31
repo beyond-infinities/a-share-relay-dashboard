@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import { fetchComparison, type Comparison, type Figures } from "../api/relayComparison";
 import "./relayComparison.css";
@@ -61,7 +62,7 @@ export function RelayComparison({ date }: { date: string }) {
   }, [date, attempt]);
 
   return <section className="panel relay-comparison">
-    <div className="panel-head"><h2>昨日连板对照</h2><small>按前一市场交易日 · 不参与评分</small></div>
+    <div className="panel-head"><ChartTitle chart="comparison" /><small>按前一市场交易日 · 不参与评分</small></div>
     {error ? <p role="alert">对照数据暂不可读 <button onClick={() => retry(n => n + 1)}>重试</button></p>
       : data?.trade_date === date ? <ComparisonBody value={data} /> : <p role="status">正在核对昨日连板样本…</p>}
   </section>;

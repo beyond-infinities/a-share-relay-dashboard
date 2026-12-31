@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import { useEffect, useState } from "react";
 import WorkbenchExtension from "./WorkbenchExtension";
 import { workspace, failure } from "../api/workspace";
@@ -179,7 +180,7 @@ export default function StrategyPage(){
         <a className="accent" href="#sync">数据同步与任务 ↗</a></div>
       {data.hint && <p className="amber">{data.hint}</p>}
       {data.enabled && <form className="panel" onSubmit={e=>{e.preventDefault();calculate(e.currentTarget,(e.nativeEvent as SubmitEvent).submitter?.id!=="probe");}}>
-        <div className="panel-head"><h2>选股与情绪过滤</h2>
+        <div className="panel-head"><ChartTitle chart="conditions" />
           <select aria-label="策略模型" value={index} disabled={busy} onChange={e=>choose(+e.target.value)}>{data.models.map((m,i)=>
             <option key={m.name} value={i}>{m.title}</option>)}</select></div>
         <div className="tool-body">
@@ -204,7 +205,7 @@ export default function StrategyPage(){
             <small>日期留空取最新历史情绪日。探测会更新本地信号记录。</small></div>
         </div>
       </form>}
-      {test && <section className="panel"><div className="panel-head"><h2>{test.title} · {test.config.start_date} — {test.config.end_date}</h2>
+      {test && <section className="panel"><div className="panel-head"><ChartTitle chart="backtest"><small>{test.title} · {test.config.start_date} — {test.config.end_date}</small></ChartTitle>
         <button disabled={busy||!test.token} onClick={()=>run(async()=>{
           const receipt=await workspace<{saved:boolean;run_id:string;runs:Run[];catalog_available?:boolean}>("strategy-save",{token:test.token});
           if(!receipt.saved||!receipt.run_id)throw new TypeError();
@@ -247,7 +248,7 @@ export default function StrategyPage(){
           </form>
         </details>
       </section>}
-      <section className="panel"><div className="panel-head"><h2>已保存回测 · 最近 20 条</h2></div>
+      <section className="panel"><div className="panel-head"><ChartTitle chart="saved"><small>最近 20 条</small></ChartTitle></div>
         {data.runs.length>0 && <div className="tool-body strategy-archives">
           <small>仅完整留存运行摘要的记录可对照。复跑使用原配置、当前引擎与本地数据，保留原记录，结果需另行保存。</small>
           {records.length>0 && <>

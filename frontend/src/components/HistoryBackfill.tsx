@@ -1,3 +1,4 @@
+import { ChartTitle } from "./ChartTitle";
 import {useLayoutEffect, useRef, useState} from "react";
 import {failure, workspace} from "../api/workspace";
 import {network} from "./Connection";
@@ -60,7 +61,7 @@ export default function HistoryBackfill({clock, through, direct, locked, submit,
   const later = plan?.rollups.filter(d => d > plan.end) ?? [];
   const actionable = plan && !!(daily.length || plan.snapshots.length || plan.rollups.length);
   return <section className="panel backfill" aria-labelledby="backfill-title">
-    <div className="panel-head"><h2 id="backfill-title">历史数据回补</h2><span>只补缺口 · 先日线后盘后行情</span></div>
+    <div className="panel-head"><ChartTitle chart="backfill" id="backfill-title" /><span>只补缺口 · 先日线后盘后行情</span></div>
     <div className="tool-body">
       <form className="tool-fields" onSubmit={e=>{e.preventDefault();void preview()}}>
         <label>开始日期<input type="date" required id="backfill-start" min={dateText(clock.earliest)}
